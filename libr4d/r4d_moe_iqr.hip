@@ -37,6 +37,7 @@
 // fma a slot, and a row's scale meets its sum once at the store.
 
 #include "r4d.h"
+#include "r4d_common.h"
 #include "r4d_args.h"
 #include "r4d_chain.h"
 #include "r4d_emit.h"
@@ -826,7 +827,8 @@ int launch_form(const Launch& g, RadStream stream) {
      * WMMA tile. The int8 dots of a 128-K block agree; the float accumulation across blocks, and
      * the tile's reduction, do not. That step uses the one-token accumulation instead (KW=4,
      * dot_run a pair of rows at a time). The one-token launch below is unchanged. */
-    const bool wide_k = g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
+    const bool wide_k = g.nkb >= 8u && (!r4d_is_wgp16() || g.N < 3072u || (g.N % 64u) != 0u) &&
+                        (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
