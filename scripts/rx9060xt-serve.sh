@@ -101,6 +101,17 @@ vram_summary() {
   fi
 }
 
+detect_lan_ip() {
+  local ip
+  for ip in $(hostname -I 2>/dev/null || true); do
+    if [[ "$ip" == *.* && "$ip" != 100.* && "$ip" != 127.* ]]; then
+      printf '%s\n' "$ip"
+      return
+    fi
+  done
+  printf '127.0.0.1\n'
+}
+
 cmd_list() {
   echo "Built-in presets ($DEPLOY_DIR):"
   printf "  %-10s -> %s\n" "fleet"  "$DEPLOY_DIR/fleet.yaml"
@@ -167,8 +178,12 @@ cmd_status() {
       source "$META_FILE"
     fi
     local probe_host="$host"
-    [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]] && probe_host="127.0.0.1"
-    echo "Status: RUNNING (PID $pid, preset/model=$target, listen=${host}:${port})"
+    local listen_desc="${host}:${port}"
+    if [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]]; then
+      probe_host="127.0.0.1"
+      listen_desc="all-interfaces (LAN: $(detect_lan_ip):${port})"
+    fi
+    echo "Status: RUNNING (PID $pid, preset/model=$target, listen=${listen_desc})"
     local health_json=""
     if health_json="$(curl -fsS --max-time 3 "http://${probe_host}:${port}/health" 2>/dev/null)"; then
       echo "Health: $health_json"
@@ -390,15 +405,23 @@ cmd_start() {
     } >"$RUNTIME_YAML"
   fi
 
+  local display_desc="${host}:${port}"
+  local ready_url=""
+  if [[ "$host" == "0.0.0.0" || "$host" == "::" ]]; then
+    local lan_ip
+    lan_ip="$(detect_lan_ip)"
+    display_desc="LAN http://${lan_ip}:${port}/v1 (all interfaces)"
+    ready_url="http://${lan_ip}:${port}/v1"
+  fi
   local api_key_set=0
   if [[ -n "$api_key" ]]; then
     api_key_set=1
     RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check >/dev/null
-    echo "Starting radiance ($target) on ${host}:${port} (api-key-env: RADIANCE_API_KEY)..."
+    echo "Starting radiance ($target) on ${display_desc} (api-key-env: RADIANCE_API_KEY)..."
     RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
   else
     env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check >/dev/null
-    echo "Starting radiance ($target) on ${host}:${port}..."
+    echo "Starting radiance ($target) on ${display_desc}..."
     env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
   fi
   local pid=$!
@@ -431,7 +454,11 @@ cmd_start() {
   done
 
   if [[ "$ready" -eq 1 ]]; then
-    echo "Ready: http://${probe_host}:${port}/v1 (PID $pid)"
+    if [[ -n "$ready_url" ]]; then
+      echo "Ready: ${ready_url} (local: http://${probe_host}:${port}/v1, PID $pid)"
+    else
+      echo "Ready: http://${probe_host}:${port}/v1 (PID $pid)"
+    fi
     curl -fsS "${auth_args[@]}" "http://${probe_host}:${port}/v1/models" || true
     echo ""
   else
