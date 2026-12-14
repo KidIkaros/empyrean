@@ -26,6 +26,7 @@ resolve_rad_dir() {
 }
 
 RAD_DIR="$(resolve_rad_dir)"
+STATE_DIR="${RADIANCE_STATE_DIR:-$HOME/.cache/radiance/rx9060xt}"
 
 PID_FILE="/tmp/rx9060xt-radiance.pid"
 LOG_FILE="/tmp/rx9060xt-radiance.log"
@@ -41,12 +42,15 @@ rx9060xt-serve.sh — Manage tuned Radiance inference on RX 9060 XT (16 GiB, gfx
 Usage:
   scripts/rx9060xt-serve.sh list
   scripts/rx9060xt-serve.sh start <preset|yaml|rad-path> [--host ADDR] [--port N] [--ctx N] [--kv i8|i4r|bf16] [--api-key KEY]
+  scripts/rx9060xt-serve.sh check [preset|yaml]
+  scripts/rx9060xt-serve.sh reload
   scripts/rx9060xt-serve.sh status
   scripts/rx9060xt-serve.sh logs [-f]
   scripts/rx9060xt-serve.sh stop [--force]
   scripts/rx9060xt-serve.sh help
 
 Built-in high-context (65536) presets:
+  fleet      Always-on multi-model fleet (auto-load/unload, prefix save, hot reload)
   gemma4     Gemma-4-E4B W4A8 (64K i8 KV; fastest dense + vision)
   qwen38     Qwen3.8-27B IQ3R-S-V4 + DFlash2 (64K i4r KV, vision tower in RAM)
   qwen4      Qwen4-35B-A3B IQ6R + MTP (64K i8 KV, expert_tiered + E4M3 disk PLE)
@@ -99,6 +103,7 @@ vram_summary() {
 
 cmd_list() {
   echo "Built-in presets ($DEPLOY_DIR):"
+  printf "  %-10s -> %s\n" "fleet"  "$DEPLOY_DIR/fleet.yaml"
   printf "  %-10s -> %s\n" "gemma4" "$DEPLOY_DIR/gemma4-e4b-highctx.yaml"
   printf "  %-10s -> %s\n" "qwen38" "$DEPLOY_DIR/qwen3.8-27b-highctx.yaml"
   printf "  %-10s -> %s\n" "qwen4"  "$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml"
@@ -133,14 +138,14 @@ cmd_stop() {
     kill -9 "$pid" 2>/dev/null || true
   else
     kill -TERM "$pid" 2>/dev/null || true
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 90); do
       if ! is_alive "$pid"; then
         break
       fi
       sleep 0.5
     done
     if is_alive "$pid"; then
-      echo "Process $pid did not exit after 15s; sending SIGKILL..."
+      echo "Process $pid did not exit after 45s; sending SIGKILL..."
       kill -9 "$pid" 2>/dev/null || true
     fi
   fi
@@ -213,9 +218,10 @@ render_preset_yaml() {
   local ctx="$5"
   local kv="$6"
   local api_key="$7"
-  python3 - "$base_yaml" "$dst_yaml" "$host" "$port" "$ctx" "$kv" "$api_key" "$RAD_DIR" "$DEPLOY_DIR" <<'PY'
+  mkdir -p "$STATE_DIR"
+  python3 - "$base_yaml" "$dst_yaml" "$host" "$port" "$ctx" "$kv" "$api_key" "$RAD_DIR" "$DEPLOY_DIR" "$STATE_DIR" <<'PY'
 import sys
-src, dst, host, port, ctx, kv, api_key, rad_dir, deploy_dir = sys.argv[1:10]
+src, dst, host, port, ctx, kv, api_key, rad_dir, deploy_dir, state_dir = sys.argv[1:11]
 lines = open(src).read().splitlines()
 out = []
 in_server = False
@@ -224,7 +230,11 @@ saw_host = False
 saw_port = False
 saw_apikey = False
 for raw_line in lines:
-    line = raw_line.replace("${RADIANCE_RAD_DIR}", rad_dir).replace("${RADIANCE_DEPLOY_DIR}", deploy_dir)
+    line = (
+        raw_line.replace("${RADIANCE_RAD_DIR}", rad_dir)
+        .replace("${RADIANCE_DEPLOY_DIR}", deploy_dir)
+        .replace("${RADIANCE_STATE_DIR}", state_dir)
+    )
     if line.startswith("server:"):
         in_server = True
         in_model = False
@@ -275,6 +285,7 @@ cmd_check() {
   local target="${1:-qwen38}"
   local base_yaml=""
   case "$target" in
+    fleet|all|multi) base_yaml="$DEPLOY_DIR/fleet.yaml" ;;
     gemma4|gemma4-e4b) base_yaml="$DEPLOY_DIR/gemma4-e4b-highctx.yaml" ;;
     qwen38|qwen3.8|qwen3.8-27b) base_yaml="$DEPLOY_DIR/qwen3.8-27b-highctx.yaml" ;;
     qwen4|qwen4-35b|qwen4-iq6r) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml" ;;
@@ -291,7 +302,7 @@ cmd_check() {
 
 cmd_start() {
   if [[ $# -lt 1 ]]; then
-    echo "Error: specify a preset (gemma4|qwen38|qwen4|qwen4-df2), YAML file, or .rad path." >&2
+    echo "Error: specify a preset (fleet|gemma4|qwen38|qwen4|qwen4-df2), YAML file, or .rad path." >&2
     exit 1
   fi
   local target="$1"
@@ -314,6 +325,10 @@ cmd_start() {
     esac
   done
 
+  if [[ -z "$api_key" && -n "${RADIANCE_API_KEY:-}" ]]; then
+    api_key="$RADIANCE_API_KEY"
+  fi
+
   local existing_pid
   existing_pid="$(read_pid)"
   if [[ -n "$existing_pid" ]] && is_alive "$existing_pid"; then
@@ -329,6 +344,7 @@ cmd_start() {
   local base_yaml=""
   local rad_path=""
   case "$target" in
+    fleet|all|multi) base_yaml="$DEPLOY_DIR/fleet.yaml" ;;
     gemma4|gemma4-e4b) base_yaml="$DEPLOY_DIR/gemma4-e4b-highctx.yaml" ;;
     qwen38|qwen3.8|qwen3.8-27b) base_yaml="$DEPLOY_DIR/qwen3.8-27b-highctx.yaml" ;;
     qwen4|qwen4-35b|qwen4-iq6r) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml" ;;
@@ -424,12 +440,53 @@ cmd_start() {
   fi
 }
 
+cmd_reload() {
+  local pid
+  pid="$(read_pid)"
+  if [[ -z "$pid" ]] || ! is_alive "$pid"; then
+    echo "Radiance is not running." >&2
+    exit 1
+  fi
+  local host="127.0.0.1"
+  local port="8098"
+  local target=""
+  local api_key_set="0"
+  if [[ -f "$META_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$META_FILE"
+  fi
+  local base_yaml=""
+  case "$target" in
+    fleet|all|multi) base_yaml="$DEPLOY_DIR/fleet.yaml" ;;
+    gemma4|gemma4-e4b) base_yaml="$DEPLOY_DIR/gemma4-e4b-highctx.yaml" ;;
+    qwen38|qwen3.8|qwen3.8-27b) base_yaml="$DEPLOY_DIR/qwen3.8-27b-highctx.yaml" ;;
+    qwen4|qwen4-35b|qwen4-iq6r) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml" ;;
+    qwen4-df2|df2|qwen4-dflash) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-df2-highctx.yaml" ;;
+    *.yaml|*.yml) [[ -f "$target" ]] && base_yaml="$target" ;;
+  esac
+  if [[ -n "$base_yaml" && -f "$base_yaml" ]]; then
+    render_preset_yaml "$base_yaml" "$RUNTIME_YAML" "$host" "$port" "" "" "${RADIANCE_API_KEY:-}"
+    RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check >/dev/null
+  fi
+  local probe_host="$host"
+  [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]] && probe_host="127.0.0.1"
+  local auth_args=()
+  [[ -n "${RADIANCE_API_KEY:-}" ]] && auth_args=(-H "Authorization: Bearer $RADIANCE_API_KEY")
+  if curl -fsS -X POST "${auth_args[@]}" "http://${probe_host}:${port}/admin/reload" 2>/dev/null; then
+    echo ""
+  else
+    kill -HUP "$pid"
+    echo "Sent SIGHUP to PID $pid."
+  fi
+}
+
 cmd="${1:-help}"
 shift || true
 case "$cmd" in
   help|-h|--help) usage ;;
   list) cmd_list ;;
   check) cmd_check "$@" ;;
+  reload) cmd_reload "$@" ;;
   start) cmd_start "$@" ;;
   stop) cmd_stop "$@" ;;
   status) cmd_status ;;
