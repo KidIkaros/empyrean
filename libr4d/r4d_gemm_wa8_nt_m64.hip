@@ -222,25 +222,28 @@ __device__ __forceinline__ void r4d_gemm_wa8_nt_m64_body(
   const int ncols = WV * NPW;
   const int nthreads = WV * SK * WAVE32;
 
-  if constexpr (Bits == 8) {
-    if (SK == 1) {
-      if (n0 >= N) return;
+  if (SK == 1) {
+    if (n0 >= N) return;
 #pragma unroll
-      for (int j = 0; j < NPW; j++) {
-        const int n = (nt0 + j) * 16 + (lane & 15);
-        if (n >= N) continue;
+    for (int j = 0; j < NPW; j++) {
+      const int n = (nt0 + j) * 16 + (lane & 15);
+      if (n >= N) continue;
 #pragma unroll
-        for (int i = 0; i < MT; i++) {
-          const int mb = (mt0 + i) * 16 + 8 * (lane >> 4);
+      for (int i = 0; i < MT; i++) {
+        const int mb = (mt0 + i) * 16 + 8 * (lane >> 4);
 #pragma unroll
-          for (int e = 0; e < 8; e++) {
-            const int m = mb + e;
-            if (m < M) C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * Ascale[m]);
+        for (int e = 0; e < 8; e++) {
+          const int m = mb + e;
+          if (m < M) {
+            if constexpr (Bits == 4)
+              C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * Ascale[m] * 0.0625f);
+            else
+              C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * Ascale[m]);
           }
         }
       }
-      return;
     }
+    return;
   }
 
 #pragma unroll
@@ -324,7 +327,7 @@ void r4d_gemm_w4a8_impl(long a, long ascale, long wq, long ws, long asum, long c
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
-  size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
+  size_t smem = (SK == 1) ? 0 : (size_t)ncols * SK * 256 * sizeof(float);
   if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w4a8_nt_m64: WV*NPW*SK too large");
   auto Ap = (const signed char*)a;
   auto Sp = (const float*)ascale;
@@ -375,7 +378,7 @@ void gemm_w8a8_m64_impl(long a, long ascale, long wq, long ws, long c, int M, in
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
-  size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
+  size_t smem = (SK == 1) ? 0 : (size_t)ncols * SK * 256 * sizeof(float);
   if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w8a8_nt_m64: WV*NPW*SK too large");
   auto Ap = (const signed char*)a;
   auto Sp = (const float*)ascale;
