@@ -715,13 +715,23 @@ int main(int argc, char** argv) {
                 }
                 kf_draw(kop, k, M, vocab_rows,
                         rad_case_seed(1, op, ri, row->info->domain, (int)k), &r.host[k]);
-                r.buf[k].p = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+                int64_t alloc_bytes = bytes;
+                /* libr4d's layout-packed w4a8/w8a8 scale plane stores (f16 scale, u16 zero) per group,
+                 * doubling the element byte width relative to libref's RAD_F16 scale descriptor. */
+                if (op == "gemm_nt_q" && k == 3 && sh[k].dtype == RAD_F16 &&
+                    row->info->layout != nullptr) {
+                    alloc_bytes = bytes * 2;
+                    const size_t n0 = r.host[k].size();
+                    r.host[k].resize((size_t)alloc_bytes);
+                    std::memcpy(r.host[k].data() + n0, r.host[k].data(), n0);
+                }
+                r.buf[k].p = rad_dev_alloc(alloc_bytes, RAD_MEM_DEVICE);
                 if (!r.buf[k].p) {
                     skip_why[op + "  (no device memory for an operand on rank " +
                              std::to_string(ri) + ")"]++;
                     ++skipped; ok = false; break;
                 }
-                if (rad_memcpy_async(r.buf[k].p, r.host[k].data(), bytes, r.stream) < 0) {
+                if (rad_memcpy_async(r.buf[k].p, r.host[k].data(), alloc_bytes, r.stream) < 0) {
                     skip_why[op + "  (the operands would not copy onto rank " +
                              std::to_string(ri) + ")"]++;
                     ++skipped; ok = false; break;
