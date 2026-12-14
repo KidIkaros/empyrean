@@ -1599,7 +1599,8 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     int64_t ns = 1;
     const int64_t pairs = nt * kvh;
     if (pairs < kTinfoMax) {
-        ns = kPartBudget / pairs;
+        const int64_t budget = r4d_is_wgp16() ? 64 : kPartBudget;
+        ns = budget / pairs;
         if (ns > kMaxSplit) ns = kMaxSplit;
         const int64_t span = window > 0 ? window + BQ
                                          : rad_args_geti_or(a, "max_ctx", max_blocks * 16);
