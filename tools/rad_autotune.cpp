@@ -1,0 +1,621 @@
+/* rad-autotune -- native hardware- and container-aware configuration tuner for Radiance.
+ *
+ * Inspects a .rad container (weights, MoE experts, vision tower, drafter, linear-attention
+ * checkpoints, context limit, chat_template) alongside local GPU VRAM and host RAM to emit an
+ * optimal YAML config, upsert into a fleet.yaml (--apply), and optionally run `rad-tune --cold-vram`
+ * (--tune-kernels).
+ */
+#include "iface.h"
+#include "rad_device.h"
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace rad;
+
+namespace {
+
+void usage() {
+    std::printf(
+        "rad-autotune -- inspect a .rad container + GPU/RAM and generate tuned Radiance YAML\n"
+        "\n"
+        "usage: rad-autotune <model.rad> [options]\n"
+        "\n"
+        "  -m, --model FILE         .rad container path (or pass positionally)\n"
+        "      --id NAME            model id in emitted YAML (default: derived from filename)\n"
+        "      --aliases A,B        comma-separated aliases for fleet.yaml\n"
+        "      --target-ctx N       desired context length (default 65536)\n"
+        "      --profile MODE       agent (default) | fast | max-ctx\n"
+        "      --vram-gib F         override detected GPU VRAM size in GiB\n"
+        "      --ram-gib F          override detected available host RAM in GiB\n"
+        "      --emit-yaml FILE     write standalone single-model YAML to FILE\n"
+        "      --fleet-yaml FILE    target fleet.yaml to inspect/update\n"
+        "      --apply              upsert tuned entry into --fleet-yaml (and gpu0-exclusive group)\n"
+        "      --tune-kernels       run sibling rad-tune --cold-vram for this model & KV dtype\n"
+        "      --json               print machine-readable JSON analysis + YAML block\n"
+        "  -h, --help\n");
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+std::string derive_id(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    if (base.size() > 4 && base.compare(base.size() - 4, 4, ".rad") == 0)
+        base.resize(base.size() - 4);
+    std::string out;
+    for (char c : base) {
+        if (std::isalnum((unsigned char)c) || c == '.' || c == '-' || c == '_') out.push_back(c);
+        else out.push_back('-');
+    }
+    return out.empty() ? "model" : out;
+}
+
+int64_t read_avail_ram_mib() {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            long long kb = 0;
+            if (std::sscanf(line.c_str() + 13, "%lld", &kb) == 1 && kb > 0)
+                return kb / 1024;
+        }
+    }
+    return 16384;
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back((char)c);
+                }
+        }
+    }
+    return out;
+}
+
+struct ContainerProfile {
+    std::string id;
+    std::string path;
+    std::string arch;
+    std::string quant;
+    int64_t n_layers = 0;
+    int64_t n_head_kv = 0;
+    int64_t head_dim = 0;
+    int64_t n_expert = 0;
+    int64_t n_ctx_train = 0;
+    int64_t total_bytes = 0;
+    int64_t expert_bytes = 0;
+    int64_t vision_bytes = 0;
+    bool has_vision = false;
+    bool has_drafter = false;
+    bool has_linear_attn = false;
+    int64_t full_attn_layers = 0;
+    bool has_reasoning_effort = false;
+    bool high_reasoning_explicit = false;
+};
+
+struct TunedPlan {
+    int64_t vram_mib = 16384;
+    int64_t avail_ram_mib = 16384;
+    int64_t target_ctx = 65536;
+    int max_num_seqs = 1;
+    std::string kv_cache_dtype = "i8";
+    std::string placement = "all_vram";
+    bool vision_in_ram = false;
+    int64_t host_pool_mib = 0;
+    double expert_pin_top = 0.0;
+    int checkpoint_slots = 0;
+    std::string checkpoint_dtype;
+    bool checkpoint_draft_window = false;
+    std::string reasoning_effort;
+    bool map_high_to_medium = false;
+    bool bounded_budgets = false;
+    double est_vram_gib = 0.0;
+    std::vector<std::string> aliases;
+};
+
+ContainerProfile inspect_container(const RadFile& f, const RadModelMeta& meta, const std::string& path,
+                                   const std::string& override_id) {
+    ContainerProfile cp;
+    cp.id = override_id.empty() ? derive_id(path) : override_id;
+    cp.path = path;
+    cp.arch = meta.arch_id ? meta.arch_id : "";
+    cp.quant = meta.quant ? meta.quant : "";
+    cp.n_layers = meta.n_layers > 0 ? meta.n_layers : rad_meta_geti(&meta, "text_config.num_hidden_layers", 32);
+    cp.n_head_kv = meta.n_head_kv > 0 ? meta.n_head_kv : rad_meta_geti(&meta, "text_config.num_key_value_heads", 8);
+    cp.head_dim = meta.head_dim > 0 ? meta.head_dim : rad_meta_geti(&meta, "text_config.head_dim", 128);
+    cp.n_expert = meta.n_expert > 0 ? meta.n_expert : rad_meta_geti(&meta, "text_config.num_experts", 0);
+    cp.n_ctx_train = meta.n_ctx_train;
+    if (cp.n_ctx_train <= 0) {
+        cp.n_ctx_train = rad_meta_geti(&meta, "text_config.model_max_length",
+                                       rad_meta_geti(&meta, "model_max_length",
+                                                     rad_meta_geti(&meta, "max_position_embeddings", 0)));
+    }
+
+    std::set<int32_t> linear_layers;
+    std::set<int32_t> full_layers;
+    for (int64_t i = 0; i < f.entry_count(); ++i) {
+        const RadFileEntry& e = f.entry(i);
+        cp.total_bytes += (int64_t)e.bytes;
+        if (e.expert >= 0) {
+            cp.expert_bytes += (int64_t)e.bytes;
+        }
+        const std::string nm = to_lower(f.str(e.name));
+        if (nm.find("vision") != std::string::npos || nm.find("visual.") != std::string::npos ||
+            nm.find("mm_projector") != std::string::npos) {
+            cp.has_vision = true;
+            cp.vision_bytes += (int64_t)e.bytes;
+        }
+        if (nm.find("draft") != std::string::npos || nm.find("mtp") != std::string::npos ||
+            nm.find("dflash") != std::string::npos) {
+            cp.has_drafter = true;
+        }
+        if (nm.find("linear_attn") != std::string::npos || nm.find("deltanet") != std::string::npos ||
+            nm.find("shortconv") != std::string::npos || nm.find("conv1d") != std::string::npos ||
+            nm.find(".ssm.") != std::string::npos || nm.find(".mamba") != std::string::npos) {
+            cp.has_linear_attn = true;
+            if (e.layer >= 0) linear_layers.insert(e.layer);
+        } else if (e.layer >= 0 && (nm.find("self_attn") != std::string::npos ||
+                                    nm.find(".attn.") != std::string::npos ||
+                                    nm.find("k_proj") != std::string::npos)) {
+            full_layers.insert(e.layer);
+        }
+    }
+
+    for (int64_t i = 0; i < f.meta_count(); ++i) {
+        const RadFileKV& kv = f.meta_at(i);
+        const std::string k = to_lower(f.str(kv.key));
+        const std::string v = kv.type == RAD_P_STR ? to_lower(f.str(kv.v.s)) : "";
+        if (k.find("draft") != std::string::npos || k.find("dflash") != std::string::npos ||
+            k.find("mtp") != std::string::npos || v.find("dflash") != std::string::npos) {
+            cp.has_drafter = true;
+        }
+    }
+
+    int64_t full_cnt = 0;
+    for (int32_t l : full_layers) {
+        if (!linear_layers.count(l)) ++full_cnt;
+    }
+    if (full_cnt > 0) {
+        cp.full_attn_layers = full_cnt;
+    } else if (cp.has_linear_attn) {
+        cp.full_attn_layers = std::max<int64_t>(1, cp.n_layers / 4);
+    } else {
+        cp.full_attn_layers = std::max<int64_t>(1, cp.n_layers);
+    }
+
+    const VocabSection v = f.vocab();
+    if (v && v.h && v.h->chat_template) {
+        const std::string ct = to_lower(f.str(v.h->chat_template));
+        cp.has_reasoning_effort = ct.find("reasoning_effort") != std::string::npos;
+        cp.high_reasoning_explicit =
+            ct.find("'high'") != std::string::npos || ct.find("\"high\"") != std::string::npos;
+    }
+    return cp;
+}
+
+double kv_bytes_per_elem(const std::string& kv) {
+    if (kv == "bf16") return 2.0;
+    if (kv == "i8") return 1.05;
+    if (kv == "i6r") return 0.78;
+    return 0.54; /* i4r */
+}
+
+double kv_pool_mib(const ContainerProfile& cp, int64_t ctx, int seqs, const std::string& kv) {
+    const double per_tok_elems =
+        2.0 * (double)cp.full_attn_layers * (double)std::max<int64_t>(1, cp.n_head_kv) *
+        (double)std::max<int64_t>(64, cp.head_dim);
+    /* Radiance paged KV holds max-num-seqs capacity across max-model-len shared/buffered slots. */
+    const double total_tokens = (double)ctx * (seqs > 1 ? 1.25 : 1.0);
+    return (per_tok_elems * total_tokens * kv_bytes_per_elem(kv)) / (1024.0 * 1024.0);
+}
+
+TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std::string& profile,
+                          int64_t vram_mib, int64_t avail_ram_mib,
+                          const std::vector<std::string>& aliases) {
+    TunedPlan pl;
+    pl.vram_mib = vram_mib;
+    pl.avail_ram_mib = avail_ram_mib;
+    pl.aliases = aliases;
+
+    int64_t max_ctx = req_ctx;
+    if (profile == "fast") max_ctx = std::min<int64_t>(req_ctx, 32768);
+    if (cp.n_ctx_train > 0) max_ctx = std::min<int64_t>(max_ctx, cp.n_ctx_train);
+    pl.target_ctx = std::max<int64_t>(4096, max_ctx);
+
+    const int64_t mib = 1024ll * 1024ll;
+    pl.vision_in_ram = cp.has_vision && vram_mib <= 24576;
+    const int64_t active_weight_bytes =
+        cp.total_bytes - (pl.vision_in_ram ? cp.vision_bytes : 0);
+    const int64_t active_weight_mib = active_weight_bytes / mib;
+    const int64_t expert_mib = cp.expert_bytes / mib;
+
+    double resident_weight_mib = (double)active_weight_mib;
+    if (cp.n_expert > 0 && active_weight_mib > (vram_mib - 1536)) {
+        pl.placement = "expert_tiered";
+        const int64_t non_expert_mib = std::max<int64_t>(512, active_weight_mib - expert_mib);
+        pl.host_pool_mib =
+            std::max<int64_t>(4096, std::min<int64_t>(expert_mib + 2048,
+                                                      std::max<int64_t>(4096, avail_ram_mib - 6144)));
+        const int64_t avail_for_pin = std::max<int64_t>(0, vram_mib - 2048 - non_expert_mib);
+        double pin = expert_mib > 0 ? (double)avail_for_pin / (double)expert_mib : 0.25;
+        pin = std::max(0.15, std::min(0.45, pin));
+        pl.expert_pin_top = std::round(pin * 100.0) / 100.0;
+        resident_weight_mib = (double)non_expert_mib + (double)expert_mib * pl.expert_pin_top;
+        pl.max_num_seqs = 1;
+    } else {
+        pl.placement = "all_vram";
+        pl.max_num_seqs = (profile == "max-ctx") ? 1 : 2;
+    }
+
+    const int64_t activation_headroom_mib = 512;
+    const int64_t budget_mib = std::max<int64_t>(1024, vram_mib - 384);
+    const std::vector<std::string> kv_order =
+        (profile == "max-ctx")
+            ? std::vector<std::string>{"i4r", "i6r", "i8"}
+            : std::vector<std::string>{"i8", "i6r", "i4r"};
+
+    bool fitted = false;
+    const int seq_start = pl.max_num_seqs;
+    for (int seqs = seq_start; seqs >= 1 && !fitted; --seqs) {
+        const std::vector<int64_t> ctx_steps = {pl.target_ctx, 32768, 16384, 8192};
+        for (int64_t ctx_try : ctx_steps) {
+            if (ctx_try > pl.target_ctx) continue;
+            for (const std::string& kv : kv_order) {
+                const double kv_mib = kv_pool_mib(cp, ctx_try, seqs, kv);
+                if (resident_weight_mib + kv_mib + activation_headroom_mib <= (double)budget_mib) {
+                    pl.kv_cache_dtype = kv;
+                    pl.target_ctx = ctx_try;
+                    pl.max_num_seqs = seqs;
+                    pl.est_vram_gib =
+                        (resident_weight_mib + kv_mib + activation_headroom_mib) / 1024.0;
+                    fitted = true;
+                    break;
+                }
+            }
+            if (fitted) break;
+        }
+    }
+    if (!fitted) {
+        pl.kv_cache_dtype = "i4r";
+        pl.max_num_seqs = 1;
+        pl.est_vram_gib =
+            (resident_weight_mib + kv_pool_mib(cp, pl.target_ctx, 1, "i4r") + activation_headroom_mib) /
+            1024.0;
+    }
+
+    if (cp.has_linear_attn) {
+        pl.checkpoint_slots = (pl.placement == "expert_tiered") ? 8 : 16;
+        pl.checkpoint_dtype = "bf16";
+        pl.checkpoint_draft_window = cp.has_drafter;
+    }
+
+    if (cp.has_reasoning_effort && profile != "max-ctx") {
+        pl.reasoning_effort = "medium";
+        pl.map_high_to_medium = !cp.high_reasoning_explicit;
+        pl.bounded_budgets = (profile == "agent");
+    }
+    return pl;
+}
+
+std::string render_model_block(const ContainerProfile& cp, const TunedPlan& pl,
+                               const std::string& model_path) {
+    std::ostringstream os;
+    os << "  " << cp.id << ":\n";
+    os << "    model: " << model_path << "\n";
+    if (!pl.aliases.empty()) {
+        os << "    aliases: [";
+        for (size_t i = 0; i < pl.aliases.size(); ++i) {
+            if (i) os << ", ";
+            os << "\"" << pl.aliases[i] << "\"";
+        }
+        os << "]\n";
+    }
+    os << "    max-model-len: " << pl.target_ctx << "\n";
+    os << "    max-num-seqs: " << pl.max_num_seqs << "\n";
+    os << "    kv-cache-dtype: " << pl.kv_cache_dtype << "\n";
+    if (pl.placement == "expert_tiered") {
+        os << "    placement: expert_tiered\n";
+        os << "    weights-disk-tier: false\n";
+        os << "    host-pool-mib: " << pl.host_pool_mib << "\n";
+        char pin_buf[32];
+        std::snprintf(pin_buf, sizeof(pin_buf), "%.2f", pl.expert_pin_top);
+        os << "    expert-pin-top: " << pin_buf << "\n";
+    }
+    if (pl.vision_in_ram) os << "    vision-tower-placement: ram\n";
+    if (pl.checkpoint_slots > 0) {
+        os << "    checkpoint-slots: " << pl.checkpoint_slots << "\n";
+        os << "    checkpoint-dtype: " << pl.checkpoint_dtype << "\n";
+        if (pl.checkpoint_draft_window) os << "    checkpoint-draft-window: true\n";
+    }
+    if (!pl.reasoning_effort.empty()) {
+        os << "    reasoning-effort: " << pl.reasoning_effort << "\n";
+        if (pl.map_high_to_medium) {
+            os << "    reasoning-effort-map:\n";
+            os << "      high: medium\n";
+        }
+        if (pl.bounded_budgets) {
+            os << "    reasoning-effort-budgets:\n";
+            os << "      low: {min-tokens: 0, max-tokens: 1024}\n";
+            os << "      medium: {min-tokens: 0, max-tokens: 4096}\n";
+            os << "      xhigh: {min-tokens: 0, max-tokens: 8192}\n";
+        }
+    }
+    os << "    metadata:\n";
+    os << "      autotuned: true\n";
+    os << "      arch: " << (cp.arch.empty() ? "unknown" : cp.arch) << "\n";
+    return os.str();
+}
+
+std::string render_standalone_yaml(const std::string& model_block) {
+    return "server:\n  host: 127.0.0.1\n  port: 8098\nmodels:\n" + model_block;
+}
+
+bool upsert_fleet_yaml(const std::string& fleet_path, const std::string& model_id,
+                       const std::string& model_block, std::string* err_out) {
+    std::ifstream in(fleet_path);
+    if (!in) {
+        *err_out = "could not open " + fleet_path;
+        return false;
+    }
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) lines.push_back(line);
+    in.close();
+
+    std::vector<std::string> blk_lines;
+    {
+        std::istringstream bs(model_block);
+        std::string bl;
+        while (std::getline(bs, bl)) blk_lines.push_back(bl);
+    }
+
+    int models_hdr = -1, groups_hdr = -1;
+    int existing_start = -1, existing_end = -1;
+    const std::string target_key = "  " + model_id + ":";
+    for (int i = 0; i < (int)lines.size(); ++i) {
+        const std::string& l = lines[(size_t)i];
+        if (!l.empty() && !std::isspace((unsigned char)l[0])) {
+            if (l.rfind("models:", 0) == 0) models_hdr = i;
+            else if (l.rfind("groups:", 0) == 0) {
+                if (existing_start >= 0 && existing_end < 0) existing_end = i;
+                groups_hdr = i;
+            } else if (existing_start >= 0 && existing_end < 0) {
+                existing_end = i;
+            }
+            continue;
+        }
+        if (models_hdr >= 0 && groups_hdr < 0) {
+            if (l.size() >= 3 && l[0] == ' ' && l[1] == ' ' && !std::isspace((unsigned char)l[2])) {
+                if (existing_start >= 0 && existing_end < 0) existing_end = i;
+                if (l.rfind(target_key, 0) == 0) existing_start = i;
+            }
+        }
+    }
+    if (existing_start >= 0 && existing_end < 0) existing_end = (int)lines.size();
+    while (existing_end > existing_start + 1 && lines[(size_t)existing_end - 1].empty()) --existing_end;
+
+    std::vector<std::string> out;
+    if (existing_start >= 0) {
+        for (int i = 0; i < existing_start; ++i) out.push_back(lines[(size_t)i]);
+        for (const std::string& bl : blk_lines) out.push_back(bl);
+        for (int i = existing_end; i < (int)lines.size(); ++i) out.push_back(lines[(size_t)i]);
+    } else if (groups_hdr >= 0) {
+        for (int i = 0; i < groups_hdr; ++i) out.push_back(lines[(size_t)i]);
+        if (!out.empty() && !out.back().empty()) out.push_back("");
+        for (const std::string& bl : blk_lines) out.push_back(bl);
+        out.push_back("");
+        for (int i = groups_hdr; i < (int)lines.size(); ++i) out.push_back(lines[(size_t)i]);
+    } else {
+        out = lines;
+        if (!out.empty() && !out.back().empty()) out.push_back("");
+        if (models_hdr < 0) out.push_back("models:");
+        for (const std::string& bl : blk_lines) out.push_back(bl);
+    }
+
+    for (std::string& ol : out) {
+        const size_t pos = ol.find("exclusive: [");
+        if (pos == std::string::npos) continue;
+        const size_t close = ol.find(']', pos);
+        if (close == std::string::npos) continue;
+        const std::string inner = ol.substr(pos + 12, close - (pos + 12));
+        if (inner.find(model_id) == std::string::npos) {
+            const std::string sep = inner.find_first_not_of(" \t") == std::string::npos ? "" : ", ";
+            ol = ol.substr(0, close) + sep + model_id + ol.substr(close);
+        }
+        break;
+    }
+
+    const std::string tmp = fleet_path + ".tmp";
+    std::ofstream wf(tmp);
+    if (!wf) {
+        *err_out = "could not write " + tmp;
+        return false;
+    }
+    for (const std::string& ol : out) wf << ol << "\n";
+    wf.close();
+    if (!wf || std::rename(tmp.c_str(), fleet_path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        *err_out = "failed renaming updated fleet.yaml";
+        return false;
+    }
+    return true;
+}
+
+int run_rad_tune_child(const char* argv0, const std::string& model, int64_t ctx, int seqs,
+                       const std::string& kv) {
+    std::string exe = "rad-tune";
+    if (argv0) {
+        std::string p(argv0);
+        size_t sl = p.find_last_of('/');
+        if (sl != std::string::npos) exe = p.substr(0, sl + 1) + "rad-tune";
+    }
+    const std::string kv_flag = (kv == "bf16") ? "bf16" : "i8";
+    const std::string ctx_s = std::to_string(ctx);
+    const std::string seq_s = std::to_string(seqs);
+    const pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        const char* args[] = {
+            exe.c_str(), "--cold-vram", "-m", model.c_str(), "--max-ctx", ctx_s.c_str(),
+            "--max-seqs", seq_s.c_str(), "--kv-cache-dtype", kv_flag.c_str(), nullptr};
+        execvp(exe.c_str(), const_cast<char* const*>(args));
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+}  /* namespace */
+
+int main(int argc, char** argv) {
+    std::string model, id_override, emit_yaml, fleet_yaml, profile = "agent";
+    std::vector<std::string> aliases;
+    int64_t req_ctx = 65536;
+    double vram_gib_ov = -1.0, ram_gib_ov = -1.0;
+    bool apply = false, tune_kernels = false, as_json = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&](const char* w) { return rad_flag_value("rad-autotune", argc, argv, &i, w); };
+        if (a == "-h" || a == "--help") { usage(); return 0; }
+        else if (a == "-m" || a == "--model") model = next("--model");
+        else if (a == "--id") id_override = next("--id");
+        else if (a == "--aliases") aliases = rad_split_list(next("--aliases"));
+        else if (a == "--target-ctx") req_ctx = rad_flag_int("rad-autotune", "--target-ctx", next("--target-ctx"), 1024, 1048576);
+        else if (a == "--profile") profile = next("--profile");
+        else if (a == "--vram-gib") vram_gib_ov = std::strtod(next("--vram-gib"), nullptr);
+        else if (a == "--ram-gib") ram_gib_ov = std::strtod(next("--ram-gib"), nullptr);
+        else if (a == "--emit-yaml") emit_yaml = next("--emit-yaml");
+        else if (a == "--fleet-yaml") fleet_yaml = next("--fleet-yaml");
+        else if (a == "--apply") apply = true;
+        else if (a == "--tune-kernels") tune_kernels = true;
+        else if (a == "--json") as_json = true;
+        else if (!a.empty() && a[0] != '-' && model.empty()) model = a;
+        else {
+            std::fprintf(stderr, "rad-autotune: unrecognised argument '%s'\n", a.c_str());
+            return 2;
+        }
+    }
+    if (model.empty()) { usage(); return 2; }
+    if (profile != "agent" && profile != "fast" && profile != "max-ctx") {
+        std::fprintf(stderr, "rad-autotune: --profile must be agent, fast, or max-ctx\n");
+        return 2;
+    }
+
+    RadFile f;
+    if (f.open(model.c_str()) < 0) return 1;
+    const ContainerMeta cm(f);
+    const ContainerProfile cp = inspect_container(f, cm.meta, model, id_override);
+
+    int64_t vram_mib = 16384;
+    if (vram_gib_ov > 0.0) {
+        vram_mib = (int64_t)std::llround(vram_gib_ov * 1024.0);
+    } else {
+        RadDeviceProps dp{};
+        if (rad_dev_props(0, &dp) >= 0 && !dp.is_host_backend && dp.vram_bytes > 0)
+            vram_mib = dp.vram_bytes / (1024ll * 1024ll);
+    }
+    const int64_t avail_ram_mib =
+        ram_gib_ov > 0.0 ? (int64_t)std::llround(ram_gib_ov * 1024.0) : read_avail_ram_mib();
+
+    const TunedPlan pl = synthesize_plan(cp, req_ctx, profile, vram_mib, avail_ram_mib, aliases);
+    const std::string block = render_model_block(cp, pl, model);
+    const std::string full_yaml = render_standalone_yaml(block);
+
+    if (!emit_yaml.empty()) {
+        std::ofstream wf(emit_yaml);
+        if (!wf) {
+            std::fprintf(stderr, "rad-autotune: failed writing %s\n", emit_yaml.c_str());
+            return 1;
+        }
+        wf << full_yaml;
+    }
+
+    bool applied = false;
+    if (apply) {
+        if (fleet_yaml.empty()) {
+            std::fprintf(stderr, "rad-autotune: --apply requires --fleet-yaml <path>\n");
+            return 2;
+        }
+        std::string err;
+        if (!upsert_fleet_yaml(fleet_yaml, cp.id, block, &err)) {
+            std::fprintf(stderr, "rad-autotune: %s\n", err.c_str());
+            return 1;
+        }
+        applied = true;
+    }
+
+    int kernel_rc = 0;
+    if (tune_kernels) {
+        kernel_rc = run_rad_tune_child(argv[0], model, pl.target_ctx, pl.max_num_seqs, pl.kv_cache_dtype);
+    }
+
+    if (as_json) {
+        std::printf(
+            "{\n"
+            "  \"id\": \"%s\",\n"
+            "  \"arch\": \"%s\",\n"
+            "  \"quant\": \"%s\",\n"
+            "  \"placement\": \"%s\",\n"
+            "  \"max_model_len\": %lld,\n"
+            "  \"max_num_seqs\": %d,\n"
+            "  \"kv_cache_dtype\": \"%s\",\n"
+            "  \"est_vram_gib\": %.2f,\n"
+            "  \"vram_gib\": %.2f,\n"
+            "  \"has_vision\": %s,\n"
+            "  \"vision_in_ram\": %s,\n"
+            "  \"has_drafter\": %s,\n"
+            "  \"has_linear_attn\": %s,\n"
+            "  \"reasoning_guard\": %s,\n"
+            "  \"applied_fleet_yaml\": %s,\n"
+            "  \"yaml_block\": \"%s\"\n"
+            "}\n",
+            json_escape(cp.id).c_str(), json_escape(cp.arch).c_str(), json_escape(cp.quant).c_str(),
+            pl.placement.c_str(), (long long)pl.target_ctx, pl.max_num_seqs,
+            pl.kv_cache_dtype.c_str(), pl.est_vram_gib, (double)vram_mib / 1024.0,
+            cp.has_vision ? "true" : "false", pl.vision_in_ram ? "true" : "false",
+            cp.has_drafter ? "true" : "false", cp.has_linear_attn ? "true" : "false",
+            pl.reasoning_effort.empty() ? "false" : "true", applied ? "true" : "false",
+            json_escape(block).c_str());
+    } else {
+        std::printf("rad-autotune: %s (%s, %.2f GiB weights, est VRAM %.2f / %.2f GiB)\n",
+                    cp.id.c_str(), pl.placement.c_str(), (double)cp.total_bytes / (1024.0 * 1024.0 * 1024.0),
+                    pl.est_vram_gib, (double)vram_mib / 1024.0);
+        if (applied) std::printf("Updated fleet YAML: %s\n", fleet_yaml.c_str());
+        if (!emit_yaml.empty()) std::printf("Wrote YAML: %s\n", emit_yaml.c_str());
+        std::printf("\n%s", full_yaml.c_str());
+    }
+    return kernel_rc != 0 ? kernel_rc : 0;
+}

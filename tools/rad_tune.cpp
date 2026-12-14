@@ -63,6 +63,11 @@ void usage() {
         "                     draft depth to declare at (default auto: the container's "
         "own). It puts\n"
         "                     the drafter's kernels in the measured graph.\n"
+        "      --cold-vram    flush GPU L2/MALL (>=64 MiB) before decode (M<=64) reps and\n"
+        "                     measure 1 launch/rep so decode tiles do not tune on L2 cache\n"
+        "      --min-gain-pct F\n"
+        "                     require at least F%% speedup over defaults to store a non-default\n"
+        "                     choice (default 1.5 on M<=64 under --cold-vram, else 0)\n"
         "      --dry-run      list what would be measured and stop\n"
         "  -v, --verbose      print every candidate, not just the winner\n"
         "  -h, --help\n");
@@ -155,6 +160,8 @@ struct Rank {
     std::vector<std::vector<uint8_t>> host;  /* the draw, only ever a copy source */
     DevBuf    scratch;
     int64_t   scratch_bytes = 0;
+    DevBuf    flush_a, flush_b;
+    int64_t   flush_bytes = 0;
 };
 
 /* Streams die with the request, every way out of it, skips included. */
@@ -320,8 +327,18 @@ double max_rel_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b
  * this would time host submission. For a collective that is doubly true -- the exchange's cost is
  * the wait for the peer, and the wait happens on the card, so a rank timed alone would report a
  * local copy. */
+int flush_l2_all(std::vector<Rank>& rs) {
+    for (Rank& r : rs) {
+        if (!r.flush_a.p || !r.flush_b.p || r.flush_bytes <= 0) continue;
+        if (rad_dev_set(r.rank) < 0) return RAD_E_DEVICE;
+        if (rad_memcpy_async(r.flush_b.p, r.flush_a.p, r.flush_bytes, r.stream) < 0)
+            return RAD_E_STATE;
+    }
+    return RAD_OK;
+}
+
 double time_point(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g,
-                  int reps, int iters, double* spread_pct) {
+                  int reps, int iters, bool cold_flush, double* spread_pct) {
     if (const int z = zero_scratch(rs)) return (double)z;
 
     /* A warm-up launch; its status decides whether this candidate serves the shape at all. */
@@ -329,14 +346,21 @@ double time_point(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g
     if (w < 0) return (double)w;
     if (const int s = sync_all(rs)) return (double)s;
 
+    const int eff_reps = cold_flush ? std::max(reps, 9) : reps;
+    const int eff_iters = cold_flush ? 1 : iters;
+
     std::vector<double> us;
-    us.reserve((size_t)reps);
-    for (int r = 0; r < reps; ++r) {
+    us.reserve((size_t)eff_reps);
+    for (int r = 0; r < eff_reps; ++r) {
+        if (cold_flush) {
+            if (const int fl = flush_l2_all(rs)) return (double)fl;
+            if (const int sy = sync_all(rs)) return (double)sy;
+        }
         const auto t0 = std::chrono::steady_clock::now();
-        if (const int s = launch_all(row, rs, g, iters)) return (double)s;
+        if (const int s = launch_all(row, rs, g, eff_iters)) return (double)s;
         if (const int s = sync_all(rs)) return (double)s;
         const auto t1 = std::chrono::steady_clock::now();
-        us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / iters);
+        us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / eff_iters);
     }
     std::sort(us.begin(), us.end());
     if (spread_pct)
@@ -384,6 +408,8 @@ int main(int argc, char** argv) {
     int      wire_lossy = 0;             /* the engine's --tp-wire wht6 */
     int64_t  wire_min_kb = 128;          /* the engine's --tp-wire-min-kb */
     bool     dry = false, verbose = false;
+    bool     cold_vram = false;
+    double   min_gain_pct = -1.0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -426,12 +452,24 @@ int main(int argc, char** argv) {
                        ? -1 : (int)rad_flag_int("rad-tune", "--num-speculative-tokens", v, 0,
                                                 INT32_MAX);
         }
+        else if (a == "--cold-vram") cold_vram = true;
+        else if (a == "--min-gain-pct") {
+            const char* v = next("--min-gain-pct");
+            char* end = nullptr;
+            const double val = std::strtod(v, &end);
+            if (!v[0] || !end || *end != '\0' || !std::isfinite(val) || val < 0.0 || val > 90.0) {
+                std::fprintf(stderr, "rad-tune: --min-gain-pct must be in [0, 90], got '%s'\n", v);
+                return 2;
+            }
+            min_gain_pct = val;
+        }
         else if (a == "--dry-run") dry = true;
         else if (a == "-v" || a == "--verbose") verbose = true;
         else { std::fprintf(stderr, "rad-tune: unrecognised argument '%s'. Try --help.\n",
                             a.c_str()); return 2; }
     }
     if (model.empty()) { usage(); return 2; }
+    if (min_gain_pct < 0.0) min_gain_pct = cold_vram ? 1.5 : 0.0;
 
     RadFile f;
     if (f.open(model.c_str()) < 0) return 1;
@@ -772,6 +810,25 @@ int main(int argc, char** argv) {
             (void)sync_all(rs);
             continue;                    /* the reason is already counted */
         }
+
+        const bool cold_flush = cold_vram && M <= 64;
+        if (cold_flush) {
+            constexpr int64_t kFlushBytes = 64ll * 1024 * 1024;
+            for (Rank& r : rs) {
+                if (rad_dev_set(r.rank) < 0) continue;
+                r.flush_a.p = rad_dev_alloc(kFlushBytes, RAD_MEM_DEVICE);
+                r.flush_b.p = rad_dev_alloc(kFlushBytes, RAD_MEM_DEVICE);
+                if (r.flush_a.p && r.flush_b.p) {
+                    r.flush_bytes = kFlushBytes;
+                    (void)rad_memset_async(r.flush_a.p, 0x5a, kFlushBytes, r.stream);
+                } else {
+                    if (r.flush_a.p) { rad_dev_free(r.flush_a.p, RAD_MEM_DEVICE); r.flush_a.p = nullptr; }
+                    if (r.flush_b.p) { rad_dev_free(r.flush_b.p, RAD_MEM_DEVICE); r.flush_b.p = nullptr; }
+                }
+            }
+            (void)sync_all(rs);
+        }
+
         if (world > 1) rad_dev_set(0);
 
         /* One geometry per candidate, built up front. As at issue, the chosen values are appended
@@ -787,7 +844,7 @@ int main(int argc, char** argv) {
         std::vector<double> best_us((size_t)n_var, -1.0), spread((size_t)n_var, 0.0);
         for (int v = 0; v < n_var; ++v) {
             double sp = 0;
-            best_us[(size_t)v] = time_point(*row, rs, gv[(size_t)v], reps, iters, &sp);
+            best_us[(size_t)v] = time_point(*row, rs, gv[(size_t)v], reps, iters, cold_flush, &sp);
             spread[(size_t)v] = sp;
         }
 
@@ -820,6 +877,10 @@ int main(int argc, char** argv) {
         for (int v = 0; v < n_var; ++v)
             if (best_us[(size_t)v] > 0 && (win < 0 || best_us[(size_t)v] < best_us[(size_t)win]))
                 win = v;
+        if (win > 0 && min_gain_pct > 0.0 && best_us[0] > 0.0 && (!cold_vram || M <= 64)) {
+            const double req_us = best_us[0] * (1.0 - min_gain_pct / 100.0);
+            if (best_us[(size_t)win] > req_us) win = 0;
+        }
 
         if (win < 0) {
             std::printf("  %-22s %-46s no candidate served it (%s/%s, %d tried of %lld)\n",
