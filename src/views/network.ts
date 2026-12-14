@@ -58,6 +58,8 @@ export function getRemoteCopyCommand(
   anthropicMessagesUrl: string
   dashboardUrl: string
   portlessBaseUrl: string
+  httpsTailnetUrl: string
+  httpsTailnetBaseUrl: string
   bindWarning: string
   isRemoteReachable: boolean
 } {
@@ -71,6 +73,8 @@ export function getRemoteCopyCommand(
     anthropicMessagesUrl: info.anthropicMessagesUrl,
     dashboardUrl: info.dashboardUrl,
     portlessBaseUrl: info.portlessBaseUrl,
+    httpsTailnetUrl: info.httpsTailnetUrl,
+    httpsTailnetBaseUrl: info.httpsTailnetBaseUrl,
     bindWarning: info.bindWarning,
     isRemoteReachable: info.isRemoteReachable,
   }
@@ -320,6 +324,7 @@ export function renderNetworkView(
     anthropicMessagesUrl,
     dashboardUrl,
     portlessBaseUrl,
+    httpsTailnetBaseUrl,
     bindWarning,
     isRemoteReachable,
   } = getRemoteCopyCommand(
@@ -384,7 +389,7 @@ export function renderNetworkView(
     return
   }
 
-  const localhostOnly = tel.serverHost === "127.0.0.1"
+  const localhostOnly = tel.serverHost === "127.0.0.1" && !httpsTailnetBaseUrl
   const panelTitle = localhostOnly
     ? "Running Locally Only (127.0.0.1) — Select Tailscale or LAN Above to Share"
     : isRemoteReachable
@@ -417,6 +422,10 @@ export function renderNetworkView(
             {
               key: "OpenAI / Hermes",
               value: portlessBaseUrl ? `${openAiBaseUrl}  (${portlessBaseUrl})` : openAiBaseUrl,
+            },
+            {
+              key: "HTTPS Tailnet",
+              value: httpsTailnetBaseUrl || (tel.tailscaleOnline ? "Off — run 'radtui https enable'" : "Tailscale offline"),
             },
             { key: "Anthropic API", value: anthropicMessagesUrl },
             { key: "Web Dashboard", value: dashboardUrl },

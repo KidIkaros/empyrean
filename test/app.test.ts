@@ -21,7 +21,9 @@ import {
   generateSystemdUnit,
   getLocalProbeHost,
   needsMediumReasoning,
+  parseFleetStatus,
   parseRadianceStats,
+  parseTailscaleServeHttpsUrl,
   runDoctorChecks,
 } from "../src/system.ts"
 
@@ -550,7 +552,50 @@ test("parseRadianceStats detects stalls/evictions, generateSystemdUnit renders c
   assert.ok(unit.includes(`PIDFile=${PATHS.pidFile}`))
   assert.ok(unit.includes(`ExecStart=/usr/bin/env node --no-warnings ${join(PATHS.appRoot, "src", "index.ts")} start qwen38 --tailnet --port 8098`))
   assert.ok(unit.includes(`ExecStop=/usr/bin/env node --no-warnings ${join(PATHS.appRoot, "src", "index.ts")} stop`))
+  assert.ok(unit.includes(`EnvironmentFile=-${PATHS.envFile}`))
   assert.ok(unit.includes("TimeoutStartSec=180"))
+  assert.ok(unit.includes("TimeoutStopSec=45"))
+
+  const fleet = parseFleetStatus({
+    version: "2.0.0",
+    uptime_s: 120,
+    models: [
+      { id: "qwen3.8-27b-iq3r-s-v4", state: "cold", in_flight: 0, waiting: 0, aliases: ["default", "qwen38"] },
+      { id: "qwen3.8-27b-iq3r-s-v4:lora", adapter: true, state: "cold" },
+      { id: "gemma4-e4b-w4a8", state: "resident", in_flight: 1, waiting: 0, aliases: ["fast"] },
+    ],
+  })
+  assert.ok(fleet)
+  assert.equal(fleet.models.length, 2)
+  assert.equal(fleet.models[0]?.aliases[0], "default")
+  assert.equal(fleet.models[1]?.state, "resident")
+
+  const serveJson = JSON.stringify({
+    Web: {
+      "box.example.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:8081" } } },
+      "box.example.ts.net:8443": { Handlers: { "/": { Proxy: "http://127.0.0.1:8098" } } },
+    },
+  })
+  assert.equal(parseTailscaleServeHttpsUrl(serveJson, 8098), "https://box.example.ts.net:8443")
+  assert.equal(parseTailscaleServeHttpsUrl(serveJson, 8081), "https://box.example.ts.net")
+  assert.equal(parseTailscaleServeHttpsUrl(serveJson, 9999), "")
+
+  const tlsInfo = buildEndpointInfo(DEFAULT_USER_CONFIG, {
+    ...createAppContext().telemetry,
+    serverRunning: true,
+    serverHost: "127.0.0.1",
+    serverPort: 8098,
+    tailscaleOnline: true,
+    tailscaleDnsName: "box.example.ts.net",
+    tailscaleHttpsUrl: "https://box.example.ts.net:8443",
+  })
+  assert.equal(tlsInfo.isRemoteReachable, true)
+  assert.equal(tlsInfo.bindWarning, "")
+  assert.equal(tlsInfo.openAiBaseUrl, "https://box.example.ts.net:8443/v1")
+  assert.equal(tlsInfo.httpsTailnetBaseUrl, "https://box.example.ts.net:8443/v1")
+
+  const presets = discoverPresets()
+  assert.equal(presets[0]?.id, "fleet")
 
   const sampleLog = [
     "I server listening on 0.0.0.0:8098",

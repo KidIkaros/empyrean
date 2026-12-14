@@ -52,6 +52,7 @@ export function renderModelsView(
   const visible = getVisiblePresets(st)
 
   const shortListLabel = (p: PresetItem): string => {
+    if (p.id === "fleet") return "Fleet Mode (★ Paid-API)"
     if (p.id === "qwen38") return "Qwen 3.8 27B (★ Best)"
     if (p.id === "gemma4") return "Gemma 4 E4B (⚡ Fast)"
     if (p.id === "qwen4-df2") return "Qwen 4 35B · DFlash2"

@@ -94,6 +94,7 @@ export interface VallumSettings {
 export interface RadTuiUserConfig {
   bindMode: BindMode
   port: number
+  tailscaleHttpsPort: number
   apiKey: string
   ctxOverride: number | null
   kvOverride: "" | "i8" | "i4r" | "bf16"
@@ -130,12 +131,14 @@ export const PATHS = {
   nativeBin: join(APP_ROOT, "dist", "radtui"),
   userConfigDir: join(homedir(), ".config", "radtui"),
   userConfigFile: join(homedir(), ".config", "radtui", "config.json"),
+  envFile: join(homedir(), ".config", "radtui", "env"),
   systemdUserDir: join(homedir(), ".config", "systemd", "user"),
 } as const
 
 export const DEFAULT_USER_CONFIG: RadTuiUserConfig = {
   bindMode: "localhost",
   port: 8098,
+  tailscaleHttpsPort: 8443,
   apiKey: "",
   ctxOverride: 65536,
   kvOverride: "",

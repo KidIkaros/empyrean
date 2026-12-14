@@ -5,10 +5,14 @@ Calm Terminal UI and CLI for starting tuned Radiance models, connecting **OMH (`
 ## Quick Start
 
 ```bash
-radtui               # Open interactive TUI (use ↑/↓, Enter, Esc)
-radtui omh qwen38    # Start Qwen 3.8 27B -> open local OMH -> clean stop on exit
-radtui doctor        # Run 9-point health check (drives, VRAM/ports, Tailscale, UFW, OMH)
-radtui guide         # Printable plain-English daily cheat sheet
+radtui                        # Open interactive TUI (use ↑/↓, Enter, Esc)
+radtui service install --fleet && radtui service start
+                              # Always-on Paid-API Fleet via systemd --user
+radtui https enable           # Expose Tailscale HTTPS (:8443 -> 127.0.0.1:8098)
+radtui fleet status           # Inspect resident/standby fleet models & queues
+radtui omh qwen38             # Start Qwen 3.8 27B -> open local OMH -> clean stop on exit
+radtui doctor                 # Run 9-point health check (drives, VRAM/ports, Tailscale, UFW, OMH)
+radtui guide                  # Printable plain-English daily cheat sheet
 ```
 
 ## TUI Navigation (3 Keys Everywhere)
@@ -35,9 +39,11 @@ radtui guide         # Printable plain-English daily cheat sheet
 | `radtui search <query>` | Search Hugging Face models tagged `[RAD]` vs `[AUTO-CONVERT]` |
 | `radtui download <repo>` | Pull via `hf` CLI and auto-convert non-`.rad` weights to `.rad` (`--dry-run` supported) |
 | `radtui stop [--force]` | Cleanly stop Radiance and free GPU VRAM |
-| `radtui status [--json]` | Show PID, model, VRAM, live `/stats`, Tailscale IP, and URLs |
+| `radtui status [--json]` | Show PID, model, VRAM, live `/stats`, Fleet state, Tailscale HTTPS, and URLs |
+| `radtui fleet [status\|warm\|unload\|reload]` | Manage multi-model Fleet (`on-demand` model load/unload & hot YAML reload) |
+| `radtui https [enable\|disable\|status]` | Toggle Tailscale Serve HTTPS proxy on `:8443 -> 127.0.0.1:8098` (keeps `:443` untouched) |
 | `radtui watch [--once]` | Stream live GPU VRAM, `/stats` queue/stall alerts, and log tail in terminal |
-| `radtui service <action>` | Install/start/stop/status/uninstall user systemd unit (`radtui-radiance.service`) |
+| `radtui service <action>` | Install/start/stop/status/uninstall user systemd unit (`--fleet` supported) |
 | `radtui test` | Live API self-test (`/health`, `/v1/models`, `/stats`, 1-shot TTFT + `tok/s`) |
 | `radtui url` | Print OpenAI `/v1`, Anthropic `/v1/messages`, Web UI `/`, and OMH commands |
 | `radtui omh [preset]` | Start model if needed, launch local `omh-tui` Hermes, and stop on exit (`--keep-alive` to keep running) |

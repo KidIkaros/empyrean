@@ -134,17 +134,51 @@ export function renderHomeView(
         )
       }
     }
-    const baseApiUrl = tel.portlessUrl ? `${tel.portlessUrl}/v1` : `http://${bindHost}:${tel.serverPort}/v1`
+    const baseApiUrl = tel.tailscaleHttpsUrl
+      ? `${tel.tailscaleHttpsUrl.replace(/\/$/, "")}/v1`
+      : tel.portlessUrl
+        ? `${tel.portlessUrl}/v1`
+        : `http://${bindHost}:${tel.serverPort}/v1`
     const hasStall = Boolean(tel.liveStats?.stallAlert)
+    const fleetOpen = tel.fleet?.models.find((m) => {
+      const s = m.state.toLowerCase()
+      return s === "resident" || s === "open"
+    })
+    const fleetLoading = tel.fleet?.models.find((m) => m.state.toLowerCase() === "loading")
     const statusLabel = tel.apiReady
       ? hasStall
         ? `⚠ ${tel.liveStats!.stallAlert}`
-        : `Running ${activeName} · ${statsBits.length > 0 ? statsBits.join(" · ") : baseApiUrl}`
+        : tel.fleet
+          ? fleetOpen
+            ? `Fleet (${activeName}) · ${statsBits.length > 0 ? statsBits.join(" · ") : baseApiUrl}`
+            : fleetLoading
+              ? `Fleet loading ${fleetLoading.id}${fleetLoading.loadPhase ? ` (${fleetLoading.loadPhase})` : ""}...`
+              : `Fleet Standby · ${tel.fleet.models.length} models ready on demand (0 GB active)`
+          : `Running ${activeName} · ${statsBits.length > 0 ? statsBits.join(" · ") : baseApiUrl}`
       : tel.serverRunning
         ? tel.authRequired
           ? `Running ${activeName || "model"} (API key required — press [k] in Share or set key)`
           : `Starting ${activeName || "model"} in the background...`
         : "No AI model running right now — pick an action below to begin"
+
+    const tone = hasStall
+      ? "warning"
+      : tel.apiReady
+        ? tel.fleet && !fleetOpen && fleetLoading
+          ? "warning"
+          : "success"
+        : tel.serverRunning
+          ? "warning"
+          : "primary"
+    const badgeStatus = hasStall
+      ? "warn"
+      : tel.apiReady
+        ? tel.fleet && !fleetOpen && fleetLoading
+          ? "warn"
+          : "ok"
+        : tel.serverRunning
+          ? "warn"
+          : "info"
 
     const spec: Spec = {
       root: "home-status",
@@ -153,7 +187,7 @@ export function renderHomeView(
           type: "Panel",
           props: {
             title: "RX 9060 XT Workstation",
-            tone: hasStall ? "warning" : tel.apiReady ? "success" : tel.serverRunning ? "warning" : "primary",
+            tone,
           },
           children: ["status-badge", "gpu-meter"],
         },
@@ -161,7 +195,7 @@ export function renderHomeView(
           type: "StatusBadge",
           props: {
             label: statusLabel,
-            status: hasStall ? "warn" : tel.apiReady ? "ok" : tel.serverRunning ? "warn" : "info",
+            status: badgeStatus,
           },
         },
         "gpu-meter": {

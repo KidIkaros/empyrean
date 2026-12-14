@@ -41,6 +41,22 @@ export interface LiveRadianceStats {
   stallAlert: string
 }
 
+export interface FleetModelInfo {
+  id: string
+  state: string
+  inFlight: number
+  waiting: number
+  aliases: string[]
+  placement: string
+  loadPhase?: string
+}
+
+export interface FleetSnapshot {
+  version: string
+  uptimeS: number
+  models: FleetModelInfo[]
+}
+
 export interface TelemetrySnapshot {
   timestamp: number
   vramUsedBytes: number
@@ -58,10 +74,13 @@ export interface TelemetrySnapshot {
   loadedMaxCtx: number
   loadSeconds: number | null
   liveStats: LiveRadianceStats | null
+  fleet: FleetSnapshot | null
   portlessUrl: string
   tailscaleOnline: boolean
   tailscaleIp: string
   tailscaleHost: string
+  tailscaleDnsName: string
+  tailscaleHttpsUrl: string
   tailscalePeers: Array<{ name: string; ip: string; online: boolean; os: string }>
   lanIp: string
   vallumAvailable: boolean
@@ -237,6 +256,64 @@ export function parseRadianceStats(raw: unknown): LiveRadianceStats | null {
   }
 }
 
+export function parseFleetStatus(raw: unknown): FleetSnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  if (!Array.isArray(r.models)) return null
+  const models: FleetModelInfo[] = []
+  for (const item of r.models) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue
+    const m = item as Record<string, unknown>
+    if (m.adapter === true) continue
+    const id = typeof m.id === "string" ? m.id : ""
+    if (!id) continue
+    const lp =
+      m.load_progress && typeof m.load_progress === "object" && !Array.isArray(m.load_progress)
+        ? (m.load_progress as Record<string, unknown>)
+        : null
+    models.push({
+      id,
+      state: typeof m.state === "string" ? m.state : "unknown",
+      inFlight: typeof m.in_flight === "number" ? m.in_flight : 0,
+      waiting: typeof m.waiting === "number" ? m.waiting : 0,
+      aliases: Array.isArray(m.aliases) ? m.aliases.filter((a): a is string => typeof a === "string") : [],
+      placement: typeof m.placement === "string" ? m.placement : "",
+      loadPhase: typeof lp?.phase === "string" ? lp.phase : undefined,
+    })
+  }
+  return {
+    version: typeof r.version === "string" ? r.version : "",
+    uptimeS: typeof r.uptime_s === "number" ? r.uptime_s : 0,
+    models,
+  }
+}
+
+export function parseTailscaleServeHttpsUrl(rawJson: string, localPort: number): string {
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      Web?: Record<string, { Handlers?: Record<string, { Proxy?: string }> }>
+    }
+    if (!parsed.Web || typeof parsed.Web !== "object") return ""
+    const expected = new Set([
+      `http://127.0.0.1:${localPort}`,
+      `http://localhost:${localPort}`,
+    ])
+    for (const [hostPort, cfg] of Object.entries(parsed.Web)) {
+      const proxyRaw = cfg?.Handlers?.["/"]?.Proxy ?? ""
+      const proxy = proxyRaw.replace(/\/$/, "")
+      if (!expected.has(proxy)) continue
+      const idx = hostPort.lastIndexOf(":")
+      if (idx <= 0) continue
+      const host = hostPort.slice(0, idx)
+      const port = hostPort.slice(idx + 1)
+      return port === "443" ? `https://${host}` : `https://${host}:${port}`
+    }
+    return ""
+  } catch {
+    return ""
+  }
+}
+
 export async function probePortlessUrl(name = "radiance"): Promise<string> {
   if (!existsSync(PATHS.portlessBin)) return ""
   try {
@@ -297,6 +374,7 @@ export async function pollTelemetry(
   let loadedMaxCtx = 0
   let loadSeconds: number | null = null
   let liveStats: LiveRadianceStats | null = null
+  let fleet: FleetSnapshot | null = null
 
   const probeHost = getLocalProbeHost(serverHost)
   const headers: Record<string, string> = {}
@@ -347,40 +425,72 @@ export async function pollTelemetry(
 
   if (apiReady || healthOk) {
     try {
-      const ctrlS = new AbortController()
-      const timerS = setTimeout(() => ctrlS.abort(), 700)
+      const ctrlF = new AbortController()
+      const timerF = setTimeout(() => ctrlF.abort(), 700)
       try {
-        const sResp = await fetch(`http://${probeHost}:${serverPort}/stats`, {
-          signal: ctrlS.signal,
+        const fResp = await fetch(`http://${probeHost}:${serverPort}/admin/fleet`, {
+          signal: ctrlF.signal,
           headers,
         })
-        if (sResp.ok) {
-          liveStats = parseRadianceStats(await sResp.json())
+        if (fResp.ok) {
+          fleet = parseFleetStatus(await fResp.json())
         }
       } finally {
-        clearTimeout(timerS)
+        clearTimeout(timerF)
       }
     } catch {
-      // stats unavailable
+      // single-model or unavailable
+    }
+
+    const openFleetModel = fleet?.models.find((m) => {
+      const s = m.state.toLowerCase()
+      return s === "resident" || s === "open"
+    })
+    if (fleet) {
+      loadedModelId = openFleetModel?.id ?? ""
+    }
+    if (!fleet || openFleetModel) {
+      const statsPath = openFleetModel
+        ? `/stats?model=${encodeURIComponent(openFleetModel.id)}`
+        : "/stats"
+      try {
+        const ctrlS = new AbortController()
+        const timerS = setTimeout(() => ctrlS.abort(), 700)
+        try {
+          const sResp = await fetch(`http://${probeHost}:${serverPort}${statsPath}`, {
+            signal: ctrlS.signal,
+            headers,
+          })
+          if (sResp.ok) {
+            liveStats = parseRadianceStats(await sResp.json())
+          }
+        } finally {
+          clearTimeout(timerS)
+        }
+      } catch {
+        // stats unavailable
+      }
     }
   }
 
-  const [portlessUrl, tailscaleInfo, lanIp, vallumAvailable] = await Promise.all([
+  const [portlessUrl, tailscaleInfo, tailscaleHttpsUrl, lanIp, vallumAvailable] = await Promise.all([
     probePortlessUrl(portlessName),
     (async () => {
       let tailscaleOnline = false
       let tailscaleIp = ""
       let tailscaleHost = ""
+      let tailscaleDnsName = ""
       const tailscalePeers: TelemetrySnapshot["tailscalePeers"] = []
       try {
         const { stdout } = await execFileAsync("tailscale", ["status", "--json"], { timeout: 1500 })
         const ts = JSON.parse(stdout) as {
           BackendState?: string
-          Self?: { HostName?: string; TailscaleIPs?: string[]; Online?: boolean }
+          Self?: { HostName?: string; DNSName?: string; TailscaleIPs?: string[]; Online?: boolean }
           Peer?: Record<string, { HostName?: string; TailscaleIPs?: string[]; Online?: boolean; OS?: string }>
         }
         tailscaleIp = ts.Self?.TailscaleIPs?.[0] ?? ""
         tailscaleHost = ts.Self?.HostName ?? ""
+        tailscaleDnsName = (ts.Self?.DNSName ?? "").replace(/\.$/, "")
         tailscaleOnline = ts.BackendState === "Running" && Boolean(tailscaleIp)
         if (ts.Peer) {
           for (const p of Object.values(ts.Peer)) {
@@ -396,7 +506,15 @@ export async function pollTelemetry(
       } catch {
         // tailscale missing or stopped
       }
-      return { tailscaleOnline, tailscaleIp, tailscaleHost, tailscalePeers }
+      return { tailscaleOnline, tailscaleIp, tailscaleHost, tailscaleDnsName, tailscalePeers }
+    })(),
+    (async () => {
+      try {
+        const { stdout } = await execFileAsync("tailscale", ["serve", "status", "--json"], { timeout: 1000 })
+        return parseTailscaleServeHttpsUrl(stdout, serverPort)
+      } catch {
+        return ""
+      }
     })(),
     (async () => {
       try {
@@ -437,10 +555,13 @@ export async function pollTelemetry(
     loadedMaxCtx,
     loadSeconds,
     liveStats,
+    fleet,
     portlessUrl,
     tailscaleOnline: tailscaleInfo.tailscaleOnline,
     tailscaleIp: tailscaleInfo.tailscaleIp,
     tailscaleHost: tailscaleInfo.tailscaleHost,
+    tailscaleDnsName: tailscaleInfo.tailscaleDnsName,
+    tailscaleHttpsUrl,
     tailscalePeers: tailscaleInfo.tailscalePeers,
     lanIp,
     vallumAvailable,
@@ -524,6 +645,16 @@ export function discoverPresets(): PresetItem[] {
     summary: string
   }> = [
     {
+      id: "fleet",
+      friendlyName: "Always-On Multi-Model Fleet",
+      yaml: join(PATHS.deployDir, "fleet.yaml"),
+      badge: "★ Paid-API Mode",
+      tagline: "One server, on-demand model switching, idle VRAM unload, hot reload",
+      vramNote: "0 GB idle · loads requested model automatically",
+      benchKey: byLabel.has("radiance-qwen38-tuned") ? "radiance-qwen38-tuned" : "radiance-qwen38",
+      summary: "Single persistent endpoint serving Qwen 3.8 27B, Gemma 4 E4B, and Qwen 4 35B on demand with TTL unload and hot reload.",
+    },
+    {
       id: "qwen38",
       friendlyName: "Qwen 3.8 27B",
       yaml: join(PATHS.deployDir, "qwen3.8-27b-highctx.yaml"),
@@ -569,16 +700,20 @@ export function discoverPresets(): PresetItem[] {
   for (const k of known) {
     if (!existsSync(k.yaml)) continue
     const parsed = parseSimplePresetYaml(k.yaml)
-    seenRadPaths.add(parsed.radPath)
-    let sizeGiB: number | null = null
-    try {
-      if (parsed.radPath && existsSync(parsed.radPath)) {
-        sizeGiB = statSync(parsed.radPath).size / 1024 ** 3
-      }
-    } catch {
-      // unmounted or inaccessible
+    if (k.id !== "fleet") {
+      seenRadPaths.add(parsed.radPath)
     }
-    const bench = byLabel.get(k.benchKey)
+    let sizeGiB: number | null = null
+    if (k.id !== "fleet") {
+      try {
+        if (parsed.radPath && existsSync(parsed.radPath)) {
+          sizeGiB = statSync(parsed.radPath).size / 1024 ** 3
+        }
+      } catch {
+        // unmounted or inaccessible
+      }
+    }
+    const bench = k.benchKey ? byLabel.get(k.benchKey) : undefined
     presets.push({
       id: k.id,
       friendlyName: k.friendlyName,
@@ -588,12 +723,12 @@ export function discoverPresets(): PresetItem[] {
       vramNote: k.vramNote,
       sourceType: "preset",
       yamlPath: k.yaml,
-      radPath: parsed.radPath,
-      modelId: parsed.modelId,
+      radPath: k.id === "fleet" ? "" : parsed.radPath,
+      modelId: k.id === "fleet" ? "default (fleet)" : parsed.modelId,
       sizeGiB,
       ctx: parsed.ctx,
-      kv: parsed.kv,
-      placement: parsed.placement,
+      kv: k.id === "fleet" ? "i4r / i8" : parsed.kv,
+      placement: k.id === "fleet" ? "on_demand" : parsed.placement,
       summary: k.summary,
       benchScore: bench?.score,
       benchDecode: bench?.decodeRange,
@@ -1071,6 +1206,8 @@ export interface EndpointInfo {
   anthropicMessagesUrl: string
   dashboardUrl: string
   portlessBaseUrl: string
+  httpsTailnetUrl: string
+  httpsTailnetBaseUrl: string
   localOmhProfile: string
   localOmhCmd: string
   remoteOmhCmd: string
@@ -1080,17 +1217,23 @@ export interface EndpointInfo {
 export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot): EndpointInfo {
   const port = tel.serverRunning && tel.serverPort > 0 ? tel.serverPort : cfg.port
   const localProbeHost = tel.serverRunning ? getLocalProbeHost(tel.serverHost) : "127.0.0.1"
+  const httpsTailnetUrl = tel.tailscaleHttpsUrl ? tel.tailscaleHttpsUrl.replace(/\/$/, "") : ""
+  const httpsTailnetBaseUrl = httpsTailnetUrl ? `${httpsTailnetUrl}/v1` : ""
 
   let host = "127.0.0.1"
   let isRemoteReachable = false
   let bindWarning = ""
 
-  if (tel.serverRunning) {
-    if (tel.serverHost === "127.0.0.1") {
+  if (tel.serverRunning || tel.healthOk) {
+    if (tel.serverHost === "127.0.0.1" && !httpsTailnetUrl) {
       host = "127.0.0.1"
       isRemoteReachable = false
       bindWarning =
-        "Bound to 127.0.0.1 (localhost only) — other workstations cannot connect. Restart with 'radtui start <preset> --tailnet' or '--lan'."
+        "Bound to 127.0.0.1 (localhost only) — expose securely via 'radtui https enable' (Tailscale TLS) or restart with '--tailnet'/'--lan'."
+    } else if (tel.serverHost === "127.0.0.1" && httpsTailnetUrl) {
+      host = tel.tailscaleDnsName || tel.tailscaleIp || "127.0.0.1"
+      isRemoteReachable = true
+      bindWarning = ""
     } else if (tel.serverHost === "0.0.0.0" || tel.serverHost === "::") {
       host =
         cfg.bindMode === "tailnet" && tel.tailscaleIp
@@ -1112,25 +1255,25 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
           : "127.0.0.1"
     isRemoteReachable = false
     bindWarning =
-      "Server is stopped — start with 'radtui start qwen38 --tailnet' (or '--lan' for home Wi-Fi/Ethernet)."
+      "Server is stopped — start with 'radtui start fleet' (or 'radtui service install --fleet && radtui service start')."
   }
 
   const inferredFromTarget =
     tel.serverTarget === "gemma4"
-      ? "gemma4-e4b"
+      ? "gemma4-e4b-w4a8"
       : tel.serverTarget === "qwen4" || tel.serverTarget === "qwen4-df2"
         ? "qwen4-35b-a3b-iq6r"
-        : tel.serverTarget === "qwen38"
+        : tel.serverTarget === "qwen38" || tel.serverTarget === "fleet"
           ? "qwen3.8-27b-iq3r-s-v4"
           : ""
   const modelId = tel.loadedModelId || inferredFromTarget || "qwen3.8-27b-iq3r-s-v4"
   const apiKey = cfg.apiKey.trim() || process.env.RADIANCE_API_KEY || ""
   const reasoningFlag = needsMediumReasoning(`${tel.serverTarget} ${modelId}`) ? "--reasoning medium" : ""
 
-  const openAiBaseUrl = `http://${host}:${port}/v1`
-  const anthropicBaseUrl = `http://${host}:${port}`
-  const anthropicMessagesUrl = `http://${host}:${port}/v1/messages`
-  const dashboardUrl = `http://${host}:${port}/`
+  const openAiBaseUrl = httpsTailnetBaseUrl || `http://${host}:${port}/v1`
+  const anthropicBaseUrl = httpsTailnetUrl || `http://${host}:${port}`
+  const anthropicMessagesUrl = `${anthropicBaseUrl}/v1/messages`
+  const dashboardUrl = `${anthropicBaseUrl}/`
   const portlessBaseUrl = tel.portlessUrl ? `${tel.portlessUrl.replace(/\/$/, "")}/v1` : ""
 
   const omhDir = cfg.omhProfileDir || PATHS.omhProfileDir
@@ -1160,10 +1303,97 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
     anthropicMessagesUrl,
     dashboardUrl,
     portlessBaseUrl,
+    httpsTailnetUrl,
+    httpsTailnetBaseUrl,
     localOmhProfile,
     localOmhCmd,
     remoteOmhCmd,
     curlCmd,
+  }
+}
+
+export async function reloadFleetApi(
+  cfg: RadTuiUserConfig,
+  tel: TelemetrySnapshot,
+): Promise<{ ok: boolean; status: number; message: string }> {
+  const port = tel.serverRunning && tel.serverPort > 0 ? tel.serverPort : cfg.port
+  const probeHost = getLocalProbeHost(tel.serverHost)
+  const headers: Record<string, string> = {}
+  const apiKey = cfg.apiKey.trim() || process.env.RADIANCE_API_KEY || ""
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+  try {
+    const resp = await fetch(`http://${probeHost}:${port}/admin/reload`, {
+      method: "POST",
+      headers,
+      signal: AbortSignal.timeout(15000),
+    })
+    const body = await resp.text()
+    return { ok: resp.ok, status: resp.status, message: body.trim() || `HTTP ${resp.status}` }
+  } catch (err) {
+    return { ok: false, status: 0, message: String(err) }
+  }
+}
+
+export async function manageFleetModel(
+  cfg: RadTuiUserConfig,
+  tel: TelemetrySnapshot,
+  modelId: string,
+  action: "load" | "unload" | "park",
+): Promise<{ ok: boolean; status: number; message: string }> {
+  const port = tel.serverRunning && tel.serverPort > 0 ? tel.serverPort : cfg.port
+  const probeHost = getLocalProbeHost(tel.serverHost)
+  const headers: Record<string, string> = {}
+  const apiKey = cfg.apiKey.trim() || process.env.RADIANCE_API_KEY || ""
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+  const timeoutMs = action === "load" ? 310_000 : 45_000
+  try {
+    const resp = await fetch(
+      `http://${probeHost}:${port}/admin/models/${encodeURIComponent(modelId)}/${action}`,
+      {
+        method: "POST",
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+    )
+    const body = await resp.text()
+    return { ok: resp.ok, status: resp.status, message: body.trim() || `HTTP ${resp.status}` }
+  } catch (err) {
+    return { ok: false, status: 0, message: String(err) }
+  }
+}
+
+export async function manageTailscaleHttps(
+  action: "enable" | "disable" | "status",
+  localPort: number,
+  httpsPort = 8443,
+): Promise<{ ok: boolean; url: string; output: string }> {
+  try {
+    if (action === "enable") {
+      const { stdout, stderr } = await execFileAsync(
+        "tailscale",
+        ["serve", "--bg", `--https=${httpsPort}`, `http://127.0.0.1:${localPort}`],
+        { timeout: 10_000 },
+      )
+      const { stdout: statusJson } = await execFileAsync("tailscale", ["serve", "status", "--json"], { timeout: 2500 })
+      const url = parseTailscaleServeHttpsUrl(statusJson, localPort)
+      return { ok: true, url, output: [stdout.trim(), stderr.trim()].filter(Boolean).join("\n") }
+    }
+    if (action === "disable") {
+      const { stdout, stderr } = await execFileAsync(
+        "tailscale",
+        ["serve", `--https=${httpsPort}`, "off"],
+        { timeout: 10_000 },
+      )
+      return { ok: true, url: "", output: [stdout.trim(), stderr.trim()].filter(Boolean).join("\n") }
+    }
+    const { stdout: statusJson } = await execFileAsync("tailscale", ["serve", "status", "--json"], { timeout: 2500 })
+    const url = parseTailscaleServeHttpsUrl(statusJson, localPort)
+    const { stdout: statusText } = await execFileAsync("tailscale", ["serve", "status"], { timeout: 2500 })
+    return { ok: true, url, output: statusText.trim() }
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; message?: string }
+    const msg = [e.stderr, e.stdout, e.message].filter(Boolean).join("\n").trim() || String(err)
+    return { ok: false, url: "", output: msg }
   }
 }
 
@@ -1174,7 +1404,7 @@ export function buildOmhConfigSnippets(
   const info = buildEndpointInfo(cfg, tel)
   const localBase = info.portlessBaseUrl || `http://127.0.0.1:${info.port}/v1`
   const remoteHost = tel.tailscaleIp || info.host || "<workstation-ip>"
-  const remoteBase = `http://${remoteHost}:${info.port}/v1`
+  const remoteBase = info.httpsTailnetBaseUrl || `http://${remoteHost}:${info.port}/v1`
   const reasoningNote = needsMediumReasoning(info.modelId)
     ? "For qwen3.8-27b-iq3r-s-v4, set reasoning_effort: medium (or pass --reasoning medium) so Hermes avoids HTTP 400 on high."
     : "Model accepts standard reasoning_effort."
@@ -1681,10 +1911,11 @@ After=network-online.target
 Type=forking
 PIDFile=${PATHS.pidFile}
 WorkingDirectory=${PATHS.appRoot}
+EnvironmentFile=-${PATHS.envFile}
 ExecStart=/usr/bin/env node --no-warnings ${radtuiEntry} start ${execFlags}
 ExecStop=/usr/bin/env node --no-warnings ${radtuiEntry} stop
 TimeoutStartSec=180
-TimeoutStopSec=25
+TimeoutStopSec=45
 Restart=on-failure
 RestartSec=5
 

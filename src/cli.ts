@@ -23,9 +23,12 @@ import {
   discoverRecipes,
   type DoctorCheck,
   generateSystemdUnit,
+  manageFleetModel,
+  manageTailscaleHttps,
   pollTelemetry,
   type PresetItem,
   readLogTail,
+  reloadFleetApi,
   resolveBindHost,
   runDoctorChecks,
   testRadianceApi,
@@ -77,8 +80,16 @@ OMH (oh-my-hermes) Synergy:
 
 Endpoints, Named Local URL & Agent Tools:
   radtui url                      Print OpenAI /v1, Anthropic /v1/messages, Dashboard /, and OMH cmds
+  radtui https enable|disable|status [--https-port 8443]
+                                  Expose local :8098 over Tailscale TLS without changing port 443
   radtui proxy start|stop|status  Manage named local URL (http://radiance.localhost:1355 via portless)
   radtui mcp                      Run stdio MCP server (tui/agent) for driving a live radtui UI
+
+Fleet Lifecycle (Multi-Model Paid-API Mode):
+  radtui fleet [status]           Show resident/standby fleet models, aliases, and queues
+  radtui fleet warm|unload|park <model>
+                                  Pre-warm or unload a fleet model immediately
+  radtui fleet reload             Hot-reload fleet.yaml via POST /admin/reload without dropping clients
 
 Hugging Face Download & Auto-Convert:
   radtui search <query> [--limit N]  Search Hugging Face repos ([RAD] vs [AUTO-CONVERT])
@@ -94,7 +105,8 @@ Monitoring & Systemd Service:
   radtui watch [--once] [--interval 2] [--lines 8]
                                   Stream live GPU VRAM, /stats queue/stalls, and log tail
   radtui service <action>         install|start|stop|status|uninstall radtui-radiance.service
-    --preset ID                   Preset to run under systemd (default: saved or qwen38)
+    --fleet                       Install always-on multi-model fleet on localhost (with --https)
+    --preset ID                   Preset to run under systemd (default: qwen38)
     --tailnet | --lan | --localhost
     --port N                      Listen port (default: 8098)
 
@@ -111,7 +123,9 @@ export function formatGuideText(): string {
   Radiance & OMH Quick Cheat Sheet (RX 9060 XT · 16 GiB VRAM)
 ====================================================================
 
-1. Best Daily Models
+1. Best Daily Models & Always-On Fleet
+   • fleet     Multi-Model Fleet       [★ Paid-API Mode]
+               Always-on daemon on :8098; loads qwen38 / gemma4 / qwen4 on demand & unloads when idle
    • qwen38    Qwen 3.8 27B + DFlash2  [★ Best for OMH & coding]
                Fits 100% in VRAM at 64K ctx · 62-82 tok/s · passes OMH 3/3
                Always pass '--reasoning medium' (radtui omh adds it automatically!)
@@ -120,7 +134,11 @@ export function formatGuideText(): string {
    • qwen4-df2 Qwen 4 35B MoE DFlash2  [Large MoE, hybrid GPU + RAM]
    • qwen4     Qwen 4 35B MoE MTP      [Large MoE, hybrid GPU + RAM]
 
-2. Everyday OMH Flow (One Command)
+2. Everyday OMH & Paid-API Flow
+   radtui service install --fleet      Run always-on Fleet via systemd --user
+   radtui service start                Start background daemon (+ restart on failure)
+   radtui https enable                 Expose HTTPS URL via Tailscale (:8443 -> :8098)
+   radtui fleet status | reload        Inspect models or hot-reload fleet.yaml live
    radtui omh qwen38                   Start Qwen 3.8 27B -> open OMH -> auto-stop on exit
    radtui omh qwen38 --keep-alive      Keep Radiance loaded after OMH exits
    radtui stop                         Stop Radiance manually and free GPU VRAM
@@ -249,6 +267,12 @@ export async function cmdStatus(cfg: RadTuiUserConfig, asJson: boolean): Promise
     console.log(`Listen      : ${tel.serverHost}:${tel.serverPort}`)
   }
   console.log(`GPU VRAM    : ${usedGB} / ${totalGB} GB (${(tel.vramRatio * 100).toFixed(0)}%)`)
+  if (tel.fleet) {
+    const fleetLine = tel.fleet.models
+      .map((m) => `${m.id}[${m.state}${m.inFlight > 0 ? `:${m.inFlight}` : ""}]`)
+      .join(", ")
+    console.log(`Fleet (${tel.fleet.models.length})   : ${fleetLine}`)
+  }
   if (tel.liveStats) {
     const s = tel.liveStats
     console.log(
@@ -256,6 +280,9 @@ export async function cmdStatus(cfg: RadTuiUserConfig, asJson: boolean): Promise
     )
   }
   console.log(`OpenAI API  : ${info.openAiBaseUrl}`)
+  if (info.httpsTailnetBaseUrl) {
+    console.log(`HTTPS Tail  : ${info.httpsTailnetBaseUrl}`)
+  }
   if (tel.serverRunning && (tel.serverHost === "0.0.0.0" || tel.serverHost === "::")) {
     if (tel.lanIp && tel.lanIp !== "127.0.0.1") console.log(`LAN API     : http://${tel.lanIp}:${info.port}/v1`)
     if (tel.tailscaleOnline && tel.tailscaleIp) console.log(`Tailnet API : http://${tel.tailscaleIp}:${info.port}/v1`)
@@ -280,6 +307,9 @@ export async function cmdUrl(cfg: RadTuiUserConfig): Promise<number> {
     console.log(`  ⚠ Reachability    : ${info.bindWarning}`)
   }
   console.log(`  OpenAI Base URL   : ${info.openAiBaseUrl}`)
+  if (info.httpsTailnetBaseUrl) {
+    console.log(`  HTTPS Tailnet URL : ${info.httpsTailnetBaseUrl}`)
+  }
   if (tel.serverRunning && (tel.serverHost === "0.0.0.0" || tel.serverHost === "::")) {
     if (tel.lanIp && tel.lanIp !== "127.0.0.1") console.log(`  LAN Base URL      : http://${tel.lanIp}:${info.port}/v1`)
     if (tel.tailscaleOnline && tel.tailscaleIp) console.log(`  Tailscale Base    : http://${tel.tailscaleIp}:${info.port}/v1`)
@@ -734,6 +764,12 @@ async function renderWatchSnapshot(cfg: RadTuiUserConfig, tailLines: number, cle
     `Server : ${tel.apiReady ? "READY" : tel.serverRunning ? "STARTING" : "STOPPED"}${tel.serverPid ? ` (PID ${tel.serverPid})` : ""} · ${tel.loadedModelId || tel.serverTarget || "none"} · ${tel.serverHost}:${tel.serverPort}`,
   )
   lines.push(`VRAM   : ${usedGB} / ${totalGB} GB (${(tel.vramRatio * 100).toFixed(0)}%)`)
+  if (tel.fleet) {
+    const fleetLine = tel.fleet.models
+      .map((m) => `${m.id}[${m.state}${m.inFlight > 0 ? `:${m.inFlight}` : ""}]`)
+      .join(", ")
+    lines.push(`Fleet  : ${fleetLine}`)
+  }
 
   if (tel.liveStats) {
     const s = tel.liveStats
@@ -813,19 +849,29 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
   const unitPath = pathJoin(PATHS.systemdUserDir, unitName)
   const sub = args[0] && !args[0].startsWith("-") ? args[0] : "status"
 
-  let preset = cfg.lastTarget || "qwen38"
+  let preset = "qwen38"
   let bindFlag = cfg.bindMode === "tailnet" ? "--tailnet" : cfg.bindMode === "lan" ? "--lan" : "--localhost"
+  let explicitBind = false
   let port = cfg.port || 8098
   let dryRun = false
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i]!
-    if (a === "--preset" && args[i + 1]) preset = args[++i]!
+    if (a === "--fleet") {
+      preset = "fleet"
+      if (!explicitBind) bindFlag = "--localhost"
+    } else if (a === "--preset" && args[i + 1]) preset = args[++i]!
     else if (a.startsWith("--preset=")) preset = a.slice("--preset=".length)
-    else if (a === "--tailnet") bindFlag = "--tailnet"
-    else if (a === "--lan") bindFlag = "--lan"
-    else if (a === "--localhost") bindFlag = "--localhost"
-    else if (a === "--port" && args[i + 1]) port = Number(args[++i]) || port
+    else if (a === "--tailnet") {
+      bindFlag = "--tailnet"
+      explicitBind = true
+    } else if (a === "--lan") {
+      bindFlag = "--lan"
+      explicitBind = true
+    } else if (a === "--localhost") {
+      bindFlag = "--localhost"
+      explicitBind = true
+    } else if (a === "--port" && args[i + 1]) port = Number(args[++i]) || port
     else if (a.startsWith("--port=")) port = Number(a.slice("--port=".length)) || port
     else if (a === "--dry-run") dryRun = true
   }
@@ -844,6 +890,9 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
     const enable = await runScriptCommand("systemctl", ["--user", "enable", unitName])
     if (enable !== 0) return enable
     console.log(`Enabled ${unitName}. Start when ready with: radtui service start`)
+    console.log(
+      `Optional API key: printf 'RADIANCE_API_KEY=your-secret\\n' > ${PATHS.envFile} && chmod 600 ${PATHS.envFile}`,
+    )
     return 0
   }
 
@@ -877,8 +926,104 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
     return runScriptCommand("systemctl", ["--user", "daemon-reload"])
   }
 
-  console.error("Usage: radtui service install|start|stop|status|uninstall [--preset id] [--tailnet|--lan|--localhost] [--port N]")
+  console.error(
+    "Usage: radtui service install|start|stop|status|uninstall [--fleet] [--preset id] [--tailnet|--lan|--localhost] [--port N]",
+  )
   return 1
+}
+
+export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
+  const sub = args[0] && !args[0].startsWith("-") ? args[0] : "status"
+  const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
+  if (!tel.healthOk && !tel.serverRunning) {
+    console.error(`Radiance does not appear to be running on port ${cfg.port}. Start Fleet with: radtui start fleet`)
+    return 1
+  }
+
+  if (sub === "reload") {
+    const res = await reloadFleetApi(cfg, tel)
+    if (res.ok) {
+      console.log(`✔ Fleet hot-reloaded (${res.message})`)
+      return 0
+    }
+    console.error(`✖ Reload failed (HTTP ${res.status}): ${res.message}`)
+    return 1
+  }
+
+  if (sub === "warm" || sub === "load" || sub === "unload" || sub === "evict" || sub === "park") {
+    const targetArg = args[1]
+    if (!targetArg) {
+      console.error(`Usage: radtui fleet ${sub} <model-id-or-alias>`)
+      return 1
+    }
+    const matched = tel.fleet?.models.find((m) => m.id === targetArg || m.aliases.includes(targetArg))
+    const modelId = matched?.id ?? targetArg
+    const action: "load" | "unload" | "park" =
+      sub === "warm" || sub === "load" ? "load" : sub === "park" ? "park" : "unload"
+    console.log(`${action === "load" ? "Warming" : action === "park" ? "Parking" : "Unloading"} ${modelId}...`)
+    const res = await manageFleetModel(cfg, tel, modelId, action)
+    if (res.ok) {
+      console.log(`✔ ${res.message}`)
+      return 0
+    }
+    console.error(`✖ Fleet ${action} failed (HTTP ${res.status}): ${res.message}`)
+    return 1
+  }
+
+  if (sub === "status") {
+    if (!tel.fleet) {
+      console.log("Server is running in single-model mode (or /admin/fleet is unavailable).")
+      if (tel.loadedModelId) console.log(`  Active model: ${tel.loadedModelId}`)
+      return 0
+    }
+    console.log(`Radiance Fleet (version ${tel.fleet.version || "?"}, uptime ${Math.round(tel.fleet.uptimeS)}s):`)
+    for (const m of tel.fleet.models) {
+      const aliasStr = m.aliases.length > 0 ? ` · aliases: ${m.aliases.join(", ")}` : ""
+      const phaseStr = m.loadPhase ? ` · phase: ${m.loadPhase}` : ""
+      console.log(
+        `  ${m.id.padEnd(26)} state=${m.state.padEnd(8)} in_flight=${m.inFlight} waiting=${m.waiting}${phaseStr}${aliasStr}`,
+      )
+    }
+    return 0
+  }
+
+  console.error("Usage: radtui fleet [status|warm <model>|unload <model>|park <model>|reload]")
+  return 1
+}
+
+export async function cmdHttps(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
+  const subRaw = args[0] && !args[0].startsWith("-") ? args[0] : "status"
+  const action: "enable" | "disable" | "status" =
+    subRaw === "enable" || subRaw === "on"
+      ? "enable"
+      : subRaw === "disable" || subRaw === "off"
+        ? "disable"
+        : "status"
+
+  let httpsPort = cfg.tailscaleHttpsPort || 8443
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (a === "--https-port" && args[i + 1]) httpsPort = Number(args[++i]) || httpsPort
+    else if (a.startsWith("--https-port=")) httpsPort = Number(a.slice("--https-port=".length)) || httpsPort
+  }
+
+  const res = await manageTailscaleHttps(action, cfg.port || 8098, httpsPort)
+  if (!res.ok) {
+    console.error(`✖ tailscale serve ${action} failed:\n${res.output}`)
+    if (res.output.toLowerCase().includes("operator") || res.output.toLowerCase().includes("access denied")) {
+      console.error(`\nOne-time permission setup:\n  sudo tailscale set --operator=$USER`)
+    }
+    return 1
+  }
+  if (action === "enable") {
+    console.log(`✔ Tailscale HTTPS active: ${res.url ? `${res.url}/v1` : `port ${httpsPort} -> 127.0.0.1:${cfg.port || 8098}`}`)
+  } else if (action === "disable") {
+    console.log(`✔ Disabled Tailscale HTTPS on port ${httpsPort} (existing ports untouched)`)
+  } else {
+    console.log(res.url ? `Active HTTPS Tailnet URL: ${res.url}/v1` : `No Tailscale HTTPS proxy mapped to local port ${cfg.port || 8098}`)
+    if (res.output) console.log(res.output)
+  }
+  return 0
 }
 
 export async function dispatchCliSubcommand(
@@ -953,6 +1098,14 @@ export async function dispatchCliSubcommand(
   }
   if (cmd === "service") {
     const code = await cmdService(cfg, args.slice(1))
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "fleet") {
+    const code = await cmdFleet(cfg, args.slice(1))
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "https") {
+    const code = await cmdHttps(cfg, args.slice(1))
     return { handled: true, exitCode: code }
   }
   if (cmd === "--check") {
