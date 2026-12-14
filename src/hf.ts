@@ -23,6 +23,7 @@ export interface HfRepoInspection {
   repoId: string
   format: HfRepoFormat
   needsConvert: boolean
+  convertSupported: boolean
   gated: boolean
   estimatedBytes: number
   modelType: string
@@ -42,6 +43,7 @@ export interface HfDownloadPlan {
   outputRadPath: string
   recipeName: string
   recipePath: string
+  setFlags: string[]
   maxCtx: number
   autoConvert: boolean
 }
@@ -79,10 +81,10 @@ export const CURATED_HF_REPOS: CuratedHfPick[] = [
     hint: "Spark X2.6 4B DSpark pre-built .rad",
   },
   {
-    id: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
-    label: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
-    tag: "AUTO-CONVERT",
-    hint: "GGUF quant picker -> auto-converts to .rad",
+    id: "StillDeadcode/qwen3.8-27b-iqr-v4",
+    label: "StillDeadcode/qwen3.8-27b-iqr-v4",
+    tag: "RAD",
+    hint: "Official Qwen 3.8 27B IQR-V4 pre-built .rad",
   },
 ]
 
@@ -96,29 +98,50 @@ export function matchRecipeForHfRepo(
   architectures: string[],
   format: HfRepoFormat,
   recipes: RecipeItem[],
-): { recipe: string; note: string } {
+  quantMethod = "",
+): { recipe: string; note: string; convertSupported: boolean } {
   const hay = `${repoId} ${modelType} ${architectures.join(" ")}`.toLowerCase()
-  const has = (needle: string) => recipes.find((r) => r.name.toLowerCase().includes(needle))?.name ?? ""
+  const usable = (r: RecipeItem) =>
+    !(r.requiresCalib && !process.env.CALIB?.trim()) && !r.requiresImatrix
+  const has = (needle: string) => recipes.find((r) => usable(r) && r.name.toLowerCase().includes(needle))?.name ?? ""
 
   if (format === "rad") {
-    return { recipe: "", note: "Already in Radiance .rad format — ready to serve without conversion." }
+    return { recipe: "", note: "Already in Radiance .rad format — ready to serve without conversion.", convertSupported: true }
   }
   if (format === "gguf") {
-    if (hay.includes("qwen4")) {
+    if (hay.includes("hy-memory") || hay.includes("hy_memory")) {
       return {
-        recipe: "(pack-as-is)",
-        note: "GGUF source: will download selected quant and repack into .rad with rad-convert.",
+        recipe: has("hy-memory-30b-a3b-gguf-q4k-to-w4.recipe") || "(pack-as-is)",
+        note: "Hy-Memory Q4_K GGUF converts cleanly via hy-memory-30b-a3b-gguf-q4k-to-w4.recipe.",
+        convertSupported: true,
+      }
+    }
+    if (hay.includes("ling-3.0") || hay.includes("ling3")) {
+      return {
+        recipe: has("ling-3.0-tiny-bf16-gguf.recipe") || "(pack-as-is)",
+        note: "Ling-3.0 GGUF converts cleanly with ling-3.0-tiny recipe.",
+        convertSupported: true,
       }
     }
     return {
       recipe: "(pack-as-is)",
-      note: "GGUF source: will repack selected .gguf into .rad automatically via rad-convert.",
+      note: "GGUF repos are usually NOT convertible to .rad (Radiance serves pre-built .rad or Hugging Face BF16 weights). Download raw for rxinfer/llama.cpp.",
+      convertSupported: false,
     }
   }
   if (format === "unknown") {
     return {
       recipe: "(pack-as-is)",
       note: "No .rad, .safetensors, or .gguf files detected in repo listing.",
+      convertSupported: false,
+    }
+  }
+
+  if (quantMethod === "bitsandbytes" || hay.includes("bnb-4bit") || hay.includes("bitsandbytes")) {
+    return {
+      recipe: "(pack-as-is)",
+      note: "BitsAndBytes HF quant is not supported by Radiance — pick unquantised BF16 HF weights or a pre-built .rad.",
+      convertSupported: false,
     }
   }
 
@@ -126,24 +149,32 @@ export function matchRecipeForHfRepo(
     return {
       recipe: has("gemma4-e4b-bf16-w4a8.recipe") || "(pack-as-is)",
       note: "HF Safetensors Gemma-4 E4B — auto-converts cleanly with W4A8 recipe.",
+      convertSupported: true,
     }
   }
   if (hay.includes("gemma-4-31b") || hay.includes("gemma4-31b") || hay.includes("gemma4")) {
     return {
       recipe: has("gemma4") || "(pack-as-is)",
       note: "HF Safetensors Gemma-4 — auto-converts to .rad via rad-convert.",
+      convertSupported: true,
     }
   }
   if (hay.includes("spark-x2.6") || hay.includes("spark")) {
+    const rec = has("spark-x26-4b-iq8r.recipe") || "(pack-as-is)"
     return {
-      recipe: has("spark-x26-4b-iq8r.recipe") || has("spark") || "(pack-as-is)",
-      note: "HF Safetensors Spark — auto-converts with Spark IQ8R recipe.",
+      recipe: rec,
+      note:
+        rec === "(pack-as-is)"
+          ? "HF Safetensors Spark — packs cleanly as BF16 (.rad) without requiring $CALIB."
+          : "HF Safetensors Spark — auto-converts with Spark IQ8R recipe.",
+      convertSupported: true,
     }
   }
-  if (hay.includes("lfm3")) {
+  if (hay.includes("lfm3") || hay.includes("lfm-3")) {
     return {
-      recipe: has("lfm3-1.7b-iq8r.recipe") || has("lfm3") || "(pack-as-is)",
-      note: "HF Safetensors LFM3 — auto-converts cleanly with lfm3 IQ8R recipe.",
+      recipe: has("lfm3-1.7b-iq8r.recipe") || "(pack-as-is)",
+      note: "HF Safetensors LFM3 — auto-converts cleanly to .rad.",
+      convertSupported: true,
     }
   }
   if (hay.includes("qwen4") || hay.includes("qwen3_5") || hay.includes("qwen3.8") || hay.includes("qwen3")) {
@@ -151,12 +182,14 @@ export function matchRecipeForHfRepo(
       return {
         recipe: has("qwen4-35b-a3b-iq6r-df2.recipe") || has("qwen4") || "(pack-as-is)",
         note: "HF Safetensors Qwen4 — auto-converts with Radiance IQR/DF2 recipe.",
+        convertSupported: true,
       }
     }
     if (hay.includes("3.8") || hay.includes("27b")) {
       return {
         recipe: has("q38-27b") || has("qwen3") || "(pack-as-is)",
         note: "HF Safetensors Qwen 3.8 — auto-converts with Radiance recipe.",
+        convertSupported: true,
       }
     }
   }
@@ -164,12 +197,14 @@ export function matchRecipeForHfRepo(
     return {
       recipe: has("minicpm") || "(pack-as-is)",
       note: "HF Safetensors MiniCPM — auto-converts to .rad via rad-convert.",
+      convertSupported: true,
     }
   }
 
   return {
     recipe: "(pack-as-is)",
-    note: "HF Safetensors checkpoint — will download and convert to .rad automatically (pick any recipe or pack-as-is).",
+    note: "HF Safetensors checkpoint — will download and pack to .rad (or pick a matching recipe).",
+    convertSupported: true,
   }
 }
 
@@ -199,6 +234,8 @@ export function classifyRepoFiles(
 
   const cfg = config ?? {}
   const modelType = typeof cfg.model_type === "string" ? cfg.model_type : ""
+  const quantCfg = cfg.quantization_config as { quant_method?: string } | undefined
+  const quantMethod = typeof quantCfg?.quant_method === "string" ? quantCfg.quant_method.toLowerCase() : ""
   const architectures = Array.isArray(cfg.architectures)
     ? cfg.architectures.filter((a): a is string => typeof a === "string")
     : []
@@ -216,21 +253,22 @@ export function classifyRepoFiles(
   }
   const suggestedFile = format === "rad" ? radFiles[0] ?? "" : format === "gguf" ? suggestedGguf : ""
 
-  const matched = matchRecipeForHfRepo(repoId, modelType, architectures, format, recipes)
+  const matched = matchRecipeForHfRepo(repoId, modelType, architectures, format, recipes, quantMethod)
 
   const formatSummary =
     format === "rad"
       ? `Already Radiance .rad (${radFiles.length} file${radFiles.length === 1 ? "" : "s"}) — skips conversion`
       : format === "hf"
-        ? `Hugging Face Safetensors (${safetensorsFiles.length} file${safetensorsFiles.length === 1 ? "" : "s"}) — auto-converts to .rad`
+        ? `Hugging Face Safetensors (${safetensorsFiles.length} file${safetensorsFiles.length === 1 ? "" : "s"}) — ${matched.convertSupported ? "auto-converts to .rad" : "not directly convertible"}`
         : format === "gguf"
-          ? `GGUF weights (${ggufFiles.length} quant file${ggufFiles.length === 1 ? "" : "s"}) — auto-converts to .rad`
+          ? `GGUF weights (${ggufFiles.length} quant file${ggufFiles.length === 1 ? "" : "s"}) — ${matched.convertSupported ? "convertible to .rad" : "raw GGUF (usually not convertible to .rad)"}`
           : "Unknown format (no .rad, .safetensors, or .gguf files listed)"
 
   return {
     repoId,
     format,
     needsConvert,
+    convertSupported: matched.convertSupported,
     gated,
     estimatedBytes: typeof usedStorage === "number" && Number.isFinite(usedStorage) ? usedStorage : 0,
     modelType: modelType || format,
@@ -293,8 +331,9 @@ export function buildDownloadPlan(
     outputRadPath,
     recipeName: recipeName || "(pack-as-is)",
     recipePath,
+    setFlags: matchedRecipe?.requiredSetFlags ?? [],
     maxCtx: opts.maxCtx && opts.maxCtx > 0 ? opts.maxCtx : 65536,
-    autoConvert: inspection.needsConvert ? (opts.autoConvert ?? true) : false,
+    autoConvert: inspection.needsConvert ? (opts.autoConvert ?? inspection.convertSupported) : false,
   }
 }
 
@@ -708,6 +747,7 @@ export function runDownloadAndAutoConvert(
         outputPath: plan.outputRadPath,
         recipePath: plan.recipePath,
         maxCtx: plan.maxCtx,
+        setFlags: plan.setFlags,
       },
       (line) => hooks.onOutput(line),
       (convCode) => {

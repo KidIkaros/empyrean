@@ -4,7 +4,7 @@ import { createStateStore, type Spec } from "@json-render/core"
 import { drawBox, type Frame, Input, Listbox, type Rect, ScrollArea, split, text, truncate } from "tui"
 import { type BindMode, type RadTuiUserConfig, type VallumMode } from "../config.ts"
 import { renderGenUiSpec } from "../genui/renderer.ts"
-import { buildEndpointInfo, buildVallumBridgeCommand, type TelemetrySnapshot } from "../system.ts"
+import { buildEndpointInfo, buildVallumBridgeCommand, deriveLanSubnet, type TelemetrySnapshot } from "../system.ts"
 
 export interface NetworkState {
   subview: "access" | "vallum"
@@ -276,23 +276,27 @@ export function renderNetworkView(
 
   const choices = [
     {
-      value: "localhost",
-      label: `This Computer Only${cfg.bindMode === "localhost" ? "  (Active)" : ""}  — Private (127.0.0.1:${cfg.port})`,
+      value: "lan",
+      label: `Home Network (LAN)${cfg.bindMode === "lan" ? "  (Active)" : ""}  — http://${tel.lanIp}:${cfg.port}/v1`,
     },
     {
       value: "tailnet",
       label: `Tailscale Tailnet${cfg.bindMode === "tailnet" ? "  (Active)" : ""}  — ${
-        tel.tailscaleOnline ? `Connected (${tel.tailscaleIp}:${cfg.port})` : "Tailscale offline"
+        tel.tailscaleOnline ? `http://${tel.tailscaleIp}:${cfg.port}/v1` : "Tailscale offline"
       }`,
     },
     {
-      value: "lan",
-      label: `Home Network (LAN)${cfg.bindMode === "lan" ? "  (Active)" : ""}  — Local Wi-Fi / Ethernet (${tel.lanIp}:${cfg.port})`,
+      value: "localhost",
+      label: `This Computer Only${cfg.bindMode === "localhost" ? "  (Active)" : ""}  — Private (127.0.0.1:${cfg.port})`,
     },
-    {
-      value: "vallum",
-      label: "Vallum Post-Quantum Tunnel...  — Peer-to-peer pairing (KidIkaros/vallum-protocol)",
-    },
+    ...(tel.vallumAvailable
+      ? [
+          {
+            value: "vallum",
+            label: "Vallum Post-Quantum Tunnel...  — Peer-to-peer pairing (KidIkaros/vallum-protocol)",
+          },
+        ]
+      : []),
   ]
 
   const listTitle = tel.serverRunning
@@ -429,16 +433,22 @@ export function renderNetworkView(
               key: "OpenAI / Hermes",
               value: portlessBaseUrl ? `${openAiBaseUrl}  (${portlessBaseUrl})` : openAiBaseUrl,
             },
-            {
-              key: "HTTPS Tailnet",
-              value: httpsTailnetBaseUrl || (tel.tailscaleOnline ? "Off — run 'radtui https enable'" : "Tailscale offline"),
-            },
             { key: "Anthropic API", value: anthropicMessagesUrl },
             { key: "Web Dashboard", value: dashboardUrl },
             {
-              key: "Tailscale",
-              value: tel.tailscaleOnline ? `${tel.tailscaleHost} (${tel.tailscaleIp}) · Peers: ${peersSummary}` : "Offline",
+              key: "Tailscale Direct",
+              value: tel.tailscaleOnline
+                ? `http://${tel.tailscaleIp}:${tel.serverPort || cfg.port}/v1${httpsTailnetBaseUrl ? ` (HTTPS: ${httpsTailnetBaseUrl})` : ""} · ${peersSummary}`
+                : "Offline",
             },
+            ...(cfg.bindMode === "lan"
+              ? [
+                  {
+                    key: "Firewall (LAN)",
+                    value: `If remote PC times out: sudo ufw allow from ${deriveLanSubnet(tel.lanIp)} to any port ${tel.serverPort || cfg.port} proto tcp`,
+                  },
+                ]
+              : []),
             {
               key: "API Password",
               value: cfg.apiKey
@@ -451,7 +461,7 @@ export function renderNetworkView(
                 ? st.rebindMessage
                 : st.apiTestRunning
                   ? "Running /health, /v1/models & 1-shot reply..."
-                  : st.apiTestLine || bindWarning || "Press [t] to test /health, /v1/models & live reply",
+                  : st.apiTestLine || bindWarning || "Press [t] to verify /health, /v1/models & live reply",
             },
           ],
         },

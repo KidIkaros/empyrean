@@ -1,5 +1,5 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process"
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs"
 import { createConnection } from "node:net"
 import { basename, dirname, join } from "node:path"
 import { promisify } from "node:util"
@@ -120,12 +120,18 @@ export interface ConvertSource {
   modelType: string
   suggestedRecipe: string
   compatNote: string
+  compatible?: boolean
+  incompatibleReason?: string
+  extraQuantFlags?: string[]
 }
 
 export interface RecipeItem {
   name: string
   path: string
   summary: string
+  requiresCalib?: boolean
+  requiresImatrix?: boolean
+  requiredSetFlags?: string[]
 }
 
 export interface BenchContender {
@@ -937,16 +943,39 @@ export function discoverRecipes(): RecipeItem[] {
     for (const f of files) {
       const full = join(PATHS.recipesDir, f)
       let summary = f
+      let requiresCalib = false
+      let requiresImatrix = false
+      const setFlags = new Set<string>()
       try {
-        const lines = readFileSync(full, "utf8")
-          .split("\n")
+        const raw = readFileSync(full, "utf8")
+        const lines = raw.split("\n")
+        const commentSummaries = lines
           .map((l) => l.trim())
           .filter((l) => l.startsWith("#") && l.length > 2)
-        if (lines[0]) summary = lines[0].replace(/^#\s*/, "").slice(0, 72)
+        if (commentSummaries[0]) summary = commentSummaries[0].replace(/^#\s*/, "").slice(0, 72)
+
+        requiresCalib = /\$CALIB|\$\{CALIB\}|\bcalib=/.test(raw)
+        requiresImatrix = /--imatrix|\biq1_s\b|\biq2_xxs\b/.test(raw)
+
+        for (const l of lines) {
+          const t = l.trim()
+          if (!t.startsWith("#")) continue
+          const matches = t.matchAll(/--set\s+([a-zA-Z0-9_.-]+=[^\s\\#]+)/g)
+          for (const m of matches) {
+            if (m[1]) setFlags.add(m[1])
+          }
+        }
       } catch {
         // ignore
       }
-      out.push({ name: f, path: full, summary })
+      out.push({
+        name: f,
+        path: full,
+        summary,
+        requiresCalib,
+        requiresImatrix,
+        requiredSetFlags: Array.from(setFlags),
+      })
     }
   } catch {
     // ignore
@@ -954,29 +983,185 @@ export function discoverRecipes(): RecipeItem[] {
   return out
 }
 
+const SUPPORTED_HF_ARCHS = new Set([
+  "gemma4",
+  "gemma3",
+  "qwen35",
+  "qwen35moe",
+  "qwen4moe",
+  "qwen4exp",
+  "qwen3vl",
+  "lfm3",
+  "lfm2",
+  "spark25",
+  "museglimmer",
+  "glm5next",
+  "deepseek41",
+  "ernie55",
+  "gptoss",
+  "bailinghybrid",
+  "nemotronh",
+  "flint",
+  "inkling2",
+  "llama",
+  "minicpm",
+  "hyv3",
+  "hyv4flash",
+  "raon1mini",
+  "qwen3",
+  "modernbert",
+  "nomicbert",
+  "unlimitedocr",
+  "qwen3asr",
+])
+
+function skipGgufValue(buf: Buffer, offset: number, vtype: number, depth = 0): number {
+  if (offset < 0 || offset > buf.length || depth > 4) return -1
+  switch (vtype) {
+    case 0:
+    case 1:
+    case 7:
+      return offset + 1 <= buf.length ? offset + 1 : -1
+    case 2:
+    case 3:
+      return offset + 2 <= buf.length ? offset + 2 : -1
+    case 4:
+    case 5:
+    case 6:
+      return offset + 4 <= buf.length ? offset + 4 : -1
+    case 10:
+    case 11:
+    case 12:
+      return offset + 8 <= buf.length ? offset + 8 : -1
+    case 8: {
+      if (offset + 8 > buf.length) return -1
+      const len = Number(buf.readBigUInt64LE(offset))
+      if (!Number.isFinite(len) || len < 0 || offset + 8 + len > buf.length) return -1
+      return offset + 8 + len
+    }
+    case 9: {
+      if (offset + 12 > buf.length) return -1
+      const elemType = buf.readUInt32LE(offset)
+      const count = Number(buf.readBigUInt64LE(offset + 4))
+      if (!Number.isFinite(count) || count < 0 || count > 100000) return -1
+      let pos = offset + 12
+      for (let i = 0; i < count; i++) {
+        pos = skipGgufValue(buf, pos, elemType, depth + 1)
+        if (pos < 0) return -1
+      }
+      return pos
+    }
+    default:
+      return -1
+  }
+}
+
+export function readGgufHeaderMeta(filePath: string): { arch: string; fileType: number } | null {
+  let fd: number | null = null
+  try {
+    fd = openSync(filePath, "r")
+    const buf = Buffer.allocUnsafe(65536)
+    const bytesRead = readSync(fd, buf, 0, buf.length, 0)
+    if (bytesRead < 24) return null
+    const view = buf.subarray(0, bytesRead)
+    if (view.toString("ascii", 0, 4) !== "GGUF") return null
+    const version = view.readUInt32LE(4)
+    if (version < 2 || version > 10) return null
+    const kvCount = Number(view.readBigUInt64LE(16))
+    let pos = 24
+    let arch = ""
+    let fileType = -1
+    const maxWalk = Math.min(kvCount, 256)
+    for (let i = 0; i < maxWalk; i++) {
+      if (pos + 8 > view.length) break
+      const keyLen = Number(view.readBigUInt64LE(pos))
+      pos += 8
+      if (!Number.isFinite(keyLen) || keyLen < 0 || pos + keyLen + 4 > view.length) break
+      const key = view.toString("utf8", pos, pos + keyLen)
+      pos += keyLen
+      const vtype = view.readUInt32LE(pos)
+      pos += 4
+
+      if (key === "general.architecture" && vtype === 8) {
+        if (pos + 8 > view.length) break
+        const slen = Number(view.readBigUInt64LE(pos))
+        if (pos + 8 + slen <= view.length) {
+          arch = view.toString("utf8", pos + 8, pos + 8 + slen)
+        }
+      } else if (key === "general.file_type" && (vtype === 4 || vtype === 5)) {
+        if (pos + 4 <= view.length) {
+          fileType = view.readUInt32LE(pos)
+        }
+      }
+
+      if (arch && fileType >= 0) break
+      pos = skipGgufValue(view, pos, vtype, 0)
+      if (pos < 0) break
+    }
+    if (!arch && fileType < 0) return null
+    return { arch, fileType }
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function isRecipeAvailableNow(r: RecipeItem): boolean {
+  if (r.requiresCalib && !process.env.CALIB?.trim()) return false
+  if (r.requiresImatrix) return false
+  return true
+}
+
 function suggestRecipeForName(name: string, kind: "hf" | "gguf", recipes: RecipeItem[]): { recipe: string; compatNote: string } {
   const low = name.toLowerCase()
-  const has = (needle: string) => recipes.find((r) => r.name.toLowerCase().includes(needle))?.name ?? ""
+  const has = (needle: string) =>
+    recipes.find((r) => isRecipeAvailableNow(r) && r.name.toLowerCase().includes(needle))?.name ?? ""
   if (kind === "gguf") {
+    if (low.includes("hy-memory") || low.includes("hy_memory")) {
+      return {
+        recipe: has("hy-memory-30b-a3b-gguf-q4k-to-w4.recipe") || "(pack-as-is)",
+        compatNote: "GGUF Hy-Memory matches hy-memory Q4K-to-W4 recipe.",
+      }
+    }
+    if (low.includes("ling-3.0-tiny") || low.includes("ling3")) {
+      return {
+        recipe: has("ling-3.0-tiny-bf16-gguf.recipe") || "(pack-as-is)",
+        compatNote: "GGUF Ling-3.0 matches ling-3.0-tiny recipe.",
+      }
+    }
     if (low.includes("qwen4")) {
       return {
         recipe: "(pack-as-is)",
-        compatNote: "Qwen4 GGUF can be repacked with rad-convert (--pack-as-is or qwen4exp-gguf recipe). Verify IQ/QK types with rad-info.",
+        compatNote: "Qwen4 GGUF repack requires non-tiled ssm_out Q4_K_M/Q8_0 weights; pre-flight checks exact support.",
       }
     }
     return {
       recipe: "(pack-as-is)",
-      compatNote: "GGUF source: Radiance supports GGUF for Qwen4 / LFM / Hy3 / Bailing / DeepSeek; Qwen3.8 & Gemma4 recipes expect Hugging Face BF16 dirs.",
+      compatNote: "GGUF format check: only select architectures can convert directly to .rad.",
     }
   }
   if (low.includes("gemma-4-e4b") || low.includes("gemma4-e4b")) {
     return { recipe: has("gemma4-e4b-bf16-w4a8.recipe") || "(pack-as-is)", compatNote: "HF BF16 Gemma-4 E4B matches stock gemma4-e4b W4A8 recipe." }
   }
   if (low.includes("spark-x2.6") || low.includes("spark2")) {
-    return { recipe: has("spark-x26-4b-iq8r.recipe") || "(pack-as-is)", compatNote: "HF Spark X2.6 matches spark-x26-4b-iq8r.recipe cleanly." }
+    const rec = has("spark-x26-4b-iq8r.recipe") || "(pack-as-is)"
+    return {
+      recipe: rec,
+      compatNote:
+        rec === "(pack-as-is)"
+          ? "HF Spark X2.6 packs cleanly as BF16 (.rad) without requiring calibration data ($CALIB)."
+          : "HF Spark X2.6 matches spark-x26-4b-iq8r.recipe.",
+    }
   }
-  if (low.includes("lfm3")) {
-    return { recipe: has("lfm3-1.7b-iq8r.recipe") || "(pack-as-is)", compatNote: "HF LFM3-1.7B matches lfm3-1.7b-iq8r.recipe." }
+  if (low.includes("lfm3") || low.includes("lfm-3")) {
+    return { recipe: has("lfm3-1.7b-iq8r.recipe") || "(pack-as-is)", compatNote: "HF LFM3-1.7B converts cleanly to .rad." }
   }
   if (low.includes("qwen4")) {
     return { recipe: has("qwen4-35b-a3b-iq6r-df2.recipe") || "(pack-as-is)", compatNote: "HF Qwen4-35B-A3B matches IQR / DFlash2 recipes." }
@@ -989,7 +1174,9 @@ function suggestRecipeForName(name: string, kind: "hf" | "gguf", recipes: Recipe
 
 export function discoverConvertSources(recipes: RecipeItem[]): ConvertSource[] {
   const sources: ConvertSource[] = []
-  const seen = new Set<string>()
+  const seenPaths = new Set<string>()
+  const seenInodes = new Set<string>()
+  const seenContent = new Set<string>()
 
   const inspectDir = (dir: string, depth: number) => {
     if (depth > 2 || !existsSync(dir)) return
@@ -1001,12 +1188,32 @@ export function discoverConvertSources(recipes: RecipeItem[]): ConvertSource[] {
     }
     const hasConfig = entries.includes("config.json")
     const hasSafetensors = entries.some((e) => e.endsWith(".safetensors") || e === "model.safetensors.index.json")
-    if (hasConfig && hasSafetensors && !seen.has(dir)) {
-      seen.add(dir)
-      let modelType = "hf"
+    if (hasConfig && hasSafetensors) {
+      let canonical = dir
       try {
-        const cfg = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as { model_type?: string }
+        canonical = realpathSync(dir)
+      } catch {
+        // ignore
+      }
+      if (seenPaths.has(canonical)) return
+      seenPaths.add(canonical)
+
+      let modelType = "hf"
+      let torchDtype = ""
+      let quantMethod = ""
+      try {
+        const cfg = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as {
+          model_type?: string
+          torch_dtype?: string
+          dtype?: string
+          quantization_config?: { quant_method?: string }
+        }
         if (cfg.model_type) modelType = cfg.model_type
+        const rawDtype = cfg.torch_dtype ?? cfg.dtype
+        if (typeof rawDtype === "string") torchDtype = rawDtype.toLowerCase()
+        if (typeof cfg.quantization_config?.quant_method === "string") {
+          quantMethod = cfg.quantization_config.quant_method.toLowerCase()
+        }
       } catch {
         // ignore
       }
@@ -1021,7 +1228,37 @@ export function discoverConvertSources(recipes: RecipeItem[]): ConvertSource[] {
         }
       }
       const name = basename(dir)
+      const contentKey = `hf|${name}|${sizeBytes}`
+      if (seenContent.has(contentKey)) return
+      seenContent.add(contentKey)
+
+      const archId = modelType.toLowerCase().replace(/[^a-z0-9]/g, "")
       const s = suggestRecipeForName(name, "hf", recipes)
+      let compatible = true
+      let incompatibleReason = ""
+      let suggestedRecipe = s.recipe
+      let compatNote = s.compatNote
+      let extraQuantFlags: string[] | undefined
+
+      if (quantMethod === "bitsandbytes") {
+        compatible = false
+        incompatibleReason = "BitsAndBytes 4-bit HF quant is not supported by Radiance (use unquantised BF16 HF weights or a pre-built .rad)."
+      } else if (!SUPPORTED_HF_ARCHS.has(archId)) {
+        compatible = false
+        incompatibleReason = `Architecture '${modelType}' has no Radiance plugin yet.`
+      } else if (archId === "lfm3" && torchDtype === "float16") {
+        extraQuantFlags =
+          suggestedRecipe && suggestedRecipe !== "(pack-as-is)"
+            ? [
+                "*.conv.weight=cast:dtype=bf16",
+                "*.attn_gate.weight=cast:dtype=bf16",
+                "*_norm.weight=cast:dtype=bf16",
+                "token_embd.weight=cast:dtype=bf16",
+              ]
+            : ["*.weight=cast:dtype=bf16"]
+        compatNote = "HF F16 LFM3 — auto-casts F16 non-quant weights to BF16 for Radiance."
+      }
+
       sources.push({
         id: dir,
         name,
@@ -1029,8 +1266,11 @@ export function discoverConvertSources(recipes: RecipeItem[]): ConvertSource[] {
         path: dir,
         sizeBytes,
         modelType,
-        suggestedRecipe: s.recipe,
-        compatNote: s.compatNote,
+        suggestedRecipe,
+        compatNote: compatible ? compatNote : incompatibleReason,
+        compatible,
+        incompatibleReason: compatible ? undefined : incompatibleReason,
+        extraQuantFlags,
       })
       return
     }
@@ -1042,18 +1282,53 @@ export function discoverConvertSources(recipes: RecipeItem[]): ConvertSource[] {
         const st = statSync(full)
         if (st.isDirectory()) {
           inspectDir(full, depth + 1)
-        } else if (e.endsWith(".gguf") && !e.startsWith("mmproj") && !seen.has(full)) {
-          seen.add(full)
+        } else if (e.endsWith(".gguf")) {
+          const low = e.toLowerCase()
+          // Exclude secondary GGUF shards, mmproj towers, LoRAs, and standalone drafter/head artifacts
+          if (low.startsWith("mmproj")) continue
+          if (/-000(?:0[2-9]|[1-9]\d)-of-\d+\.gguf$/i.test(low)) continue
+          if (/(?:^|[-_.])lora(?:[-_.]|$)/i.test(low)) continue
+          if (/(?:^|[-_.])(dspark|fastmtp|head)/i.test(low)) continue
+          if (low.startsWith("mtp-")) continue
+          if (/-mtp\.gguf$/i.test(low) && st.size < 2 * 1024 ** 3) continue
+
+          let canonical = full
+          try {
+            canonical = realpathSync(full)
+          } catch {
+            // ignore
+          }
+          const inodeKey = `${st.dev}:${st.ino}`
+          const contentKey = `gguf|${e}|${st.size}`
+          if (seenPaths.has(canonical) || seenInodes.has(inodeKey) || seenContent.has(contentKey)) continue
+          seenPaths.add(canonical)
+          seenInodes.add(inodeKey)
+          seenContent.add(contentKey)
+
+          const hdr = readGgufHeaderMeta(full)
+          const arch = hdr?.arch ?? "gguf"
+          const ftype = hdr?.fileType ?? -1
           const s = suggestRecipeForName(e, "gguf", recipes)
+          const supportedGguf =
+            arch === "bailinghybrid" ||
+            arch === "hyv3" ||
+            (arch === "qwen4exp" && ftype === 15)
+
+          const incompatibleReason = hdr
+            ? `Radiance cannot convert ${arch} GGUF${ftype >= 0 ? ` (ftype ${ftype})` : ""} — use HF BF16 weights or a pre-built .rad, or run this GGUF in rxinfer/llama.cpp.`
+            : "Unreadable or truncated GGUF header (missing general.architecture)."
+
           sources.push({
             id: full,
             name: e,
             kind: "gguf",
             path: full,
             sizeBytes: st.size,
-            modelType: "gguf",
+            modelType: arch,
             suggestedRecipe: s.recipe,
-            compatNote: s.compatNote,
+            compatNote: supportedGguf ? s.compatNote : incompatibleReason,
+            compatible: supportedGguf,
+            incompatibleReason: supportedGguf ? undefined : incompatibleReason,
           })
         }
       } catch {
@@ -1066,12 +1341,22 @@ export function discoverConvertSources(recipes: RecipeItem[]): ConvertSource[] {
     inspectDir(root, 0)
   }
 
-  sources.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "hf" ? -1 : 1))
+  sources.sort((a, b) => {
+    const aOk = a.compatible !== false ? 0 : 1
+    const bOk = b.compatible !== false ? 0 : 1
+    if (aOk !== bOk) return aOk - bOk
+    return a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "hf" ? -1 : 1
+  })
   return sources
 }
 
-export function filterMatchingRecipes(source: ConvertSource | undefined, allRecipes: RecipeItem[]): RecipeItem[] {
-  if (!source) return allRecipes.slice(0, 8)
+export function filterMatchingRecipes(
+  source: ConvertSource | undefined,
+  allRecipes: RecipeItem[],
+  includeCalib = false,
+): RecipeItem[] {
+  const usable = includeCalib ? allRecipes : allRecipes.filter((r) => isRecipeAvailableNow(r))
+  if (!source) return usable.slice(0, 8)
   const low = source.name.toLowerCase()
   const tokens: string[] = []
   if (low.includes("gemma-4-e4b") || low.includes("gemma4-e4b")) tokens.push("gemma4-e4b")
@@ -1088,9 +1373,9 @@ export function filterMatchingRecipes(source: ConvertSource | undefined, allReci
   if (low.includes("inkling")) tokens.push("inkling")
   if (low.startsWith("d1")) tokens.push("d1-")
 
-  const packAsIs = allRecipes.find((r) => r.name === "(pack-as-is)")
-  const suggested = allRecipes.find((r) => r.name === source.suggestedRecipe && r.name !== "(pack-as-is)")
-  const matches = allRecipes.filter(
+  const packAsIs = usable.find((r) => r.name === "(pack-as-is)")
+  const suggested = usable.find((r) => r.name === source.suggestedRecipe && r.name !== "(pack-as-is)")
+  const matches = usable.filter(
     (r) =>
       r.name !== "(pack-as-is)" &&
       r.name !== suggested?.name &&
@@ -1100,13 +1385,29 @@ export function filterMatchingRecipes(source: ConvertSource | undefined, allReci
   if (suggested) picked.push(suggested)
   picked.push(...matches.slice(0, 8))
   if (packAsIs) picked.push(packAsIs)
-  return picked.length > 0 ? picked : allRecipes.slice(0, 10)
+  return picked.length > 0 ? picked : usable.slice(0, 10)
 }
 
 export function resolveBindHost(mode: BindMode, telemetry: TelemetrySnapshot): string {
   if (mode === "tailnet") return telemetry.tailscaleIp || "0.0.0.0"
   if (mode === "lan") return "0.0.0.0"
   return "127.0.0.1"
+}
+
+export function getDisplayHost(mode: BindMode, telemetry: TelemetrySnapshot): string {
+  if (mode === "tailnet") {
+    return telemetry.tailscaleIp || (telemetry.lanIp !== "127.0.0.1" ? telemetry.lanIp : "127.0.0.1")
+  }
+  if (mode === "lan") {
+    return telemetry.lanIp && telemetry.lanIp !== "127.0.0.1" ? telemetry.lanIp : (telemetry.tailscaleIp || "127.0.0.1")
+  }
+  return "127.0.0.1"
+}
+
+export function deriveLanSubnet(lanIp: string): string {
+  const m = lanIp.trim().match(/^(\d+)\.(\d+)\.(\d+)\.\d+$/)
+  if (!m) return "192.168.1.0/24"
+  return `${m[1]}.${m[2]}.${m[3]}.0/24`
 }
 
 export function startRadianceServer(
@@ -1170,16 +1471,73 @@ export function buildConvertArgs(opts: {
   outputPath: string
   recipePath: string
   maxCtx: number
+  setFlags?: string[]
+  quantFlags?: string[]
+  planOnly?: boolean
 }): string[] {
   const args = [opts.sourcePath, "-o", opts.outputPath, "--max-ctx", String(opts.maxCtx)]
   if (opts.recipePath) {
     args.push("--recipe", opts.recipePath)
   }
+  for (const s of opts.setFlags ?? []) {
+    if (s.trim()) args.push("--set", s.trim())
+  }
+  for (const q of opts.quantFlags ?? []) {
+    if (q.trim()) args.push("--quant", q.trim())
+  }
+  if (opts.planOnly) {
+    args.push("--plan-only")
+  }
   return args
 }
 
+export async function runRadConvertPlanCheck(opts: {
+  sourcePath: string
+  outputPath: string
+  recipePath: string
+  maxCtx: number
+  setFlags?: string[]
+  quantFlags?: string[]
+}): Promise<{ ok: boolean; estimatedSize: string; summary: string; error: string }> {
+  const args = buildConvertArgs({ ...opts, planOnly: true })
+  try {
+    const { stdout, stderr } = await execFileAsync(PATHS.radConvertBin, args, {
+      env: { ...process.env, RADIANCE_HOME: PATHS.radianceHome },
+      timeout: 15000,
+    })
+    const combined = `${stdout}\n${stderr}`
+    const sizeMatch = combined.match(/--plan-only:\s+about\s+([^\s]+\s+\S+)\s+would be written/i)
+    const planLine = combined.split("\n").find((l) => /\bplan\s+\d+\s+weight/i.test(l))?.trim() ?? ""
+    const estimatedSize = sizeMatch?.[1] ?? ""
+    const summary = [estimatedSize ? `~${estimatedSize}` : "", planLine.replace(/^I\s+plan\s+/, "")].filter(Boolean).join(" · ") || "plan ok"
+    return { ok: true, estimatedSize, summary, error: "" }
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; message?: string }
+    const lines = `${e.stderr ?? ""}\n${e.stdout ?? ""}\n${e.message ?? ""}`
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+    const errLine = lines.filter((l) => /^E\s|error|refus|cannot|not set|does not serve|no arch/i.test(l)).slice(-1)[0]
+      ?? lines.slice(-1)[0]
+      ?? String(err)
+    return {
+      ok: false,
+      estimatedSize: "",
+      summary: "",
+      error: errLine.replace(/^E\s+/, "").slice(0, 140),
+    }
+  }
+}
+
 export function runRadConvert(
-  opts: { sourcePath: string; outputPath: string; recipePath: string; maxCtx: number },
+  opts: {
+    sourcePath: string
+    outputPath: string
+    recipePath: string
+    maxCtx: number
+    setFlags?: string[]
+    quantFlags?: string[]
+  },
   onOutput: (line: string) => void,
   onDone: (code: number) => void,
 ): ChildProcess {
@@ -1443,39 +1801,40 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
   let host = "127.0.0.1"
   let isRemoteReachable = false
   let bindWarning = ""
+  let useHttpsTailnetAsPrimary = false
 
   if (tel.serverRunning || tel.healthOk) {
     if (tel.serverHost === "127.0.0.1" && !httpsTailnetUrl) {
       host = "127.0.0.1"
       isRemoteReachable = false
       bindWarning =
-        "Bound to 127.0.0.1 (localhost only) — expose securely via 'radtui https enable' (Tailscale TLS) or restart with '--tailnet'/'--lan'."
+        "Bound to 127.0.0.1 (localhost only) — expose via LAN (--lan), Tailscale (--tailnet), or 'radtui https enable'."
     } else if (tel.serverHost === "127.0.0.1" && httpsTailnetUrl) {
       host = tel.tailscaleDnsName || tel.tailscaleIp || "127.0.0.1"
       isRemoteReachable = true
+      useHttpsTailnetAsPrimary = true
       bindWarning = ""
     } else if (tel.serverHost === "0.0.0.0" || tel.serverHost === "::") {
-      host =
-        cfg.bindMode === "tailnet" && tel.tailscaleIp
-          ? tel.tailscaleIp
-          : tel.lanIp && tel.lanIp !== "127.0.0.1"
-            ? tel.lanIp
-            : tel.tailscaleIp || "127.0.0.1"
-      isRemoteReachable = true
+      if (cfg.bindMode === "lan") {
+        host = tel.lanIp && tel.lanIp !== "127.0.0.1" ? tel.lanIp : (tel.tailscaleIp || "127.0.0.1")
+        isRemoteReachable = host !== "127.0.0.1"
+      } else if (cfg.bindMode === "tailnet") {
+        host = tel.tailscaleIp || (tel.lanIp && tel.lanIp !== "127.0.0.1" ? tel.lanIp : "127.0.0.1")
+        isRemoteReachable = host !== "127.0.0.1"
+      } else {
+        host = httpsTailnetUrl ? (tel.tailscaleDnsName || tel.tailscaleIp || "127.0.0.1") : "127.0.0.1"
+        isRemoteReachable = Boolean(httpsTailnetUrl)
+        useHttpsTailnetAsPrimary = Boolean(httpsTailnetUrl)
+      }
     } else {
       host = tel.serverHost
-      isRemoteReachable = true
+      isRemoteReachable = host !== "127.0.0.1"
     }
   } else {
-    host =
-      cfg.bindMode === "tailnet" && tel.tailscaleIp
-        ? tel.tailscaleIp
-        : cfg.bindMode === "lan" && tel.lanIp
-          ? tel.lanIp
-          : "127.0.0.1"
+    host = getDisplayHost(cfg.bindMode, tel)
     isRemoteReachable = false
     bindWarning =
-      "Server is stopped — start with 'radtui start fleet' (or 'radtui service install --fleet && radtui service start')."
+      "Server is stopped — pick a model or run 'radtui start qwen38 --lan'."
   }
 
   const inferredFromTarget =
@@ -1490,8 +1849,8 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
   const apiKey = cfg.apiKey.trim() || process.env.RADIANCE_API_KEY || ""
   const reasoningFlag = needsMediumReasoning(`${tel.serverTarget} ${modelId}`) ? "--reasoning medium" : ""
 
-  const openAiBaseUrl = httpsTailnetBaseUrl || `http://${host}:${port}/v1`
-  const anthropicBaseUrl = httpsTailnetUrl || `http://${host}:${port}`
+  const openAiBaseUrl = useHttpsTailnetAsPrimary && httpsTailnetBaseUrl ? httpsTailnetBaseUrl : `http://${host}:${port}/v1`
+  const anthropicBaseUrl = useHttpsTailnetAsPrimary && httpsTailnetUrl ? httpsTailnetUrl : `http://${host}:${port}`
   const anthropicMessagesUrl = `${anthropicBaseUrl}/v1/messages`
   const dashboardUrl = `${anthropicBaseUrl}/`
   const portlessBaseUrl = tel.portlessUrl ? `${tel.portlessUrl.replace(/\/$/, "")}/v1` : ""
@@ -1623,8 +1982,8 @@ export function buildOmhConfigSnippets(
 ): { localYaml: string; remoteYaml: string; notes: string[] } {
   const info = buildEndpointInfo(cfg, tel)
   const localBase = info.portlessBaseUrl || `http://127.0.0.1:${info.port}/v1`
-  const remoteHost = tel.tailscaleIp || info.host || "<workstation-ip>"
-  const remoteBase = info.httpsTailnetBaseUrl || `http://${remoteHost}:${info.port}/v1`
+  const remoteBase = info.openAiBaseUrl
+  const modeLabel = cfg.bindMode === "lan" ? "LAN" : "Tailnet"
   const reasoningNote = needsMediumReasoning(info.modelId)
     ? "For qwen3.8-27b-iq3r-s-v4, set reasoning_effort: medium (or pass --reasoning medium) so Hermes avoids HTTP 400 on high."
     : "Model accepts standard reasoning_effort."
@@ -1645,7 +2004,7 @@ export function buildOmhConfigSnippets(
 
   const remoteYaml = [
     "# On your second workstation (~/.hermes/profiles/omh-tui/config.yaml):",
-    "  - name: Radiance RX 9060 XT (Tailnet)",
+    `  - name: Radiance RX 9060 XT (${modeLabel})`,
     `    base_url: ${remoteBase}`,
     "    key_env: RADIANCE_API_KEY",
     `    model: ${info.modelId}`,
@@ -1865,8 +2224,27 @@ export async function testRadianceApi(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     streamErr = String(err)
   }
 
+  const info = buildEndpointInfo(cfg, tel)
+  let remoteProbeOk = true
+  let remoteProbeErr = ""
+  if (info.isRemoteReachable && info.host !== probeHost && !info.openAiBaseUrl.startsWith("https://")) {
+    try {
+      const rResp = await fetch(`http://${info.host}:${info.port}/v1/models`, {
+        headers: authHeaders,
+        signal: AbortSignal.timeout(2500),
+      })
+      if (!rResp.ok) {
+        remoteProbeOk = false
+        remoteProbeErr = `${info.host}:${info.port}/v1/models returned HTTP ${rResp.status}`
+      }
+    } catch (err) {
+      remoteProbeOk = false
+      remoteProbeErr = `Cannot reach http://${info.host}:${info.port}/v1/models (${String(err)})`
+    }
+  }
+
   return {
-    ok: healthOk && modelsOk && !streamErr,
+    ok: healthOk && modelsOk && !streamErr && remoteProbeOk,
     healthOk,
     modelsOk,
     statsOk,
@@ -1877,7 +2255,7 @@ export async function testRadianceApi(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     tokens: doneStats.tokens,
     tokPerSec: doneStats.tokPerSec,
     replyPreview: reply.trim().replace(/\s+/g, " ").slice(0, 80),
-    error: streamErr,
+    error: [streamErr, remoteProbeErr].filter(Boolean).join("; "),
   }
 }
 
@@ -2015,16 +2393,21 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     ufwNote = "ufw requires sudo to inspect"
     ufwWarn = cfg.bindMode !== "localhost"
   }
+  const subnet = deriveLanSubnet(tel.lanIp)
+  const fwHint =
+    cfg.bindMode === "lan"
+      ? `If remote PC times out on port ${cfg.port}, run: sudo ufw allow from ${subnet} to any port ${cfg.port} proto tcp`
+      : `If remote clients time out on port ${cfg.port}, run: sudo ufw allow in on tailscale0 to any port ${cfg.port} proto tcp`
   checks.push({
     id: "network-tailscale",
-    category: "Tailscale & Firewall",
-    status: tel.tailscaleOnline && !ufwWarn ? "pass" : tel.tailscaleOnline || cfg.bindMode === "localhost" ? "warn" : "warn",
-    summary: `${tel.tailscaleOnline ? `Tailscale online (${tel.tailscaleHost} · ${tel.tailscaleIp}, ${tel.tailscalePeers.filter((p) => p.online).length} peers online)` : "Tailscale offline"} · ${ufwNote}`,
+    category: "LAN & Tailscale Firewall",
+    status: tel.tailscaleOnline && !ufwWarn ? "pass" : "warn",
+    summary: `LAN ${tel.lanIp} · ${tel.tailscaleOnline ? `Tailscale online (${tel.tailscaleHost} · ${tel.tailscaleIp}, ${tel.tailscalePeers.filter((p) => p.online).length} peers online)` : "Tailscale offline"} · ${ufwNote}`,
     fixHint:
-      !tel.tailscaleOnline
-        ? "Run 'tailscale up' to connect your second workstation."
+      !tel.tailscaleOnline && cfg.bindMode === "tailnet"
+        ? "Run 'tailscale up' to connect your second workstation (or switch to Home LAN)."
         : ufwWarn
-          ? `If remote clients time out on port ${cfg.port}, run: sudo ufw allow in on tailscale0 to any port ${cfg.port} proto tcp`
+          ? fwHint
           : undefined,
   })
 

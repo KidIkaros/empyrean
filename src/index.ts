@@ -19,6 +19,7 @@ import {
   discoverConvertSources,
   discoverPresets,
   discoverRecipes,
+  getDisplayHost,
   loadBenchScorecard,
   manageFleetModel,
   pollTelemetry,
@@ -33,6 +34,7 @@ import { createInitialChatState, renderChatView } from "./views/chat.ts"
 import {
   createInitialConvertState,
   renderConvertView,
+  runConvertPreflight,
   startConversion,
   syncSelectedConvertSource,
 } from "./views/convert.ts"
@@ -179,6 +181,14 @@ export function createRadTuiApp(
     hooks?.redraw?.()
   }
 
+  const startDownloadAndRefresh = () => {
+    startHfDownload(ctx.download, ctx.userConfig, () => hooks?.redraw?.(), (radPath) => {
+      refreshLibrary()
+      void triggerTelemetryRefresh()
+      notify(`Ready to serve: ${radPath}`)
+    })
+  }
+
   const triggerTelemetryRefresh = async () => {
     const snap = await pollTelemetry(
       ctx.userConfig.port,
@@ -246,6 +256,37 @@ export function createRadTuiApp(
     })
   }
 
+  const launchTargetModel = (targetId: string, friendly: string) => {
+    const displayHost = getDisplayHost(ctx.userConfig.bindMode, ctx.telemetry)
+    const cleanProgress = (line: string) =>
+      line.replace(/\b0\.0\.0\.0\b/g, displayHost)
+    ctx.models.busyMessage = `Starting ${friendly} on ${displayHost}:${ctx.userConfig.port} (~35–95s)...`
+    notify(`Starting ${friendly}...`)
+    startRadianceServer(
+      targetId,
+      ctx.userConfig,
+      ctx.telemetry,
+      (line) => {
+        ctx.models.busyMessage = cleanProgress(line)
+        hooks?.redraw?.()
+      },
+      (code) => {
+        ctx.models.busyMessage = code === 0 ? "" : `Could not start (${code})`
+        if (code === 0) {
+          if (ctx.models.returnToNetworkAfterStart) {
+            ctx.models.returnToNetworkAfterStart = false
+            ctx.screen = "network"
+          } else if (targetId === "fleet") {
+            notify("Fleet daemon ready! Pick any model below to warm & use it.")
+          } else {
+            notify(`${friendly} is ready on http://${displayHost}:${ctx.userConfig.port}/v1!`)
+          }
+        }
+        void triggerTelemetryRefresh()
+      },
+    )
+  }
+
   const startModelById = (targetId: string) => {
     const preset = ctx.models.presets.find((p) => p.id === targetId)
     const friendly = preset?.friendlyName ?? targetId
@@ -291,34 +332,21 @@ export function createRadTuiApp(
         stopActiveServer(false)
         return
       }
-      notify("Another model is already running — press [x] to stop it first.")
+      ctx.models.busyMessage = `Stopping current model before starting ${friendly}...`
+      notify(`Switching to ${friendly}...`)
+      stopRadianceServer(
+        false,
+        (line) => {
+          ctx.models.busyMessage = line
+          hooks?.redraw?.()
+        },
+        () => {
+          launchTargetModel(targetId, friendly)
+        },
+      )
       return
     }
-    ctx.models.busyMessage = `Starting ${friendly} (this takes ~35–95s)...`
-    notify(`Starting ${friendly}...`)
-    startRadianceServer(
-      targetId,
-      ctx.userConfig,
-      ctx.telemetry,
-      (line) => {
-        ctx.models.busyMessage = line
-        hooks?.redraw?.()
-      },
-      (code) => {
-        ctx.models.busyMessage = code === 0 ? "" : `Could not start (${code})`
-        if (code === 0) {
-          if (ctx.models.returnToNetworkAfterStart) {
-            ctx.models.returnToNetworkAfterStart = false
-            ctx.screen = "network"
-          } else if (targetId === "fleet") {
-            notify("Fleet daemon ready! Pick any model below to warm & use it.")
-          } else {
-            notify(`${friendly} is ready!`)
-          }
-        }
-        void triggerTelemetryRefresh()
-      },
-    )
+    launchTargetModel(targetId, friendly)
   }
 
   const rebindRunningServer = (targetMode: BindMode) => {
@@ -330,8 +358,8 @@ export function createRadTuiApp(
     )
     const target = ctx.telemetry.serverTarget || activePreset?.id || "qwen38"
     const friendly = activePreset?.friendlyName ?? target
-    const nextHost = resolveBindHost(targetMode, ctx.telemetry)
-    ctx.network.rebindMessage = `Restarting ${friendly} on ${nextHost}:${ctx.userConfig.port}...`
+    const displayHost = getDisplayHost(targetMode, ctx.telemetry)
+    ctx.network.rebindMessage = `Restarting ${friendly} on ${displayHost}:${ctx.userConfig.port}...`
     notify(ctx.network.rebindMessage)
     stopRadianceServer(
       false,
@@ -340,20 +368,20 @@ export function createRadTuiApp(
         hooks?.redraw?.()
       },
       () => {
-        ctx.network.rebindMessage = `Starting ${friendly} on ${nextHost}:${ctx.userConfig.port}...`
+        ctx.network.rebindMessage = `Starting ${friendly} on ${displayHost}:${ctx.userConfig.port}...`
         hooks?.redraw?.()
         startRadianceServer(
           target,
           ctx.userConfig,
           ctx.telemetry,
           (line) => {
-            ctx.network.rebindMessage = line
+            ctx.network.rebindMessage = line.replace(/\b0\.0\.0\.0\b/g, displayHost)
             hooks?.redraw?.()
           },
           (code) => {
             ctx.network.rebindMessage = ""
             if (code === 0) {
-              notify(`${friendly} is now live on ${nextHost}:${ctx.userConfig.port}`)
+              notify(`${friendly} is now live on http://${displayHost}:${ctx.userConfig.port}/v1`)
             } else {
               ctx.network.rebindMessage = `Could not rebind (${code})`
               notify(ctx.network.rebindMessage)
@@ -430,8 +458,8 @@ export function createRadTuiApp(
         if (ctx.download.step === 2) return "Enter Start  ·  a Auto-Convert  ·  r Recipe  ·  c Ctx  ·  Esc Back"
         return ctx.download.running ? "Downloading / Converting...  ·  Esc Cancel" : "↑/↓ Scroll Log  ·  Esc Back"
       case "convert":
-        if (ctx.convert.step === 1) return "↑/↓ Pick Model  ·  Enter Next  ·  / Search  ·  Esc Home"
-        if (ctx.convert.step === 2) return "↑/↓ Pick Format  ·  Enter Next  ·  a All Recipes  ·  Esc Back"
+        if (ctx.convert.step === 1) return "↑/↓ Pick Model  ·  Enter Next  ·  u Toggle Unsupported  ·  / Search  ·  Esc Home"
+        if (ctx.convert.step === 2) return "↑/↓ Pick Format  ·  Enter Preflight  ·  a All Recipes  ·  Esc Back"
         return ctx.convert.running
           ? "Converting in progress...  ·  Esc Cancel"
           : "Enter Start Convert  ·  c Context  ·  o Output Path  ·  Esc Back"
@@ -440,8 +468,8 @@ export function createRadTuiApp(
           return "m Mode  ·  r Launch vallum-demo  ·  e Server  ·  w Phrase  ·  Esc Back"
         }
         return ctx.telemetry.serverRunning
-          ? "↑/↓ Switch Access  ·  Enter Apply & Rebind  ·  y Copy Cmd  ·  t Test API  ·  k Password  ·  Esc Home"
-          : "↑/↓ Choose Access  ·  Enter Continue to Model Picker  ·  k Password  ·  Esc Home"
+          ? "↑/↓ Switch Access  ·  Enter Apply  ·  y Copy Cmd  ·  t Test API  ·  k Password  ·  v Vallum  ·  Esc Home"
+          : "↑/↓ Choose Access  ·  Enter Pick Model  ·  k Password  ·  v Vallum  ·  Esc Home"
       case "logs":
         return "↑/↓ Scroll Logs  ·  f Filter  ·  r Refresh  ·  Esc Home"
     }
@@ -523,6 +551,7 @@ export function createRadTuiApp(
               void inspectSelectedRepo(ctx.download, repoId, ctx.userConfig, () => hooks?.redraw?.())
             },
             () => hooks?.redraw?.(),
+            startDownloadAndRefresh,
           )
           break
         case "models":
@@ -539,14 +568,23 @@ export function createRadTuiApp(
         case "chat":
           renderChatView(frame, bodyRect, ctx.chat, ctx.telemetry, ctx.userConfig, () => hooks?.redraw?.())
           break
-      case "convert":
+        case "convert":
           renderConvertView(
             frame,
             bodyRect,
             ctx.convert,
             (srcId) => syncSelectedConvertSource(ctx.convert, srcId),
-            (recName) => (ctx.convert.selectedRecipeName = recName),
+            (recName) => {
+              ctx.convert.selectedRecipeName = recName
+              ctx.convert.planResult = null
+            },
             () => hooks?.redraw?.(),
+            {
+              onEnterStep3: () => {
+                if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
+              },
+              onIncompatibleBlocked: (reason) => notify(`Cannot convert: ${reason}`),
+            },
           )
           break
         case "network":
@@ -574,10 +612,14 @@ export function createRadTuiApp(
                   notify(`${label} saved — press Enter on a model to start serving!`)
                 } else {
                   const desiredHost = resolveBindHost(choice, ctx.telemetry)
-                  if (desiredHost !== ctx.telemetry.serverHost) {
+                  const alreadyWildcard = ctx.telemetry.serverHost === "0.0.0.0" || ctx.telemetry.serverHost === "::"
+                  const displayHost = getDisplayHost(choice, ctx.telemetry)
+                  if (alreadyWildcard && (choice === "lan" || choice === "tailnet")) {
+                    notify(`Serving live on http://${displayHost}:${ctx.telemetry.serverPort}/v1`)
+                  } else if (desiredHost !== ctx.telemetry.serverHost) {
                     rebindRunningServer(choice)
                   } else {
-                    notify(`Already serving live on ${desiredHost}:${ctx.telemetry.serverPort}.`)
+                    notify(`Serving live on http://${displayHost}:${ctx.telemetry.serverPort}/v1`)
                   }
                 }
               }
@@ -847,20 +889,23 @@ export function createRadTuiApp(
           return true
         }
         if ((ch === "d" || key.name === "enter") && ctx.download.plan) {
-          startHfDownload(ctx.download, ctx.userConfig, () => hooks?.redraw?.(), (radPath) => {
-            refreshLibrary()
-            void triggerTelemetryRefresh()
-            notify(`Ready to serve: ${radPath}`)
-          })
+          startDownloadAndRefresh()
           return true
         }
       }
     }
 
     if (ctx.screen === "convert") {
-      if (ctx.convert.step === 1 && ch === "/" && !ctx.convert.filterActive) {
-        ctx.convert.filterActive = true
-        return true
+      if (ctx.convert.step === 1 && !ctx.convert.filterActive) {
+        if (ch === "/") {
+          ctx.convert.filterActive = true
+          return true
+        }
+        if (ch === "u") {
+          ctx.convert.showIncompatible = !ctx.convert.showIncompatible
+          notify(ctx.convert.showIncompatible ? "Showing incompatible sources too" : "Hiding incompatible sources")
+          return true
+        }
       }
       if (ctx.convert.step === 2 && ch === "a") {
         ctx.convert.showAllRecipes = !ctx.convert.showAllRecipes
@@ -869,6 +914,7 @@ export function createRadTuiApp(
       if (ctx.convert.step === 3 && !ctx.convert.editingOutput) {
         if (ch === "c") {
           ctx.convert.ctxIndex = (ctx.convert.ctxIndex + 1) % ctx.convert.ctxOptions.length
+          if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
           return true
         }
         if (ch === "o") {
@@ -876,7 +922,15 @@ export function createRadTuiApp(
           return true
         }
         if (key.name === "enter" && !ctx.convert.running) {
-          startConversion(ctx.convert, () => hooks?.redraw?.())
+          startConversion(
+            ctx.convert,
+            () => hooks?.redraw?.(),
+            (outRad) => {
+              refreshLibrary()
+              void triggerTelemetryRefresh()
+              notify(`Converted & added: ${outRad}`)
+            },
+          )
           return true
         }
       }
@@ -894,6 +948,10 @@ export function createRadTuiApp(
           const { hermesCmd } = getRemoteCopyCommand(ctx.userConfig, ctx.telemetry)
           frame.copy(hermesCmd)
           notify("Copied remote OMH command to clipboard")
+          return true
+        }
+        if (ch === "v") {
+          ctx.network.subview = "vallum"
           return true
         }
         if (ch === "t" && !ctx.network.apiTestRunning) {

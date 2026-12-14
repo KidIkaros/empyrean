@@ -100,7 +100,7 @@ export function rebuildDownloadPlan(st: DownloadState, cfg: RadTuiUserConfig): v
 export function applyInspectionResult(st: DownloadState, ins: HfRepoInspection, cfg: RadTuiUserConfig): void {
   st.inspection = ins
   st.selectedFile = ins.suggestedFile
-  st.autoConvert = ins.needsConvert ? cfg.autoConvertDownloads : false
+  st.autoConvert = ins.needsConvert && ins.convertSupported ? cfg.autoConvertDownloads : false
 
   const pseudoSource = {
     id: ins.repoId,
@@ -260,6 +260,7 @@ export function renderDownloadView(
   cfg: RadTuiUserConfig,
   onInspectRepo: (repoId: string) => void,
   onRedraw: () => void,
+  onStartDownload?: () => void,
 ): void {
   const [stepHeaderRect, contentRect] = split(rect, "rows", [2, -1])
   if (!stepHeaderRect || !contentRect) return
@@ -304,7 +305,7 @@ export function renderDownloadView(
         )
       } else {
         const t1 = st.feedTab === "radiance" ? "[1:Live .rad*]" : "[1:Live .rad]"
-        const t2 = st.feedTab === "gguf" ? "[2:GGUF*]" : "[2:GGUF]"
+        const t2 = st.feedTab === "gguf" ? "[2:GGUF (raw)*]" : "[2:GGUF (raw)]"
         const t3 = st.feedTab === "trending" ? "[3:Trending HF*]" : "[3:Trending HF]"
         const label = st.inspecting
           ? `Inspecting ${st.selectedRepoId || st.query}...`
@@ -318,13 +319,15 @@ export function renderDownloadView(
     }
 
     const formatHit = (h: HfSearchHit) => {
-      const tag = h.formatHint === "rad" || h.isRadiance ? "[RAD]         " : h.formatHint === "gguf" ? "[GGUF->RAD]   " : "[HF->RAD]     "
+      const tag = h.formatHint === "rad" || h.isRadiance ? "[RAD]         " : h.formatHint === "gguf" ? "[GGUF · raw]  " : "[HF->RAD]     "
       return {
         value: h.id,
         label: `${tag} ${h.id}  (♥ ${h.likes})`,
         hint: h.isRadiance
           ? `Radiance repo (${h.downloads.toLocaleString()} dl) — downloads .rad & autotunes into Fleet`
-          : `HF/GGUF repo (${h.downloads.toLocaleString()} dl) — downloads, converts to .rad & autotunes into Fleet`,
+          : h.formatHint === "gguf"
+            ? `GGUF repo (${h.downloads.toLocaleString()} dl) — downloads raw GGUF (use .rad or HF BF16 for Radiance conversion)`
+            : `HF repo (${h.downloads.toLocaleString()} dl) — downloads, converts to .rad & autotunes into Fleet`,
       }
     }
 
@@ -427,7 +430,11 @@ export function renderDownloadView(
           onValueChange: (val) => {
             st.selectedFile = val
             rebuildDownloadPlan(st, cfg)
-            startHfDownload(st, cfg, onRedraw, () => {})
+            if (onStartDownload) {
+              onStartDownload()
+            } else {
+              startHfDownload(st, cfg, onRedraw, () => {})
+            }
           },
         },
         (root) => Listbox.Content(root, { ...inner, x: inner.x + 1, columns: Math.max(1, inner.columns - 2) }),
@@ -436,16 +443,25 @@ export function renderDownloadView(
 
     if (planRect) {
       const isRad = ins.format === "rad"
+      const unsupportedConvert = ins.needsConvert && !ins.convertSupported
       const panelTitle = isRad
         ? "✓ Already Radiance (.rad) — Ready to Serve After Download"
         : ins.format === "unknown"
           ? "⚠ Unknown Format — Nothing Convertible Detected"
-          : "⚡ Not in .rad Format — Will Auto-Convert After Download"
+          : unsupportedConvert
+            ? ins.format === "gguf"
+              ? "⚠ GGUF Usually Not Convertible to .rad — Downloads Raw GGUF Only (use .rad or HF BF16 for Radiance)"
+              : "⚠ Unsupported HF Quant/Architecture — Not Directly Convertible to .rad"
+            : "⚡ Not in .rad Format — Will Auto-Convert After Download"
       const autoLabel = !ins.needsConvert
         ? "Skipped (already Radiance .rad)"
-        : st.autoConvert
-          ? "ON -> Auto-converts to .rad  ([a] toggle)"
-          : "OFF -> Download raw only  ([a] toggle)"
+        : unsupportedConvert
+          ? st.autoConvert
+            ? "Forced ON (experimental — may be refused)  ([a] toggle)"
+            : "OFF -> Download raw only  ([a] force try)"
+          : st.autoConvert
+            ? "ON -> Auto-converts to .rad  ([a] toggle)"
+            : "OFF -> Download raw only  ([a] toggle)"
       const sizeStr = ins.estimatedBytes > 0 ? `${(ins.estimatedBytes / 1024 ** 3).toFixed(1)} GB repo` : "Unknown size"
 
       const spec: Spec = {

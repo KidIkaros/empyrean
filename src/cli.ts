@@ -18,6 +18,7 @@ import { join as pathJoin } from "node:path"
 import {
   buildEndpointInfo,
   buildOmhConfigSnippets,
+  deriveLanSubnet,
   discoverConvertSources,
   discoverPresets,
   discoverRecipes,
@@ -269,7 +270,11 @@ export async function cmdStatus(cfg: RadTuiUserConfig, asJson: boolean): Promise
   console.log(`Server      : ${tel.apiReady ? "READY" : tel.serverRunning ? "STARTING" : "STOPPED"}${tel.serverPid ? ` (PID ${tel.serverPid})` : ""}`)
   if (tel.serverRunning) {
     console.log(`Target      : ${tel.loadedModelId || tel.serverTarget}`)
-    console.log(`Listen      : ${tel.serverHost}:${tel.serverPort}`)
+    const listenLabel =
+      tel.serverHost === "0.0.0.0" || tel.serverHost === "::"
+        ? `${info.host}:${tel.serverPort} (all interfaces)`
+        : `${tel.serverHost}:${tel.serverPort}`
+    console.log(`Listen      : ${listenLabel}`)
   }
   console.log(`GPU VRAM    : ${usedGB} / ${totalGB} GB (${(tel.vramRatio * 100).toFixed(0)}%)`)
   if (tel.fleet) {
@@ -468,9 +473,11 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
   console.log(`  Web Dashboard    : ${info.dashboardUrl}`)
   if (info.isRemoteReachable) {
     console.log(`  Hermes setup URL : ${info.openAiBaseUrl}`)
-    console.log(
-      `  Firewall hint    : if remote times out, run 'sudo ufw allow in on tailscale0 to any port ${info.port} proto tcp'`,
-    )
+    const fwRule =
+      cfg.bindMode === "lan"
+        ? `sudo ufw allow from ${deriveLanSubnet(postTel.lanIp)} to any port ${info.port} proto tcp`
+        : `sudo ufw allow in on tailscale0 to any port ${info.port} proto tcp`
+    console.log(`  Firewall hint    : if remote times out, run '${fwRule}'`)
   }
   console.log(`  Run OMH now      : radtui omh`)
   console.log(`  Stop cleanly     : radtui stop`)
@@ -1039,13 +1046,16 @@ export async function cmdModels(cfg: RadTuiUserConfig, args: string[]): Promise<
   const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   const radItems = presets.filter((p) => p.id !== "fleet")
 
+  const compatSources = convertSources.filter((s) => s.compatible !== false)
+  const incompatCount = convertSources.length - compatSources.length
   if (asJson) {
     console.log(
       JSON.stringify(
         {
           radModels: radItems,
-          convertibleCount: convertSources.length,
-          convertibleModels: convertSources.slice(0, 25),
+          convertibleCount: compatSources.length,
+          incompatibleCount: incompatCount,
+          convertibleModels: compatSources.slice(0, 25),
           fleetActive: Boolean(tel.fleet),
           fleetModels: tel.fleet?.models ?? [],
         },
@@ -1074,7 +1084,7 @@ export async function cmdModels(cfg: RadTuiUserConfig, args: string[]): Promise<
       console.log(`    ${p.radPath}`)
     }
   }
-  console.log(`\nConvertible HF/GGUF models on drives: ${convertSources.length} (run 'radtui' -> Convert to pack into .rad)`)
+  console.log(`\nConvertible HF/GGUF models on drives: ${compatSources.length} ready (${incompatCount} unsupported hidden · run 'radtui' -> Convert)`)
   return 0
 }
 

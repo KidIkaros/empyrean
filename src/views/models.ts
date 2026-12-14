@@ -2,7 +2,7 @@ import { createStateStore, type Spec } from "@json-render/core"
 import { Dialog, drawBox, type Frame, Input, Listbox, type Rect, split, text, truncate } from "tui"
 import { type BindMode, type RadTuiUserConfig } from "../config.ts"
 import { renderGenUiSpec } from "../genui/renderer.ts"
-import { type FleetModelInfo, type PresetItem, resolveBindHost, type TelemetrySnapshot } from "../system.ts"
+import { buildEndpointInfo, type FleetModelInfo, type PresetItem, type TelemetrySnapshot } from "../system.ts"
 
 export interface ModelsState {
   presets: PresetItem[]
@@ -47,14 +47,14 @@ export function getVisiblePresets(st: ModelsState, tel?: TelemetrySnapshot): Pre
 }
 
 function describeBindMode(mode: BindMode, tel: TelemetrySnapshot, port: number): string {
-  if (tel.tailscaleHttpsUrl) {
-    return `${tel.tailscaleHttpsUrl} (HTTPS)`
+  if (mode === "lan") {
+    return `Home LAN (${tel.lanIp}:${port})`
   }
   if (mode === "tailnet") {
-    return tel.tailscaleIp ? `Tailscale only (${tel.tailscaleIp}:${port})` : `Tailscale (waiting for IP)`
+    return tel.tailscaleIp ? `Tailscale (${tel.tailscaleIp}:${port})` : "Tailscale (waiting for IP)"
   }
-  if (mode === "lan") {
-    return `Home network (${tel.lanIp}:${port})`
+  if (tel.tailscaleHttpsUrl) {
+    return `${tel.tailscaleHttpsUrl} (HTTPS)`
   }
   return `This computer only (127.0.0.1:${port})`
 }
@@ -214,7 +214,7 @@ export function renderModelsView(
       : isThisRunning
         ? `Running now · Enter = Stop & free GPU memory`
         : tel.serverRunning
-          ? `Another model is running · Enter = Stop it first, or [x]`
+          ? `Another model is running · Enter = Stop it & switch to ${preset?.friendlyName ?? "this model"}`
           : `Ready · Enter = Start ${preset?.friendlyName ?? "this model"} on ${describeBindMode(cfg.bindMode, tel, cfg.port)}`
 
   const detailSpec: Spec = {
@@ -323,7 +323,7 @@ export function renderModelsView(
               `[u] Unload Fleet   : Unload active Fleet model to 0 GB standby`,
               `[x] Stop Server    : Cleanly shut down running server`,
               "",
-              `API Host Now: ${tel.tailscaleHttpsUrl ? `${tel.tailscaleHttpsUrl}/v1` : `http://${resolveBindHost(cfg.bindMode, tel)}:${cfg.port}/v1`}`,
+              `API Host Now: ${buildEndpointInfo(cfg, tel).openAiBaseUrl}`,
               "",
               "Press a or Esc to close.",
             ]

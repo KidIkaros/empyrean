@@ -82,6 +82,8 @@ test("buildConvertArgs and buildVallumBridgeCommand use clean non-placeholder pr
 
 test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100x30 and 120x36", () => {
   const ctx = createAppContext()
+  ctx.userConfig.bindMode = "lan"
+  ctx.network.selectedChoice = "lan"
   ctx.telemetry.tailscaleOnline = true
   ctx.telemetry.tailscaleIp = "100.64.0.10"
   ctx.telemetry.tailscaleHost = "domain"
@@ -174,11 +176,8 @@ test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100
   assert.ok(!screen.includes("Run on Second Workstation"))
   assert.ok(!screen.includes("203.0.113.10"))
 
-  // Vallum subview roundtrip
-  app.press("down")
-  app.press("down")
-  app.press("down")
-  app.press("enter")
+  // Vallum subview roundtrip via [v]
+  app.press("v")
   app.settle()
   assert.equal(ctx.network.subview, "vallum")
   assert.ok(app.screen().join("\n").includes("Vallum Post-Quantum Tunnel"))
@@ -187,8 +186,7 @@ test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100
   assert.equal(ctx.network.subview, "access")
 
   // Selecting Tailscale Tailnet while stopped guides cleanly to Step 2 (Pick a Model to Serve)
-  app.press("up")
-  app.press("up")
+  app.press("down")
   app.press("enter")
   app.settle()
   assert.equal(ctx.userConfig.bindMode, "tailnet")
@@ -196,7 +194,7 @@ test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100
   assert.equal(ctx.models.returnToNetworkAfterStart, true)
   const step2Screen = app.screen().join("\n")
   assert.ok(step2Screen.includes("Step 2 of 2: Pick a Model"), `Expected Step 2 title in:\n${step2Screen}`)
-  assert.ok(step2Screen.includes("Tailscale only (100.64.0.10:8098)"), `Expected tailnet target in:\n${step2Screen}`)
+  assert.ok(step2Screen.includes("Tailscale (100.64.0.10:8098)"), `Expected tailnet target in:\n${step2Screen}`)
 
   app.press("escape")
   app.settle()
@@ -716,10 +714,114 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   app.settle()
   assert.equal(ctx.screen, "download")
   const dlScreen = app.screen().join("\n")
-  assert.ok(dlScreen.includes("[GGUF->RAD]"), `Expected [GGUF->RAD] in:\n${dlScreen}`)
+  assert.ok(dlScreen.includes("[GGUF · raw]"), `Expected [GGUF · raw] in:\n${dlScreen}`)
   assert.ok(dlScreen.includes("org/example-gguf-model"))
 
   assert.ok(formatHelpText().includes("radtui models"))
   assert.ok(formatHelpText().includes("radtui autotune"))
   assert.ok(formatGuideText().includes("radtui autotune"))
+})
+
+test("LAN mode is not hijacked by Tailscale HTTPS, recipes parse $CALIB/--set flags cleanly, and Convert filters incompatible models", () => {
+  const ctx = createAppContext()
+  const lanInfo = buildEndpointInfo(
+    { ...DEFAULT_USER_CONFIG, bindMode: "lan" },
+    {
+      ...ctx.telemetry,
+      serverRunning: true,
+      serverHost: "0.0.0.0",
+      serverPort: 8098,
+      lanIp: "192.0.2.50",
+      tailscaleOnline: true,
+      tailscaleIp: "100.64.0.10",
+      tailscaleDnsName: "box.example.ts.net",
+      tailscaleHttpsUrl: "https://box.example.ts.net:8443",
+    },
+  )
+  assert.equal(lanInfo.host, "192.0.2.50")
+  assert.equal(lanInfo.openAiBaseUrl, "http://192.0.2.50:8098/v1")
+  assert.equal(lanInfo.isRemoteReachable, true)
+
+  const lanSnippets = buildOmhConfigSnippets(
+    { ...DEFAULT_USER_CONFIG, bindMode: "lan" },
+    {
+      ...ctx.telemetry,
+      serverRunning: true,
+      serverHost: "0.0.0.0",
+      serverPort: 8098,
+      lanIp: "192.0.2.50",
+      tailscaleOnline: true,
+      tailscaleIp: "100.64.0.10",
+      tailscaleHttpsUrl: "https://box.example.ts.net:8443",
+    },
+  )
+  assert.ok(lanSnippets.remoteYaml.includes("base_url: http://192.0.2.50:8098/v1"))
+  assert.ok(lanSnippets.remoteYaml.includes("(LAN)"))
+
+  const recipes = discoverRecipes()
+  const sparkCalib = recipes.find((r) => r.name === "spark-x26-4b-iq8r.recipe")
+  assert.equal(sparkCalib?.requiresCalib, true)
+  const gemmaRec = recipes.find((r) => r.name === "gemma4-e4b-bf16-w4a8.recipe")
+  assert.ok(gemmaRec?.requiredSetFlags?.includes("quantization_config.quant_method=compressed-tensors"))
+
+  const convArgs = buildConvertArgs({
+    sourcePath: "/mock/gemma-4-E4B-it",
+    outputPath: "/tmp/out.rad",
+    recipePath: gemmaRec?.path ?? "",
+    maxCtx: 65536,
+    setFlags: gemmaRec?.requiredSetFlags,
+    quantFlags: ["*.weight=cast:dtype=bf16"],
+  })
+  assert.ok(convArgs.includes("--set"))
+  assert.ok(convArgs.includes("quantization_config.quant_method=compressed-tensors"))
+  assert.ok(convArgs.includes("--quant"))
+  assert.ok(convArgs.includes("*.weight=cast:dtype=bf16"))
+
+  const cCtx = createAppContext()
+  cCtx.convert.sources = [
+    {
+      id: "/mock/good-hf",
+      name: "gemma-4-E4B-it",
+      kind: "hf",
+      path: "/mock/good-hf",
+      sizeBytes: 15 * 1024 ** 3,
+      modelType: "gemma4",
+      suggestedRecipe: "gemma4-e4b-bf16-w4a8.recipe",
+      compatNote: "Ready",
+      compatible: true,
+    },
+    {
+      id: "/mock/bad.gguf",
+      name: "bad-unsupported.gguf",
+      kind: "gguf",
+      path: "/mock/bad.gguf",
+      sizeBytes: 12 * 1024 ** 3,
+      modelType: "gemma4",
+      suggestedRecipe: "(pack-as-is)",
+      compatNote: "Unsupported",
+      compatible: false,
+      incompatibleReason: "Radiance cannot convert gemma4 GGUF",
+    },
+  ]
+  cCtx.convert.selectedSourceId = "/mock/good-hf"
+  const app = createTestApp({
+    columns: 100,
+    rows: 30,
+    ...createRadTuiApp(cCtx, { headless: true }),
+  })
+  app.settle()
+  // Go to Convert Step 1: default hides incompatible source, [u] shows it
+  app.press("down")
+  app.press("down")
+  app.press("down")
+  app.press("enter")
+  app.settle()
+  assert.equal(cCtx.screen, "convert")
+  let convScreen = app.screen().join("\n")
+  assert.ok(convScreen.includes("gemma-4-E4B-it"))
+  assert.ok(!convScreen.includes("bad-unsupported.gguf"))
+  app.press("u")
+  app.settle()
+  convScreen = app.screen().join("\n")
+  assert.ok(convScreen.includes("bad-unsupported.gguf"))
 })

@@ -2,7 +2,7 @@ import { createStateStore, type Spec } from "@json-render/core"
 import { center, drawBox, type Frame, Listbox, type Rect, split, text, truncate } from "tui"
 import { type RadTuiUserConfig } from "../config.ts"
 import { renderGenUiSpec } from "../genui/renderer.ts"
-import { type PresetItem, resolveBindHost, type TelemetrySnapshot } from "../system.ts"
+import { buildEndpointInfo, type PresetItem, type TelemetrySnapshot } from "../system.ts"
 
 export interface HomeState {
   selectedAction: string
@@ -14,18 +14,29 @@ export interface HomeMenuItem {
   hint: string
 }
 
-export function getHomeMenuItems(tel: TelemetrySnapshot, presets: PresetItem[]): HomeMenuItem[] {
+export function getHomeMenuItems(
+  tel: TelemetrySnapshot,
+  presets: PresetItem[],
+  cfg?: RadTuiUserConfig,
+): HomeMenuItem[] {
   const activePreset = presets.find(
     (p) => p.id === tel.serverTarget || p.modelId === tel.loadedModelId || p.radPath === tel.serverTarget,
   )
   const activeName = activePreset?.friendlyName || tel.loadedModelId || tel.serverTarget || "model"
 
   if (tel.serverRunning) {
-    const netHint = tel.tailscaleHttpsUrl
-      ? "HTTPS Tailnet Active"
-      : tel.serverHost === "127.0.0.1"
-        ? "Local Only — click to expose"
-        : `Live on ${tel.serverHost}`
+    const netHint =
+      tel.serverHost === "127.0.0.1"
+        ? tel.tailscaleHttpsUrl
+          ? "HTTPS Tailnet Active"
+          : "Local Only — click to expose"
+        : cfg
+          ? `${cfg.bindMode === "tailnet" ? "Tailnet" : "LAN"} ${buildEndpointInfo(cfg, tel).host}:${tel.serverPort}`
+          : tel.lanIp && tel.lanIp !== "127.0.0.1"
+            ? `LAN ${tel.lanIp}:${tel.serverPort}`
+            : tel.tailscaleIp
+              ? `Tailnet ${tel.tailscaleIp}:${tel.serverPort}`
+              : `Live on :${tel.serverPort}`
     if (tel.fleet) {
       return [
         {
@@ -148,15 +159,15 @@ export function renderHomeView(
   onSelect: (action: string) => void,
 ): void {
   const maxW = Math.min(88, Math.max(50, rect.columns - 4))
-  const maxH = Math.min(24, rect.rows)
+  const maxH = Math.min(26, rect.rows)
   const container = center(rect, maxW, maxH)
 
-  const [statusRect, , menuHeaderRect, menuBoxRect, , hintRect] = split(container, "rows", [6, 1, 1, 8, 1, 2])
+  const [statusRect, , menuHeaderRect, menuBoxRect, , hintRect] = split(container, "rows", [6, 1, 1, 9, 1, 2])
 
   if (statusRect) {
     const usedGB = tel.vramUsedBytes / 1024 ** 3
     const totalGB = tel.vramTotalBytes / 1024 ** 3
-    const bindHost = resolveBindHost(cfg.bindMode, tel)
+    const endpoint = buildEndpointInfo(cfg, tel)
     const activePreset = presets.find(
       (p) => p.id === tel.serverTarget || p.modelId === tel.loadedModelId || p.radPath === tel.serverTarget,
     )
@@ -174,11 +185,7 @@ export function renderHomeView(
         )
       }
     }
-    const baseApiUrl = tel.tailscaleHttpsUrl
-      ? `${tel.tailscaleHttpsUrl.replace(/\/$/, "")}/v1`
-      : tel.portlessUrl
-        ? `${tel.portlessUrl}/v1`
-        : `http://${bindHost}:${tel.serverPort}/v1`
+    const baseApiUrl = endpoint.portlessBaseUrl || endpoint.openAiBaseUrl
     const hasStall = Boolean(tel.liveStats?.stallAlert)
     const fleetOpen = tel.fleet?.models.find((m) => {
       const s = m.state.toLowerCase()
@@ -254,7 +261,7 @@ export function renderHomeView(
     renderGenUiSpec({ spec, store, frame, rect: statusRect })
   }
 
-  const items = getHomeMenuItems(tel, presets)
+  const items = getHomeMenuItems(tel, presets, cfg)
   if (!items.some((i) => i.value === st.selectedAction)) {
     st.selectedAction = items[0]?.value ?? "models"
   }

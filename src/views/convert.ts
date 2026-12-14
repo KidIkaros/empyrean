@@ -10,6 +10,7 @@ import {
   filterMatchingRecipes,
   type RecipeItem,
   runRadConvert,
+  runRadConvertPlanCheck,
 } from "../system.ts"
 
 export interface ConvertState {
@@ -18,6 +19,7 @@ export interface ConvertState {
   recipes: RecipeItem[]
   filterQuery: string
   filterActive: boolean
+  showIncompatible: boolean
   showAllRecipes: boolean
   selectedSourceId: string
   selectedRecipeName: string
@@ -26,6 +28,8 @@ export interface ConvertState {
   outputPath: string
   outputEdited: boolean
   editingOutput: boolean
+  planChecking: boolean
+  planResult: { ok: boolean; summary: string; error: string } | null
   running: boolean
   child: ChildProcess | null
   logLines: string[]
@@ -33,7 +37,7 @@ export interface ConvertState {
 }
 
 export function createInitialConvertState(sources: ConvertSource[], recipes: RecipeItem[]): ConvertState {
-  const first = sources[0]
+  const first = sources.find((s) => s.compatible !== false) ?? sources[0]
   const suggestedRecipe = first?.suggestedRecipe || "(pack-as-is)"
   const outName = first
     ? `${first.name.replace(/\.gguf$/i, "").toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}.rad`
@@ -44,6 +48,7 @@ export function createInitialConvertState(sources: ConvertSource[], recipes: Rec
     recipes,
     filterQuery: "",
     filterActive: false,
+    showIncompatible: false,
     showAllRecipes: false,
     selectedSourceId: first?.id ?? "",
     selectedRecipeName: suggestedRecipe,
@@ -52,6 +57,8 @@ export function createInitialConvertState(sources: ConvertSource[], recipes: Rec
     outputPath: join(PATHS.defaultRadOutDir, outName),
     outputEdited: false,
     editingOutput: false,
+    planChecking: false,
+    planResult: null,
     running: false,
     child: null,
     logLines: [],
@@ -61,6 +68,7 @@ export function createInitialConvertState(sources: ConvertSource[], recipes: Rec
 
 export function syncSelectedConvertSource(st: ConvertState, sourceId: string): void {
   st.selectedSourceId = sourceId
+  st.planResult = null
   const src = st.sources.find((s) => s.id === sourceId)
   if (!src) return
   if (src.suggestedRecipe && st.recipes.some((r) => r.name === src.suggestedRecipe)) {
@@ -74,7 +82,61 @@ export function syncSelectedConvertSource(st: ConvertState, sourceId: string): v
   }
 }
 
-export function startConversion(st: ConvertState, onRedraw: () => void): void {
+export function getEffectiveQuantFlags(src: ConvertSource | undefined, recipeName: string): string[] | undefined {
+  if (!src?.extraQuantFlags || src.extraQuantFlags.length === 0) return undefined
+  if (recipeName === "(pack-as-is)" && src.extraQuantFlags.some((f) => f.includes("conv.weight=cast:dtype=bf16"))) {
+    return ["*.weight=cast:dtype=bf16"]
+  }
+  if (recipeName !== "(pack-as-is)" && src.extraQuantFlags.length === 1 && src.extraQuantFlags[0] === "*.weight=cast:dtype=bf16") {
+    return [
+      "*.conv.weight=cast:dtype=bf16",
+      "*.attn_gate.weight=cast:dtype=bf16",
+      "*_norm.weight=cast:dtype=bf16",
+      "token_embd.weight=cast:dtype=bf16",
+    ]
+  }
+  return src.extraQuantFlags
+}
+
+export function runConvertPreflight(st: ConvertState, onRedraw: () => void): void {
+  const src = st.sources.find((s) => s.id === st.selectedSourceId)
+  if (!src || src.compatible === false) {
+    st.planChecking = false
+    st.planResult = src
+      ? { ok: false, summary: "", error: src.incompatibleReason || "Incompatible model format" }
+      : null
+    onRedraw()
+    return
+  }
+  const recipe = st.recipes.find((r) => r.name === st.selectedRecipeName)
+  const maxCtx = st.ctxOptions[st.ctxIndex] ?? 65536
+  const snapKey = `${src.id}|${recipe?.name ?? ""}|${maxCtx}`
+  st.planChecking = true
+  st.planResult = null
+  onRedraw()
+
+  void runRadConvertPlanCheck({
+    sourcePath: src.path,
+    outputPath: st.outputPath,
+    recipePath: recipe?.path ?? "",
+    maxCtx,
+    setFlags: recipe?.requiredSetFlags,
+    quantFlags: getEffectiveQuantFlags(src, recipe?.name ?? "(pack-as-is)"),
+  }).then((res) => {
+    const curRecipe = st.recipes.find((r) => r.name === st.selectedRecipeName)
+    const curKey = `${st.selectedSourceId}|${curRecipe?.name ?? ""}|${st.ctxOptions[st.ctxIndex] ?? 65536}`
+    if (curKey !== snapKey) return
+    st.planChecking = false
+    st.planResult = { ok: res.ok, summary: res.summary, error: res.error }
+    onRedraw()
+  })
+}
+
+export function startConversion(
+  st: ConvertState,
+  onRedraw: () => void,
+  onFinishedOk?: (outputPath: string) => void,
+): void {
   if (st.running) return
   const src = st.sources.find((s) => s.id === st.selectedSourceId)
   if (!src) {
@@ -97,6 +159,8 @@ export function startConversion(st: ConvertState, onRedraw: () => void): void {
       outputPath: st.outputPath,
       recipePath: recipe?.path ?? "",
       maxCtx,
+      setFlags: recipe?.requiredSetFlags,
+      quantFlags: getEffectiveQuantFlags(src, recipe?.name ?? "(pack-as-is)"),
     },
     (line) => {
       st.logLines.push(line)
@@ -108,6 +172,7 @@ export function startConversion(st: ConvertState, onRedraw: () => void): void {
       st.child = null
       st.statusLine = rc === 0 ? `Finished! Ready to serve: ${basename(st.outputPath)}` : `Conversion stopped (exit ${rc})`
       st.logLines.push(st.statusLine)
+      if (rc === 0) onFinishedOk?.(st.outputPath)
       onRedraw()
     },
   )
@@ -120,6 +185,10 @@ export function renderConvertView(
   onSelectSource: (id: string) => void,
   onSelectRecipe: (name: string) => void,
   onRedraw: () => void,
+  hooks?: {
+    onEnterStep3?: () => void
+    onIncompatibleBlocked?: (reason: string) => void
+  },
 ): void {
   const [stepHeaderRect, contentRect] = split(rect, "rows", [2, -1])
   if (!stepHeaderRect || !contentRect) return
@@ -139,8 +208,11 @@ export function renderConvertView(
   )
 
   if (st.step === 1) {
+    const readyCount = st.sources.filter((s) => s.compatible !== false).length
+    const incompatCount = st.sources.length - readyCount
+    const visiblePool = st.showIncompatible ? st.sources : st.sources.filter((s) => s.compatible !== false)
     const q = st.filterQuery.trim().toLowerCase()
-    const filtered = q ? st.sources.filter((s) => s.name.toLowerCase().includes(q) || s.kind.includes(q)) : st.sources
+    const filtered = q ? visiblePool.filter((s) => s.name.toLowerCase().includes(q) || s.kind.includes(q) || s.modelType.toLowerCase().includes(q)) : visiblePool
     if (filtered.length > 0 && !filtered.some((s) => s.id === st.selectedSourceId)) {
       syncSelectedConvertSource(st, filtered[0]!.id)
     }
@@ -163,8 +235,10 @@ export function renderConvertView(
         )
       } else {
         const filterHint = st.filterQuery
-          ? `Showing ${filtered.length} matching "${st.filterQuery}"  ([/] edit filter)`
-          : `Found ${st.sources.length} models across your drives  ([/] search by name)`
+          ? `Showing ${filtered.length} matching "${st.filterQuery}"  ([/] edit · [u] unsupported)`
+          : st.showIncompatible
+            ? `Showing all ${st.sources.length} models (${readyCount} convertible · ${incompatCount} unsupported · [u] hide)`
+            : `Ready to convert: ${readyCount} model(s) (${incompatCount} incompatible hidden · [u] show why · [/] search)`
         text(frame, filterRow.x + 1, filterRow.y, truncate(filterHint, filterRow.columns - 2), frame.theme.muted)
       }
     }
@@ -181,7 +255,9 @@ export function renderConvertView(
           inner.y,
           st.sources.length === 0
             ? "No Hugging Face folders or .gguf files found (check if your USB/ark drives are mounted)."
-            : `No models match "${st.filterQuery}". Press [/] to change search.`,
+            : visiblePool.length === 0
+              ? `No compatible conversion sources found (${incompatCount} unsupported · press [u] to inspect why).`
+              : `No models match "${st.filterQuery}". Press [/] to change search.`,
           frame.theme.warning,
         )
       } else {
@@ -193,7 +269,8 @@ export function renderConvertView(
             items: filtered.map((s) => {
               const kindLabel = s.kind === "hf" ? "HF   " : "GGUF "
               const gb = `${(s.sizeBytes / 1024 ** 3).toFixed(1)} GB`
-              return { value: s.id, label: `${kindLabel} ${s.name}  (${gb})` }
+              const badge = s.compatible === false ? "✗ " : "✓ "
+              return { value: s.id, label: `${badge}${kindLabel} ${s.name}  (${gb})` }
             }),
             highlighted: st.selectedSourceId,
             value: st.selectedSourceId,
@@ -201,6 +278,11 @@ export function renderConvertView(
             onHighlight: onSelectSource,
             onValueChange: (val) => {
               onSelectSource(val)
+              const picked = st.sources.find((x) => x.id === val)
+              if (picked?.compatible === false) {
+                hooks?.onIncompatibleBlocked?.(picked.incompatibleReason || picked.compatNote)
+                return
+              }
               st.step = 2
             },
           },
@@ -212,8 +294,23 @@ export function renderConvertView(
     if (noteRect) {
       const src = st.sources.find((s) => s.id === st.selectedSourceId)
       if (src) {
-        text(frame, noteRect.x + 1, noteRect.y, truncate(`Note: ${src.compatNote}`, noteRect.columns - 2), src.kind === "gguf" ? frame.theme.warning : frame.theme.info)
-        text(frame, noteRect.x + 1, noteRect.y + 1, "Press Enter to continue to Step 2.", frame.theme.primary)
+        const incompatible = src.compatible === false
+        text(
+          frame,
+          noteRect.x + 1,
+          noteRect.y,
+          truncate(incompatible ? `Unsupported: ${src.incompatibleReason || src.compatNote}` : `Note: ${src.compatNote}`, noteRect.columns - 2),
+          incompatible ? frame.theme.warning : frame.theme.info,
+        )
+        text(
+          frame,
+          noteRect.x + 1,
+          noteRect.y + 1,
+          incompatible
+            ? "Cannot convert to .rad directly — use BF16 HF weights, a pre-built .rad, or run GGUF in rxinfer."
+            : "Press Enter to continue to Step 2.",
+          incompatible ? frame.theme.muted : frame.theme.primary,
+        )
       }
     }
     return
@@ -221,7 +318,7 @@ export function renderConvertView(
 
   if (st.step === 2) {
     const src = st.sources.find((s) => s.id === st.selectedSourceId)
-    const choices = st.showAllRecipes ? st.recipes : filterMatchingRecipes(src, st.recipes)
+    const choices = st.showAllRecipes ? st.recipes : filterMatchingRecipes(src, st.recipes, false)
     if (choices.length > 0 && !choices.some((r) => r.name === st.selectedRecipeName)) {
       onSelectRecipe(choices[0]!.name)
     }
@@ -234,8 +331,8 @@ export function renderConvertView(
         bannerRect.x + 1,
         bannerRect.y + 1,
         st.showAllRecipes
-          ? `Showing all ${st.recipes.length} recipes ([a] show matching only)`
-          : `Showing ${choices.length} recommended recipes for this model ([a] show all ${st.recipes.length})`,
+          ? `Showing all ${st.recipes.length} recipes ([a] show usable matching only)`
+          : `Showing ${choices.length} compatible recipe(s) for this model ([a] show all ${st.recipes.length})`,
         frame.theme.muted,
       )
     }
@@ -250,13 +347,16 @@ export function renderConvertView(
         {
           id: "convert-step2-list",
           label: "Recipes",
-          items: choices.map((r) => ({
-            value: r.name,
-            label:
-              r.name === src?.suggestedRecipe && r.name !== "(pack-as-is)"
-                ? `${r.name}  (★ Recommended)`
-                : r.name,
-          })),
+          items: choices.map((r) => {
+            const tags: string[] = []
+            if (r.name === src?.suggestedRecipe && r.name !== "(pack-as-is)") tags.push("★ Recommended")
+            if (r.requiresCalib && !process.env.CALIB?.trim()) tags.push("needs $CALIB")
+            if (r.requiresImatrix) tags.push("needs --imatrix")
+            return {
+              value: r.name,
+              label: tags.length > 0 ? `${r.name}  (${tags.join(", ")})` : r.name,
+            }
+          }),
           highlighted: st.selectedRecipeName,
           value: st.selectedRecipeName,
           activation: "manual",
@@ -264,6 +364,7 @@ export function renderConvertView(
           onValueChange: (val) => {
             onSelectRecipe(val)
             st.step = 3
+            hooks?.onEnterStep3?.()
           },
         },
         (root) => Listbox.Content(root, { ...inner, x: inner.x + 1, columns: Math.max(1, inner.columns - 2) }),
@@ -273,7 +374,7 @@ export function renderConvertView(
     if (noteRect) {
       const rec = choices.find((r) => r.name === st.selectedRecipeName)
       text(frame, noteRect.x + 1, noteRect.y, truncate(rec?.summary ?? "", noteRect.columns - 2), frame.theme.info)
-      text(frame, noteRect.x + 1, noteRect.y + 1, "Press Enter to review & convert (or Esc to pick another model).", frame.theme.primary)
+      text(frame, noteRect.x + 1, noteRect.y + 1, "Press Enter to verify pre-flight & review (or Esc to go back).", frame.theme.primary)
     }
     return
   }
@@ -287,10 +388,42 @@ export function renderConvertView(
     outputPath: st.outputPath,
     recipePath: recipe?.path ?? "",
     maxCtx,
+    setFlags: recipe?.requiredSetFlags,
+    quantFlags: getEffectiveQuantFlags(src, recipe?.name ?? "(pack-as-is)"),
   })
 
   const showLog = st.running || st.logLines.length > 0
   const [summaryRect, editRect, logRect] = split(contentRect, "rows", [showLog ? 9 : 12, st.editingOutput ? 2 : 1, -1], 1)
+
+  const preflightTone = st.running
+    ? "warning"
+    : st.statusLine.startsWith("Finished")
+      ? "success"
+      : st.planChecking
+        ? "warning"
+        : st.planResult?.ok
+          ? "success"
+          : st.planResult && !st.planResult.ok
+            ? "error"
+            : "primary"
+  const preflightLabel = st.running
+    ? "Conversion running — wait for verification or press Esc to cancel"
+    : st.statusLine.startsWith("Finished")
+      ? st.statusLine
+      : st.planChecking
+        ? "Running rad-convert --plan-only pre-flight check..."
+        : st.planResult?.ok
+          ? `✓ Pre-flight passed (${st.planResult.summary}) · Press Enter to start converting`
+          : st.planResult && !st.planResult.ok
+            ? `✗ Pre-flight refused: ${st.planResult.error}`
+            : `${st.statusLine} · Press Enter to start converting`
+  const preflightStatus = st.running || st.planChecking
+    ? "warn"
+    : st.statusLine.startsWith("Finished") || st.planResult?.ok
+      ? "ok"
+      : st.planResult && !st.planResult.ok
+        ? "error"
+        : "info"
 
   if (summaryRect) {
     const spec: Spec = {
@@ -299,8 +432,8 @@ export function renderConvertView(
         "conv-review": {
           type: "Panel",
           props: {
-            title: st.running ? "Converting..." : "Ready to Convert",
-            tone: st.running ? "warning" : st.statusLine.startsWith("Finished") ? "success" : "primary",
+            title: st.running ? "Converting..." : st.planResult?.ok ? "✓ Verified & Ready to Convert" : "Review Conversion Plan",
+            tone: preflightTone,
           },
           children: ["conv-kv", "conv-hint"],
         },
@@ -319,10 +452,8 @@ export function renderConvertView(
         "conv-hint": {
           type: "StatusBadge",
           props: {
-            label: st.running
-              ? "Conversion running — wait for verification or press Esc to cancel"
-              : `${st.statusLine} · Press Enter to start converting`,
-            status: st.running ? "warn" : st.statusLine.startsWith("Finished") ? "ok" : "info",
+            label: preflightLabel,
+            status: preflightStatus,
           },
         },
       },
