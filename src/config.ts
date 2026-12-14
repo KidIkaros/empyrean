@@ -1,0 +1,180 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { homedir, userInfo } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+
+export type BindMode = "localhost" | "tailnet" | "lan"
+export type VallumMode = "tailnet-direct" | "vallum-offer" | "vallum-join" | "vallum-lan"
+
+const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+const RADIANCE_ROOT = process.env.RADIANCE_ROOT || resolve(APP_ROOT, "..", "radiance")
+
+export function discoverModelRoots(): string[] {
+  const roots: string[] = []
+  const seen = new Set<string>()
+  const add = (dir: string) => {
+    if (!dir || seen.has(dir)) return
+    if (existsSync(dir)) {
+      seen.add(dir)
+      roots.push(dir)
+    }
+  }
+
+  if (process.env.RADIANCE_MODEL_DIRS) {
+    for (const part of process.env.RADIANCE_MODEL_DIRS.split(":")) {
+      add(part.trim())
+    }
+  }
+  if (process.env.RADIANCE_RAD_DIR) {
+    add(dirname(process.env.RADIANCE_RAD_DIR.trim()))
+  }
+
+  // Scan mounted external volumes under /mnt/* and /media/<user>/*
+  try {
+    if (existsSync("/mnt")) {
+      for (const entry of readdirSync("/mnt")) {
+        add(join("/mnt", entry))
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const user = userInfo().username
+  const mediaBase = join("/media", user)
+  try {
+    if (existsSync(mediaBase)) {
+      for (const entry of readdirSync(mediaBase)) {
+        const vol = join(mediaBase, entry)
+        const arkLlm = join(vol, "ark", "llm")
+        if (existsSync(arkLlm)) add(arkLlm)
+        else add(vol)
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  add(join(homedir(), "models"))
+  return roots
+}
+
+export function resolveDefaultRadDir(): string {
+  if (process.env.RADIANCE_RAD_DIR?.trim()) {
+    return process.env.RADIANCE_RAD_DIR.trim()
+  }
+  for (const root of discoverModelRoots()) {
+    const candidate = join(root, "radiance-rad")
+    if (existsSync(candidate)) return candidate
+    const parentCandidate = join(dirname(root), "radiance-rad")
+    if (existsSync(parentCandidate)) return parentCandidate
+  }
+  const firstRoot = discoverModelRoots()[0]
+  return firstRoot ? join(firstRoot, "radiance-rad") : join(homedir(), "models", "radiance-rad")
+}
+
+export function resolveDefaultHfDir(): string {
+  if (process.env.RADIANCE_HF_DIR?.trim()) {
+    return process.env.RADIANCE_HF_DIR.trim()
+  }
+  const radDir = resolveDefaultRadDir()
+  return join(dirname(radDir), "hf-downloads")
+}
+
+export interface VallumSettings {
+  enabled: boolean
+  binPath: string
+  mode: VallumMode
+  suite: string
+  rendezvousAddr: string
+  advertiseAddr: string
+  phrase: string
+}
+
+export interface RadTuiUserConfig {
+  bindMode: BindMode
+  port: number
+  apiKey: string
+  ctxOverride: number | null
+  kvOverride: "" | "i8" | "i4r" | "bf16"
+  genUiEnabled: boolean
+  portlessName: string
+  omhProfileDir: string
+  hfDownloadDir: string
+  autoConvertDownloads: boolean
+  vallum: VallumSettings
+}
+
+export const PATHS = {
+  appRoot: APP_ROOT,
+  radianceRoot: RADIANCE_ROOT,
+  serveScript: join(RADIANCE_ROOT, "scripts", "rx9060xt-serve.sh"),
+  radianceBin: join(RADIANCE_ROOT, "build", "bin", "radiance"),
+  radConvertBin: join(RADIANCE_ROOT, "build", "bin", "rad-convert"),
+  radInfoBin: join(RADIANCE_ROOT, "build", "bin", "rad-info"),
+  radTuneBin: join(RADIANCE_ROOT, "build", "bin", "rad-tune"),
+  radianceHome: process.env.RADIANCE_HOME || join(RADIANCE_ROOT, "build", "radiance_home"),
+  deployDir: join(RADIANCE_ROOT, "deploy", "rx9060xt"),
+  recipesDir: join(RADIANCE_ROOT, "data", "recipes"),
+  benchDir: resolve(APP_ROOT, "..", "radiance-bench"),
+  benchSummary: process.env.RADIANCE_BENCH_SUMMARY || resolve(APP_ROOT, "..", "radiance-bench", "omh-quality-summary.json"),
+  radianceLog: "/tmp/rx9060xt-radiance.log",
+  pidFile: "/tmp/rx9060xt-radiance.pid",
+  metaFile: "/tmp/rx9060xt-radiance.meta",
+  defaultRadOutDir: resolveDefaultRadDir(),
+  defaultHfDownloadDir: resolveDefaultHfDir(),
+  omhProfileDir: join(homedir(), ".hermes", "profiles", "omh-tui"),
+  hermesHomeDefault: join(homedir(), ".hermes"),
+  hfBin: "hf",
+  portlessBin: join(APP_ROOT, "node_modules", ".bin", "portless"),
+  nativeBin: join(APP_ROOT, "dist", "radtui"),
+  userConfigDir: join(homedir(), ".config", "radtui"),
+  userConfigFile: join(homedir(), ".config", "radtui", "config.json"),
+  systemdUserDir: join(homedir(), ".config", "systemd", "user"),
+} as const
+
+export const DEFAULT_USER_CONFIG: RadTuiUserConfig = {
+  bindMode: "localhost",
+  port: 8098,
+  apiKey: "",
+  ctxOverride: 65536,
+  kvOverride: "",
+  genUiEnabled: true,
+  portlessName: "radiance",
+  omhProfileDir: join(homedir(), ".hermes", "profiles", "omh-tui"),
+  hfDownloadDir: PATHS.defaultHfDownloadDir,
+  autoConvertDownloads: true,
+  vallum: {
+    enabled: false,
+    binPath: "vallum-demo",
+    mode: "vallum-lan",
+    suite: "0x0007 (PostLatticeDecaf448Dual)",
+    rendezvousAddr: "",
+    advertiseAddr: "",
+    phrase: "",
+  },
+}
+
+export function loadUserConfig(): RadTuiUserConfig {
+  try {
+    if (!existsSync(PATHS.userConfigFile)) {
+      return structuredClone(DEFAULT_USER_CONFIG)
+    }
+    const raw = JSON.parse(readFileSync(PATHS.userConfigFile, "utf8")) as Partial<RadTuiUserConfig>
+    return {
+      ...DEFAULT_USER_CONFIG,
+      ...raw,
+      vallum: {
+        ...DEFAULT_USER_CONFIG.vallum,
+        ...(raw.vallum ?? {}),
+      },
+    }
+  } catch {
+    return structuredClone(DEFAULT_USER_CONFIG)
+  }
+}
+
+export function saveUserConfig(cfg: RadTuiUserConfig): void {
+  mkdirSync(PATHS.userConfigDir, { recursive: true })
+  writeFileSync(PATHS.userConfigFile, JSON.stringify(cfg, null, 2) + "\n", "utf8")
+}

@@ -1,0 +1,603 @@
+import { strict as assert } from "node:assert"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+import test from "node:test"
+import { createTestApp } from "tui"
+import { formatGuideText, formatHelpText } from "../src/cli.ts"
+import { DEFAULT_USER_CONFIG, PATHS } from "../src/config.ts"
+import { buildDownloadPlan, buildHfDownloadArgs, classifyRepoFiles } from "../src/hf.ts"
+import { createAppContext, createRadTuiApp } from "../src/index.ts"
+import { applyInspectionResult } from "../src/views/download.ts"
+import { filterLogLines } from "../src/views/logs.ts"
+import {
+  buildConvertArgs,
+  buildEndpointInfo,
+  buildOmhConfigSnippets,
+  buildVallumBridgeCommand,
+  computeStreamStats,
+  discoverPresets,
+  discoverRecipes,
+  filterMatchingRecipes,
+  generateSystemdUnit,
+  getLocalProbeHost,
+  needsMediumReasoning,
+  parseRadianceStats,
+  runDoctorChecks,
+} from "../src/system.ts"
+
+test("discoverPresets parses placement accurately and filterMatchingRecipes narrows recipes cleanly", () => {
+  const presets = discoverPresets()
+  assert.ok(presets.length >= 4)
+  const qwen38 = presets.find((p) => p.id === "qwen38")
+  assert.ok(qwen38)
+  assert.equal(qwen38.friendlyName, "Qwen 3.8 27B")
+  assert.equal(qwen38.placement, "all_vram")
+
+  const recipes = discoverRecipes()
+  const filtered = filterMatchingRecipes(
+    {
+      id: "/mock/models/gemma-4-E4B-it",
+      name: "gemma-4-E4B-it",
+      kind: "hf",
+      path: "/mock/models/gemma-4-E4B-it",
+      sizeBytes: 15 * 1024 ** 3,
+      modelType: "gemma4",
+      suggestedRecipe: "gemma4-e4b-bf16-w4a8.recipe",
+      compatNote: "",
+    },
+    recipes,
+  )
+  assert.ok(filtered.length <= 10, `expected concise recipe list, got ${filtered.length}`)
+  assert.equal(filtered[0]?.name, "gemma4-e4b-bf16-w4a8.recipe")
+})
+
+test("buildConvertArgs and buildVallumBridgeCommand use clean non-placeholder prompts", () => {
+  const args = buildConvertArgs({
+    sourcePath: "/mock/models/gemma-4-E4B-it",
+    outputPath: "/tmp/out.rad",
+    recipePath: join(PATHS.recipesDir, "gemma4-e4b-bf16-w4a8.recipe"),
+    maxCtx: 65536,
+  })
+  assert.equal(args.includes("--recipe"), true)
+
+  const vCmd = buildVallumBridgeCommand(
+    {
+      enabled: true,
+      binPath: "vallum-demo",
+      mode: "vallum-lan",
+      suite: "0x0007 (PostLatticeDecaf448Dual)",
+      rendezvousAddr: "",
+      advertiseAddr: "",
+      phrase: "",
+    },
+    8098,
+    "100.64.0.10",
+  )
+  assert.equal(vCmd, "vallum-demo offer --lan")
+})
+
+test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100x30 and 120x36", () => {
+  const ctx = createAppContext()
+  ctx.telemetry.tailscaleOnline = true
+  ctx.telemetry.tailscaleIp = "100.64.0.10"
+  ctx.telemetry.tailscaleHost = "domain"
+  ctx.telemetry.vramUsedBytes = Math.round(1.36 * 1024 ** 3)
+  // Seed sample convert sources so Convert wizard steps work deterministically even in sandbox
+  if (ctx.convert.sources.length === 0) {
+    ctx.convert.sources = [
+      {
+        id: "/mock/gemma-4-E4B-it",
+        name: "gemma-4-E4B-it",
+        kind: "hf",
+        path: "/mock/gemma-4-E4B-it",
+        sizeBytes: 15 * 1024 ** 3,
+        modelType: "gemma4",
+        suggestedRecipe: "gemma4-e4b-bf16-w4a8.recipe",
+        compatNote: "HF BF16 Gemma-4 E4B matches stock gemma4-e4b W4A8 recipe.",
+      },
+    ]
+    ctx.convert.selectedSourceId = "/mock/gemma-4-E4B-it"
+    ctx.convert.selectedRecipeName = "gemma4-e4b-bf16-w4a8.recipe"
+  }
+
+  let stopped = false
+  const app = createTestApp({
+    columns: 100,
+    rows: 30,
+    ...createRadTuiApp(ctx, { stop: () => (stopped = true), headless: true }),
+  })
+  app.settle()
+
+  // 1. Calm Home screen
+  let screen = app.screen().join("\n")
+  assert.ok(screen.includes("Radiance"))
+  assert.ok(screen.includes("What would you like to do?"))
+  assert.ok(screen.includes("Start an AI Model"))
+  assert.ok(!screen.includes("1 Launch  2 Chat+GenUI"))
+
+  // 2. Enter -> Models picker -> Advanced drawer -> Esc -> Esc back Home
+  app.press("enter")
+  app.settle()
+  screen = app.screen().join("\n")
+  assert.ok(screen.includes("Choose an AI Model"))
+  assert.ok(screen.includes("Qwen 3.8 27B"))
+  assert.ok(!screen.includes("Placement"))
+  app.press("a")
+  app.settle()
+  assert.ok(app.screen().join("\n").includes("Advanced Launch Options"))
+  app.press("escape")
+  app.settle()
+  assert.equal(ctx.models.advancedOpen, false)
+  app.press("escape")
+  app.settle()
+  assert.equal(ctx.screen, "home")
+
+  // 3. Home -> Down x3 -> Enter opens 3-step Convert Wizard (Step 1 -> Step 2 -> Step 3 -> Esc back)
+  app.press("down")
+  app.press("down")
+  app.press("down")
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.screen, "convert")
+  assert.ok(app.screen().join("\n").includes("Step 1 of 3"))
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.convert.step, 2)
+  assert.ok(app.screen().join("\n").includes("Step 2 of 3"))
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.convert.step, 3)
+  assert.ok(app.screen().join("\n").includes("Step 3 of 3"))
+  app.press("escape")
+  app.settle()
+  assert.equal(ctx.convert.step, 2)
+  app.press("escape")
+  app.settle()
+  assert.equal(ctx.convert.step, 1)
+  app.press("escape")
+  app.settle()
+  assert.equal(ctx.screen, "home")
+
+  // 4. Home (still on Convert index 3) -> Up x2 -> Enter opens Share / Network (stopped state-aware flow)
+  app.press("up")
+  app.press("up")
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.screen, "network")
+  screen = app.screen().join("\n")
+  assert.ok(screen.includes("Step 1 of 2"), `Expected Step 1 of 2 in:\n${screen}`)
+  assert.ok(screen.includes("Not Serving Yet"), `Expected Not Serving Yet in:\n${screen}`)
+  assert.ok(!screen.includes("Run on Second Workstation"))
+  assert.ok(!screen.includes("203.0.113.10"))
+
+  // Vallum subview roundtrip
+  app.press("down")
+  app.press("down")
+  app.press("down")
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.network.subview, "vallum")
+  assert.ok(app.screen().join("\n").includes("Vallum Post-Quantum Tunnel"))
+  app.press("escape")
+  app.settle()
+  assert.equal(ctx.network.subview, "access")
+
+  // Selecting Tailscale Tailnet while stopped guides cleanly to Step 2 (Pick a Model to Serve)
+  app.press("up")
+  app.press("up")
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.userConfig.bindMode, "tailnet")
+  assert.equal(ctx.screen, "models")
+  assert.equal(ctx.models.returnToNetworkAfterStart, true)
+  const step2Screen = app.screen().join("\n")
+  assert.ok(step2Screen.includes("Step 2 of 2: Pick a Model"), `Expected Step 2 title in:\n${step2Screen}`)
+  assert.ok(step2Screen.includes("Tailscale only (100.64.0.10:8098)"), `Expected tailnet target in:\n${step2Screen}`)
+
+  app.press("escape")
+  app.settle()
+  assert.equal(ctx.screen, "home")
+  assert.equal(ctx.models.returnToNetworkAfterStart, false)
+
+  // 5. Home (still on Network index 1) -> Down x4 (Chat index 5) -> Enter -> Esc back Home
+  app.press("down")
+  app.press("down")
+  app.press("down")
+  app.press("down")
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.screen, "chat")
+  assert.ok(app.screen().join("\n").includes("No AI Model Running Yet"))
+  app.press("escape")
+  app.settle()
+  assert.equal(ctx.screen, "home")
+
+  // 6. Resize to 120x36 + Help Guide + Quit
+  app.resize(120, 36)
+  app.press("?")
+  app.settle()
+  assert.ok(app.screen().join("\n").includes("You only need three keys anywhere in Radiance"))
+  app.press("escape")
+  app.settle()
+  app.press("q")
+  assert.equal(stopped, true)
+})
+
+test("parseRadianceStats, needsMediumReasoning, and endpoint/OMH snippet builders behave cleanly", () => {
+  const stats = parseRadianceStats({
+    uptime_s: 42,
+    startup_s: 19,
+    in_flight: 1,
+    running: 1,
+    waiting: 0,
+    kv_util: 0.25,
+    kv_tokens_used: 16384,
+    kv_tokens_total: 65536,
+    kv_tokens_cached: 8192,
+    prefix_hit_rate: 0.88,
+    linear_hit_rate: 0.91,
+    prefill_tps: 1450.5,
+    decode_tps: 71.4,
+    draft_accept: 0.64,
+    total_requests: 5,
+  })
+  assert.ok(stats)
+  assert.equal(stats.decodeTps, 71.4)
+  assert.equal(stats.prefixHitRate, 0.88)
+  assert.equal(stats.kvTokensUsed, 16384)
+  assert.equal(parseRadianceStats(null), null)
+  assert.equal(parseRadianceStats({ unrelated: 1 }), null)
+
+  assert.equal(needsMediumReasoning("qwen38"), true)
+  assert.equal(needsMediumReasoning("qwen3.8-27b-iq3r-s-v4"), true)
+  assert.equal(needsMediumReasoning("gemma4-e4b"), false)
+  assert.equal(needsMediumReasoning("qwen4-35b-a3b-iq6r"), false)
+
+  const ctx = createAppContext()
+  const cfg = {
+    ...DEFAULT_USER_CONFIG,
+    bindMode: "tailnet" as const,
+    apiKey: "super-secret-token-xyz",
+  }
+  const tel = {
+    ...ctx.telemetry,
+    serverRunning: true,
+    serverHost: "0.0.0.0",
+    apiReady: true,
+    serverTarget: "qwen38",
+    loadedModelId: "qwen3.8-27b-iq3r-s-v4",
+    tailscaleOnline: true,
+    tailscaleIp: "100.64.0.10",
+    tailscaleHost: "domain",
+  }
+
+  const info = buildEndpointInfo(cfg, tel)
+  assert.equal(info.openAiBaseUrl, "http://100.64.0.10:8098/v1")
+  assert.equal(info.anthropicMessagesUrl, "http://100.64.0.10:8098/v1/messages")
+  assert.equal(info.dashboardUrl, "http://100.64.0.10:8098/")
+  assert.equal(info.reasoningFlag, "--reasoning medium")
+  assert.ok(info.remoteOmhCmd.includes("--reasoning medium"))
+  assert.ok(info.localOmhCmd.includes("--reasoning medium"))
+
+  const snippets = buildOmhConfigSnippets(cfg, tel)
+  assert.ok(snippets.localYaml.includes("key_env: RADIANCE_API_KEY"))
+  assert.ok(snippets.remoteYaml.includes("key_env: RADIANCE_API_KEY"))
+  assert.ok(!snippets.localYaml.includes("super-secret-token-xyz"))
+  assert.ok(!snippets.remoteYaml.includes("super-secret-token-xyz"))
+})
+
+test("Home shows live /stats, Share shows OpenAI/Anthropic/Dashboard URLs, Doctor & CLI help render cleanly", async () => {
+  const ctx = createAppContext()
+  ctx.telemetry.serverRunning = true
+  ctx.telemetry.serverHost = "100.64.0.10"
+  ctx.telemetry.apiReady = true
+  ctx.telemetry.serverTarget = "qwen38"
+  ctx.telemetry.loadedModelId = "qwen3.8-27b-iq3r-s-v4"
+  ctx.telemetry.tailscaleOnline = true
+  ctx.telemetry.tailscaleIp = "100.64.0.10"
+  ctx.telemetry.tailscaleHost = "domain"
+  ctx.telemetry.liveStats = {
+    uptimeS: 20,
+    startupS: 41,
+    inFlight: 0,
+    running: 0,
+    waiting: 0,
+    kvUtil: 0.25,
+    kvTokensUsed: 16384,
+    kvTokensTotal: 65536,
+    kvTokensCached: 12000,
+    prefixHitRate: 0.85,
+    linearHitRate: 0,
+    prefillTps: 1400,
+    decodeTps: 74.2,
+    draftAccept: 0.61,
+    totalRequests: 3,
+    ckptEvictionsStoreFull: 0,
+    hitCutTokens: 0,
+    requests: [],
+    stallAlert: "",
+  }
+
+  const app = createTestApp({
+    columns: 100,
+    rows: 30,
+    ...createRadTuiApp(ctx, { headless: true }),
+  })
+  app.settle()
+  const homeScreen = app.screen().join("\n")
+  assert.ok(homeScreen.includes("74.2 tok/s"))
+  assert.ok(homeScreen.includes("KV 25%"))
+  assert.ok(homeScreen.includes("Cache 85%"))
+
+  ctx.userConfig.bindMode = "tailnet"
+  app.press("up")
+  app.press("up")
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.screen, "network")
+  const netScreen = app.screen().join("\n")
+  assert.ok(netScreen.includes("Live & Reachable"), `Expected Live & Reachable in:\n${netScreen}`)
+  assert.ok(netScreen.includes("/v1/messages"), `Expected /v1/messages in:\n${netScreen}`)
+  assert.ok(netScreen.includes("--reasoning medium"), `Expected --reasoning medium in:\n${netScreen}`)
+  assert.ok(netScreen.includes("Test API"), `Expected Test API in:\n${netScreen}`)
+
+  const checks = await runDoctorChecks(ctx.userConfig, ctx.telemetry)
+  assert.ok(checks.length >= 8)
+  for (const c of checks) {
+    assert.ok(["pass", "warn", "fail"].includes(c.status))
+  }
+
+  assert.ok(formatHelpText().includes("radtui doctor"))
+  assert.ok(formatHelpText().includes("radtui omh"))
+  assert.ok(formatHelpText().includes("radtui watch"))
+  assert.ok(formatHelpText().includes("radtui service"))
+  assert.ok(formatGuideText().includes("qwen38"))
+
+  const serveSh = readFileSync(PATHS.serveScript, "utf8")
+  assert.ok(serveSh.includes("api-key-env: RADIANCE_API_KEY"))
+
+  const normalStream = computeStreamStats(0, 100, 350, 20)
+  assert.equal(normalStream.ttftMs, 100)
+  assert.ok(normalStream.tokPerSec > 70 && normalStream.tokPerSec < 80)
+
+  const sub20msFallback = computeStreamStats(0, 370, 371, 20)
+  assert.ok(sub20msFallback.tokPerSec < 100)
+
+  assert.equal(getLocalProbeHost("0.0.0.0"), "127.0.0.1")
+  assert.equal(getLocalProbeHost("::"), "127.0.0.1")
+  assert.equal(getLocalProbeHost("100.64.0.10"), "100.64.0.10")
+  assert.equal(getLocalProbeHost("127.0.0.1"), "127.0.0.1")
+
+  const localhostBound = buildEndpointInfo(
+    { ...DEFAULT_USER_CONFIG, bindMode: "tailnet" },
+    {
+      ...ctx.telemetry,
+      serverRunning: true,
+      serverHost: "127.0.0.1",
+      serverPort: 8098,
+      tailscaleOnline: true,
+      tailscaleIp: "100.64.0.10",
+    },
+  )
+  assert.equal(localhostBound.isRemoteReachable, false)
+  assert.ok(localhostBound.bindWarning.includes("127.0.0.1"))
+
+  const tailnetBound = buildEndpointInfo(
+    { ...DEFAULT_USER_CONFIG, bindMode: "localhost" },
+    {
+      ...ctx.telemetry,
+      serverRunning: true,
+      serverHost: "100.64.0.10",
+      serverPort: 8098,
+      tailscaleOnline: true,
+      tailscaleIp: "100.64.0.10",
+    },
+  )
+  assert.equal(tailnetBound.isRemoteReachable, true)
+  assert.equal(tailnetBound.localBaseUrl, "http://100.64.0.10:8098/v1")
+  assert.equal(tailnetBound.openAiBaseUrl, "http://100.64.0.10:8098/v1")
+})
+
+test("HF repo classification, download args, auto-convert planning, and Download TUI views render cleanly", () => {
+  const recipes = discoverRecipes()
+
+  // 1. Pre-built .rad repo skips conversion and places directly in radiance-rad
+  const radIns = classifyRepoFiles(
+    "StillDeadcode/minicpm5-2b-iq8r",
+    [{ rfilename: "README.md" }, { rfilename: "minicpm5-2b-iq8r.rad" }],
+    {},
+    recipes,
+    3267162112,
+    false,
+  )
+  assert.equal(radIns.format, "rad")
+  assert.equal(radIns.needsConvert, false)
+  assert.equal(radIns.suggestedFile, "minicpm5-2b-iq8r.rad")
+  const radPlan = buildDownloadPlan(radIns, {}, recipes)
+  assert.equal(radPlan.autoConvert, false)
+  assert.equal(radPlan.downloadDir, PATHS.defaultRadOutDir)
+  assert.deepEqual(buildHfDownloadArgs(radPlan, true), [
+    "download",
+    "StillDeadcode/minicpm5-2b-iq8r",
+    "minicpm5-2b-iq8r.rad",
+    "--local-dir",
+    PATHS.defaultRadOutDir,
+    "--dry-run",
+  ])
+
+  // 2. HF Safetensors repo flags auto-convert and excludes duplicate .bin/.gguf/.onnx
+  const hfIns = classifyRepoFiles(
+    "google/gemma-4-E4B-it",
+    [{ rfilename: "config.json" }, { rfilename: "model-00001-of-00002.safetensors" }],
+    { model_type: "gemma4" },
+    recipes,
+    15 * 1024 ** 3,
+    true,
+  )
+  assert.equal(hfIns.format, "hf")
+  assert.equal(hfIns.needsConvert, true)
+  assert.equal(hfIns.gated, true)
+  assert.equal(hfIns.suggestedRecipe, "gemma4-e4b-bf16-w4a8.recipe")
+  const hfPlan = buildDownloadPlan(hfIns, {}, recipes)
+  assert.equal(hfPlan.autoConvert, true)
+  const hfArgs = buildHfDownloadArgs(hfPlan, false)
+  assert.ok(hfArgs.includes("*.gguf") && hfArgs.includes("--exclude"))
+
+  // 3. Multi-GGUF repo (even if subdir bf16/fp8 safetensors exist) excludes mmproj and downloads only the selected quant
+  const ggufIns = classifyRepoFiles(
+    "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+    [
+      { rfilename: "bf16/model-00001-of-00033.safetensors" },
+      { rfilename: "mmproj-F16.gguf" },
+      { rfilename: "Qwen4-35B-A3B-Uncensored-IQ3_S.gguf" },
+      { rfilename: "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf" },
+    ],
+    {},
+    recipes,
+    30 * 1024 ** 3,
+    false,
+  )
+  assert.equal(ggufIns.format, "gguf")
+  assert.equal(ggufIns.needsConvert, true)
+  assert.deepEqual(ggufIns.ggufFiles, [
+    "Qwen4-35B-A3B-Uncensored-IQ3_S.gguf",
+    "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+  ])
+  assert.equal(ggufIns.suggestedFile, "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")
+  const ggufPlan = buildDownloadPlan(ggufIns, { selectedFile: ggufIns.suggestedFile }, recipes)
+  assert.deepEqual(buildHfDownloadArgs(ggufPlan, false), [
+    "download",
+    "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+    "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+    "--local-dir",
+    ggufPlan.downloadDir,
+  ])
+
+  // 4. Unknown repo
+  const unkIns = classifyRepoFiles("someone/empty-repo", [{ rfilename: "README.md" }], {}, recipes)
+  assert.equal(unkIns.format, "unknown")
+  assert.equal(unkIns.needsConvert, false)
+
+  // 5. Render Download wizard Step 1 & Step 2 at 100x30 cleanly
+  const ctx = createAppContext()
+  const app = createTestApp({
+    columns: 100,
+    rows: 30,
+    ...createRadTuiApp(ctx, { headless: true }),
+  })
+  app.settle()
+  // Home -> Down x2 -> Download
+  app.press("down")
+  app.press("down")
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.screen, "download")
+  const step1 = app.screen().join("\n")
+  assert.ok(step1.includes("Step 1 of 3"), `Expected Step 1 in:\n${step1}`)
+  assert.ok(step1.includes("StillDeadcode/minicpm5-2b-iq8r"), `Expected curated repo in:\n${step1}`)
+
+  applyInspectionResult(ctx.download, hfIns, ctx.userConfig)
+  app.press("c") // cycle ctx triggers redraw
+  app.settle()
+  const step2 = app.screen().join("\n")
+  assert.ok(step2.includes("Will Auto-Convert After Download"), `Expected auto-convert banner in:\n${step2}`)
+  assert.ok(step2.includes("gemma4-e4b-bf16-w4a8.recipe"), `Expected matched recipe in:\n${step2}`)
+})
+
+test("parseRadianceStats detects stalls/evictions, generateSystemdUnit renders clean unit, and Home/Logs render alerts & filtering", () => {
+  const blocked = parseRadianceStats({
+    uptime_s: 300,
+    startup_s: 12,
+    in_flight: 2,
+    running: 1,
+    waiting: 1,
+    kv_util: 0.56,
+    kv_tokens_used: 36759,
+    kv_tokens_total: 65536,
+    kv_tokens_cached: 12000,
+    prefix_hit_rate: 0.72,
+    linear_hit_rate: 0.9,
+    prefill_tps: 1200,
+    decode_tps: 60.7,
+    draft_accept: 0.5,
+    total_requests: 31,
+    ckpt_evictions: { store_full: 115 },
+    hit_cut_tokens: 60484,
+    requests: [
+      { id: 29, state: "decode", prompt: 10098, output: 14390, max: 16384, age_s: 252, ttft_s: 2.1, tps: 60.7 },
+      { id: 31, state: "waiting", prompt: 26661, output: 0, max: 4096, age_s: 240, ttft_s: 0, tps: 0 },
+    ],
+  })
+  assert.ok(blocked)
+  assert.equal(blocked.ckptEvictionsStoreFull, 115)
+  assert.equal(blocked.hitCutTokens, 60484)
+  assert.equal(blocked.requests.length, 2)
+  assert.ok(blocked.stallAlert.includes("Queue blocked: req #31 waiting 240s"))
+
+  const longGen = parseRadianceStats({
+    uptime_s: 260,
+    in_flight: 1,
+    running: 1,
+    waiting: 0,
+    kv_tokens_total: 65536,
+    requests: [{ id: 29, state: "decode", prompt: 10098, output: 5000, max: 16384, age_s: 130, ttft_s: 2, tps: 60.5 }],
+  })
+  assert.ok(longGen)
+  assert.ok(longGen.stallAlert.includes("Long generation: req #29 at 5000 tok"))
+
+  const unit = generateSystemdUnit({ preset: "qwen38", bindFlag: "--tailnet", port: 8098 })
+  assert.ok(unit.includes("Type=forking"))
+  assert.ok(unit.includes(`PIDFile=${PATHS.pidFile}`))
+  assert.ok(unit.includes(`ExecStart=/usr/bin/env node --no-warnings ${join(PATHS.appRoot, "src", "index.ts")} start qwen38 --tailnet --port 8098`))
+  assert.ok(unit.includes(`ExecStop=/usr/bin/env node --no-warnings ${join(PATHS.appRoot, "src", "index.ts")} stop`))
+  assert.ok(unit.includes("TimeoutStartSec=180"))
+
+  const sampleLog = [
+    "I server listening on 0.0.0.0:8098",
+    "W req 28 refused: unknown reasoning_effort 'high'",
+    "E model load hiccup",
+    "I req 29 finished ok (14390 tok)",
+  ]
+  assert.equal(filterLogLines(sampleLog, "all").length, 4)
+  assert.equal(filterLogLines(sampleLog, "errors").length, 2)
+  assert.equal(filterLogLines(sampleLog, "requests").length, 1)
+
+  const ctx = createAppContext()
+  ctx.telemetry.serverRunning = true
+  ctx.telemetry.apiReady = true
+  ctx.telemetry.serverTarget = "qwen38"
+  ctx.telemetry.loadedModelId = "qwen3.8-27b-iq3r-s-v4"
+  ctx.telemetry.liveStats = blocked
+  ctx.logs.logLines = sampleLog
+
+  const app = createTestApp({
+    columns: 100,
+    rows: 30,
+    ...createRadTuiApp(ctx, { headless: true }),
+  })
+  app.settle()
+  assert.ok(app.screen().join("\n").includes("⚠ Queue blocked: req #31 waiting 240s"))
+
+  // Navigate Home (default "models" at index 3 when running) -> Down x3 -> Logs & Scorecard (index 6)
+  app.press("down")
+  app.press("down")
+  app.press("down")
+  app.settle()
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.screen, "logs")
+  const logsAll = app.screen().join("\n")
+  assert.ok(logsAll.includes("Live Queue & Stall Alert"))
+  assert.ok(logsAll.includes("Ckpt Evict 115"))
+  assert.ok(logsAll.includes("[Filter: All]"))
+
+  app.press("f")
+  app.settle()
+  assert.equal(ctx.logs.logFilter, "errors")
+  assert.ok(app.screen().join("\n").includes("[Filter: Errors & 400s]"))
+
+  app.press("f")
+  app.settle()
+  assert.equal(ctx.logs.logFilter, "requests")
+  assert.ok(app.screen().join("\n").includes("[Filter: Requests]"))
+})

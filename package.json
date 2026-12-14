@@ -1,0 +1,22 @@
+{
+  "name": "radiance-tui",
+  "version": "0.1.0",
+  "description": "Terminal UI for managing Radiance models, conversion, Tailnet/Vallum API access, and streaming chat with json-render GenUI",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node --no-warnings src/index.ts",
+    "test": "node --no-warnings --test test/*.test.ts",
+    "build:native": "npx scriptc build src/index.ts -o dist/radtui"
+  },
+  "dependencies": {
+    "@json-render/core": "^0.24.0",
+    "portless": "^0.19.0",
+    "tui": "^0.5.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "scriptc": "^0.5.2"
+  }
+}
