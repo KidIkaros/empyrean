@@ -1,0 +1,25 @@
+server:
+  host: 127.0.0.1
+  port: 8098
+models:
+  qwen4-35b-a3b-iq6r-df2:
+    model: ${RADIANCE_RAD_DIR}/qwen4-35b-a3b-iq6r-df2.rad
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 15360
+    ngram-placement: disk
+    vision-tower-placement: ram
+    weights-disk-tier: false
+    num-speculative-tokens: 7
+    draft-window: fixed
+    draft-depth: fixed
+    draft-verify: block
+    draft-coupling: on
+    checkpoint-slots: 4
+    checkpoint-draft-window: true
+    prefix-cache-mib: 512
+    expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
+    expert-pin-top: 0.34

@@ -1,0 +1,438 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+RADIANCE_BIN="$REPO_ROOT/build/bin/radiance"
+RADIANCE_HOME="${RADIANCE_HOME:-$REPO_ROOT/build/radiance_home}"
+DEPLOY_DIR="$REPO_ROOT/deploy/rx9060xt"
+
+resolve_rad_dir() {
+  if [[ -n "${RADIANCE_RAD_DIR:-}" ]]; then
+    printf '%s\n' "$RADIANCE_RAD_DIR"
+    return
+  fi
+  shopt -s nullglob
+  local candidate
+  for candidate in /mnt/*/radiance-rad /media/*/*/radiance-rad /media/*/*/*/radiance-rad "$HOME/models/radiance-rad"; do
+    if [[ -d "$candidate" ]]; then
+      shopt -u nullglob
+      printf '%s\n' "$candidate"
+      return
+    fi
+  done
+  shopt -u nullglob
+  printf '%s\n' "$HOME/models/radiance-rad"
+}
+
+RAD_DIR="$(resolve_rad_dir)"
+
+PID_FILE="/tmp/rx9060xt-radiance.pid"
+LOG_FILE="/tmp/rx9060xt-radiance.log"
+META_FILE="/tmp/rx9060xt-radiance.meta"
+RUNTIME_YAML="/tmp/rx9060xt-radiance-active.yaml"
+
+TUNE_NAME="gfx1200-x1-AMD_Radeon_RX_9060_XT.tune"
+
+usage() {
+  cat <<'EOF'
+rx9060xt-serve.sh — Manage tuned Radiance inference on RX 9060 XT (16 GiB, gfx1200)
+
+Usage:
+  scripts/rx9060xt-serve.sh list
+  scripts/rx9060xt-serve.sh start <preset|yaml|rad-path> [--host ADDR] [--port N] [--ctx N] [--kv i8|i4r|bf16] [--api-key KEY]
+  scripts/rx9060xt-serve.sh status
+  scripts/rx9060xt-serve.sh logs [-f]
+  scripts/rx9060xt-serve.sh stop [--force]
+  scripts/rx9060xt-serve.sh help
+
+Built-in high-context (65536) presets:
+  gemma4     Gemma-4-E4B W4A8 (64K i8 KV; fastest dense + vision)
+  qwen38     Qwen3.8-27B IQ3R-S-V4 + DFlash2 (64K i4r KV, vision tower in RAM)
+  qwen4      Qwen4-35B-A3B IQ6R + MTP (64K i8 KV, expert_tiered + E4M3 disk PLE)
+  qwen4-df2  Qwen4-35B-A3B IQ6R + DFlash2 (64K i8 KV, expert_tiered + pin-top 0.34)
+
+Defaults:
+  --host 127.0.0.1 --port 8098 (avoids rxinfer on 8099 and llama-router on 8097)
+
+LAN workstation access:
+  scripts/rx9060xt-serve.sh start qwen38 --host 0.0.0.0 --port 8098
+  curl http://<LAN-IP>:8098/v1/models
+
+OpenAI-compatible base URL:
+  http://127.0.0.1:8098/v1
+EOF
+}
+
+sync_tune_cache() {
+  local src="$DEPLOY_DIR/$TUNE_NAME"
+  local dst_dir="$RADIANCE_HOME/tune"
+  local dst="$dst_dir/$TUNE_NAME"
+  if [[ -f "$src" ]]; then
+    mkdir -p "$dst_dir"
+    if [[ ! -f "$dst" || "$src" -nt "$dst" ]]; then
+      cp "$src" "$dst"
+    fi
+  fi
+}
+
+is_alive() {
+  local pid="$1"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+
+read_pid() {
+  if [[ -f "$PID_FILE" ]]; then
+    cat "$PID_FILE" 2>/dev/null || true
+  fi
+}
+
+vram_summary() {
+  if command -v rocm-smi >/dev/null 2>&1; then
+    rocm-smi --showmeminfo vram 2>/dev/null | grep -E 'Total|Used' || true
+  elif command -v amd-smi >/dev/null 2>&1; then
+    amd-smi metric -m 2>/dev/null | head -n 12 || true
+  else
+    echo "(rocm-smi / amd-smi not found)"
+  fi
+}
+
+cmd_list() {
+  echo "Built-in presets ($DEPLOY_DIR):"
+  printf "  %-10s -> %s\n" "gemma4" "$DEPLOY_DIR/gemma4-e4b-highctx.yaml"
+  printf "  %-10s -> %s\n" "qwen38" "$DEPLOY_DIR/qwen3.8-27b-highctx.yaml"
+  printf "  %-10s -> %s\n" "qwen4"  "$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml"
+  printf "  %-10s -> %s\n" "qwen4-df2" "$DEPLOY_DIR/qwen4-35b-iq6r-df2-highctx.yaml"
+  echo ""
+  echo "Local .rad containers ($RAD_DIR):"
+  if [[ -d "$RAD_DIR" ]]; then
+    ls -lh "$RAD_DIR"/*.rad 2>/dev/null || echo "  (none found)"
+  else
+    echo "  (directory not mounted: $RAD_DIR)"
+  fi
+}
+
+cmd_stop() {
+  local force=0
+  if [[ "${1:-}" == "--force" ]]; then
+    force=1
+  fi
+  local pid
+  pid="$(read_pid)"
+  if [[ -z "$pid" ]]; then
+    echo "No PID file at $PID_FILE; checking if any running server was started without it."
+    exit 0
+  fi
+  if ! is_alive "$pid"; then
+    echo "Stale PID file ($pid not running); removing $PID_FILE."
+    rm -f "$PID_FILE" "$META_FILE"
+    exit 0
+  fi
+  echo "Stopping radiance (PID $pid)..."
+  if [[ "$force" -eq 1 ]]; then
+    kill -9 "$pid" 2>/dev/null || true
+  else
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+      if ! is_alive "$pid"; then
+        break
+      fi
+      sleep 0.5
+    done
+    if is_alive "$pid"; then
+      echo "Process $pid did not exit after 15s; sending SIGKILL..."
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$PID_FILE" "$META_FILE"
+  echo "Stopped."
+  vram_summary
+}
+
+cmd_status() {
+  local pid
+  pid="$(read_pid)"
+  if [[ -n "$pid" ]] && is_alive "$pid"; then
+    local host="127.0.0.1"
+    local port="8098"
+    local target="unknown"
+    local api_key_set="0"
+    if [[ -f "$META_FILE" ]]; then
+      # shellcheck disable=SC1090
+      source "$META_FILE"
+    fi
+    local probe_host="$host"
+    [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]] && probe_host="127.0.0.1"
+    echo "Status: RUNNING (PID $pid, preset/model=$target, listen=${host}:${port})"
+    local health_json=""
+    if health_json="$(curl -fsS --max-time 3 "http://${probe_host}:${port}/health" 2>/dev/null)"; then
+      echo "Health: $health_json"
+    else
+      echo "Health: endpoint http://${probe_host}:${port}/health is still starting or unreachable."
+    fi
+    if [[ "$api_key_set" == "1" ]]; then
+      if [[ -n "${RADIANCE_API_KEY:-}" ]]; then
+        if curl -fsS --max-time 3 -H "Authorization: Bearer $RADIANCE_API_KEY" "http://${probe_host}:${port}/v1/models" 2>/dev/null; then
+          echo ""
+        else
+          echo "Endpoint http://${probe_host}:${port}/v1/models is still loading or unreachable (see logs)."
+        fi
+      else
+        echo "API auth enabled (set RADIANCE_API_KEY to query /v1/models)."
+      fi
+    elif curl -fsS --max-time 3 "http://${probe_host}:${port}/v1/models" 2>/dev/null; then
+      echo ""
+    else
+      echo "Endpoint http://${probe_host}:${port}/v1/models is still loading or unreachable (see logs)."
+    fi
+  else
+    echo "Status: STOPPED"
+    [[ -f "$PID_FILE" ]] && rm -f "$PID_FILE" "$META_FILE"
+  fi
+  echo "GPU VRAM:"
+  vram_summary
+}
+
+cmd_logs() {
+  if [[ ! -f "$LOG_FILE" ]]; then
+    echo "No log file at $LOG_FILE"
+    exit 1
+  fi
+  if [[ "${1:-}" == "-f" ]]; then
+    tail -n 60 -f "$LOG_FILE"
+  else
+    tail -n 80 "$LOG_FILE"
+  fi
+}
+
+render_preset_yaml() {
+  local base_yaml="$1"
+  local dst_yaml="$2"
+  local host="$3"
+  local port="$4"
+  local ctx="$5"
+  local kv="$6"
+  local api_key="$7"
+  python3 - "$base_yaml" "$dst_yaml" "$host" "$port" "$ctx" "$kv" "$api_key" "$RAD_DIR" "$DEPLOY_DIR" <<'PY'
+import sys
+src, dst, host, port, ctx, kv, api_key, rad_dir, deploy_dir = sys.argv[1:10]
+lines = open(src).read().splitlines()
+out = []
+in_server = False
+in_model = False
+saw_host = False
+saw_port = False
+saw_apikey = False
+for raw_line in lines:
+    line = raw_line.replace("${RADIANCE_RAD_DIR}", rad_dir).replace("${RADIANCE_DEPLOY_DIR}", deploy_dir)
+    if line.startswith("server:"):
+        in_server = True
+        in_model = False
+        out.append(line)
+        continue
+    if line and not line[0].isspace() and not line.startswith("server:"):
+        if in_server:
+            if not saw_host: out.append(f"  host: {host}")
+            if not saw_port: out.append(f"  port: {port}")
+            if api_key and not saw_apikey: out.append("  api-key-env: RADIANCE_API_KEY")
+        in_server = False
+        in_model = line.startswith("models:")
+        out.append(line)
+        continue
+    if in_server:
+        s = line.strip()
+        if s.startswith("host:"):
+            out.append(f"  host: {host}"); saw_host = True; continue
+        if s.startswith("port:"):
+            out.append(f"  port: {port}"); saw_port = True; continue
+        if s.startswith("api-key:") or s.startswith("api-key-env:"):
+            if api_key:
+                if not saw_apikey:
+                    out.append("  api-key-env: RADIANCE_API_KEY")
+                    saw_apikey = True
+            else:
+                out.append(line)
+            continue
+    if in_model:
+        s = line.strip()
+        if ctx and s.startswith("max-model-len:"):
+            indent = line[:len(line) - len(line.lstrip())]
+            out.append(f"{indent}max-model-len: {ctx}"); continue
+        if kv and s.startswith("kv-cache-dtype:"):
+            indent = line[:len(line) - len(line.lstrip())]
+            out.append(f"{indent}kv-cache-dtype: {kv}"); continue
+    out.append(line)
+if in_server:
+    if not saw_host: out.append(f"  host: {host}")
+    if not saw_port: out.append(f"  port: {port}")
+    if api_key and not saw_apikey: out.append("  api-key-env: RADIANCE_API_KEY")
+with open(dst, "w") as f:
+    f.write("\n".join(out) + "\n")
+PY
+}
+
+cmd_check() {
+  local target="${1:-qwen38}"
+  local base_yaml=""
+  case "$target" in
+    gemma4|gemma4-e4b) base_yaml="$DEPLOY_DIR/gemma4-e4b-highctx.yaml" ;;
+    qwen38|qwen3.8|qwen3.8-27b) base_yaml="$DEPLOY_DIR/qwen3.8-27b-highctx.yaml" ;;
+    qwen4|qwen4-35b|qwen4-iq6r) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml" ;;
+    qwen4-df2|df2|qwen4-dflash) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-df2-highctx.yaml" ;;
+    *.yaml|*.yml) base_yaml="$target" ;;
+    *) echo "Unknown preset: $target" >&2; exit 1 ;;
+  esac
+  local tmp_yaml
+  tmp_yaml="$(mktemp /tmp/rx9060xt-check-XXXXXX.yaml)"
+  trap 'rm -f "$tmp_yaml"' RETURN
+  render_preset_yaml "$base_yaml" "$tmp_yaml" "127.0.0.1" "8098" "" "" ""
+  RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$tmp_yaml" --check
+}
+
+cmd_start() {
+  if [[ $# -lt 1 ]]; then
+    echo "Error: specify a preset (gemma4|qwen38|qwen4|qwen4-df2), YAML file, or .rad path." >&2
+    exit 1
+  fi
+  local target="$1"
+  shift
+
+  local host="127.0.0.1"
+  local port="8098"
+  local ctx=""
+  local kv=""
+  local api_key=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --host) host="${2:?missing host}"; shift 2 ;;
+      --port) port="${2:?missing port}"; shift 2 ;;
+      --ctx) ctx="${2:?missing ctx}"; shift 2 ;;
+      --kv) kv="${2:?missing kv}"; shift 2 ;;
+      --api-key) api_key="${2:?missing api-key}"; shift 2 ;;
+      *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+  done
+
+  local existing_pid
+  existing_pid="$(read_pid)"
+  if [[ -n "$existing_pid" ]] && is_alive "$existing_pid"; then
+    echo "Radiance is already running (PID $existing_pid). Run '$0 stop' first." >&2
+    exit 1
+  fi
+
+  if [[ ! -x "$RADIANCE_BIN" ]]; then
+    echo "Error: $RADIANCE_BIN not found or not executable." >&2
+    exit 1
+  fi
+
+  local base_yaml=""
+  local rad_path=""
+  case "$target" in
+    gemma4|gemma4-e4b) base_yaml="$DEPLOY_DIR/gemma4-e4b-highctx.yaml" ;;
+    qwen38|qwen3.8|qwen3.8-27b) base_yaml="$DEPLOY_DIR/qwen3.8-27b-highctx.yaml" ;;
+    qwen4|qwen4-35b|qwen4-iq6r) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml" ;;
+    qwen4-df2|df2|qwen4-dflash) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-df2-highctx.yaml" ;;
+    *.yaml|*.yml) base_yaml="$target" ;;
+    *.rad) rad_path="$target" ;;
+    *)
+      if [[ -f "$RAD_DIR/$target.rad" ]]; then
+        rad_path="$RAD_DIR/$target.rad"
+      else
+        echo "Unknown preset or file: $target" >&2
+        exit 1
+      fi
+      ;;
+  esac
+
+  sync_tune_cache
+
+  if [[ -n "$base_yaml" ]]; then
+    if [[ ! -f "$base_yaml" ]]; then
+      echo "Config file not found: $base_yaml" >&2
+      exit 1
+    fi
+    render_preset_yaml "$base_yaml" "$RUNTIME_YAML" "$host" "$port" "$ctx" "$kv" "$api_key"
+  else
+    if [[ ! -f "$rad_path" ]]; then
+      echo "Model file not found: $rad_path" >&2
+      exit 1
+    fi
+    local name
+    name="$(basename "$rad_path" .rad)"
+    {
+      echo "server:"
+      echo "  host: $host"
+      echo "  port: $port"
+      [[ -n "$api_key" ]] && echo "  api-key-env: RADIANCE_API_KEY"
+      echo "models:"
+      echo "  $name:"
+      echo "    model: $rad_path"
+      echo "    max-model-len: ${ctx:-65536}"
+      echo "    max-num-seqs: 1"
+      echo "    kv-cache-dtype: ${kv:-i8}"
+    } >"$RUNTIME_YAML"
+  fi
+
+  local api_key_set=0
+  if [[ -n "$api_key" ]]; then
+    api_key_set=1
+    RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check >/dev/null
+    echo "Starting radiance ($target) on ${host}:${port} (api-key-env: RADIANCE_API_KEY)..."
+    RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
+  else
+    env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check >/dev/null
+    echo "Starting radiance ($target) on ${host}:${port}..."
+    env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
+  fi
+  local pid=$!
+  echo "$pid" >"$PID_FILE"
+  {
+    printf 'host=%q\n' "$host"
+    printf 'port=%q\n' "$port"
+    printf 'target=%q\n' "$target"
+    printf 'api_key_set=%q\n' "$api_key_set"
+  } >"$META_FILE"
+
+  local probe_host="$host"
+  [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]] && probe_host="127.0.0.1"
+  local auth_args=()
+  [[ -n "$api_key" ]] && auth_args=(-H "Authorization: Bearer $api_key")
+
+  local ready=0
+  for _ in $(seq 1 600); do
+    if ! is_alive "$pid"; then
+      echo "Error: radiance exited unexpectedly. Last log lines:" >&2
+      tail -n 30 "$LOG_FILE" >&2 || true
+      rm -f "$PID_FILE" "$META_FILE"
+      exit 1
+    fi
+    if curl -fsS --max-time 2 "${auth_args[@]}" "http://${probe_host}:${port}/v1/models" 2>/dev/null | grep -q '"id"'; then
+      ready=1
+      break
+    fi
+    sleep 0.5
+  done
+
+  if [[ "$ready" -eq 1 ]]; then
+    echo "Ready: http://${probe_host}:${port}/v1 (PID $pid)"
+    curl -fsS "${auth_args[@]}" "http://${probe_host}:${port}/v1/models" || true
+    echo ""
+  else
+    echo "Timed out waiting for /v1/models after 300s (still starting; check '$0 logs -f')." >&2
+    exit 1
+  fi
+}
+
+cmd="${1:-help}"
+shift || true
+case "$cmd" in
+  help|-h|--help) usage ;;
+  list) cmd_list ;;
+  check) cmd_check "$@" ;;
+  start) cmd_start "$@" ;;
+  stop) cmd_stop "$@" ;;
+  status) cmd_status ;;
+  logs) cmd_logs "$@" ;;
+  *) echo "Unknown command: $cmd" >&2; usage; exit 1 ;;
+esac

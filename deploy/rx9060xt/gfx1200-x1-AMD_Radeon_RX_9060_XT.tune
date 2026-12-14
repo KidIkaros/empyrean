@@ -1,0 +1,68 @@
+radtune 2
+machine gfx1200-x1-AMD_Radeon_RX_9060_XT
+# kernel plugin choice us measured geometry
+gemm_bf16_nt_bias_m64 libr4d mb=1,npw=1,nt=0,sk=8,wv=1 5.156094 2026-12-14T06:17:56Z K=3072 M=64 N=32 dtype=bf16
+gemm_bf16_nt_m16 libr4d mb=1,npw=4,nt=0,sk=2,wv=2 6.342250 2026-12-14T06:28:01Z K=256 M=16 N=2560 dtype=bf16
+gemm_bf16_nt_m16 libr4d mb=0,npw=1,nt=0,sk=10,wv=2 129.176187 2026-12-14T06:26:46Z K=2560 M=16 N=10752 dtype=bf16
+gemm_bf16_nt_m16 libr4d mb=1,npw=4,nt=0,sk=8,wv=1 5.519000 2026-12-14T06:28:00Z K=2560 M=16 N=256 dtype=bf16
+gemm_bf16_nt_m64 libr4d mb=2,npw=4,nt=1,sk=2,wv=1 11.462875 2026-12-14T06:28:01Z K=256 M=64 N=2560 dtype=bf16
+gemm_bf16_nt_m64 libr4d mb=2,npw=2,nt=0,sk=4,wv=4 276.119500 2026-12-14T06:27:04Z K=2560 M=64 N=10752 dtype=bf16
+gemm_bf16_nt_m64 libr4d mb=0,npw=1,nt=1,sk=2,wv=2 8.091375 2026-12-14T06:28:00Z K=2560 M=64 N=256 dtype=bf16
+gemm_bf16_nt_m64 libr4d mb=0,npw=1,nt=0,sk=8,wv=4 494.597312 2026-12-14T06:19:50Z K=5120 M=8192 N=96 dtype=bf16
+gemm_bf16_nt_tiled libr4d tile=1 276.486375 2026-12-14T06:28:02Z K=256 M=8192 N=2560 dtype=bf16
+gemm_bf16_nt_tiled libr4d tile=1 8225.822250 2026-12-14T06:27:07Z K=2560 M=8192 N=10752 dtype=bf16
+gemm_bf16_nt_tiled libr4d tile=1 225.101188 2026-12-14T06:28:00Z K=2560 M=8192 N=256 dtype=bf16
+gemm_mxfp4a8_decode libr4d bk=0,ks=2,nt=1 360.290844 2026-12-14T06:19:54Z K=25600 M=128 N=5120 dtype=mxfp4a8 group=32
+gemm_mxfp4a8_decode libr4d bk=0,ks=4,nt=2 36.924125 2026-12-14T06:20:05Z K=5120 M=128 N=1024 dtype=mxfp4a8 group=32
+gemm_mxfp4a8_tiled libr4d tn=0 17052.248375 2026-12-14T06:20:04Z K=25600 M=8192 N=5120 dtype=mxfp4a8 group=32
+gemm_mxfp4a8_tiled libr4d tn=4 894.795875 2026-12-14T06:20:05Z K=5120 M=8192 N=1024 dtype=mxfp4a8 group=32
+gemm_w4a8_nt_m64 libr4d mb=1,npw=2,nt=0,sk=4,wv=1 25.112500 2026-12-14T06:27:51Z K=10240 M=32 N=2560 dtype=w4a8 group=128
+gemm_w4a8_nt_m64 libr4d mb=2,npw=1,nt=0,sk=1,wv=4 42.451125 2026-12-14T06:27:55Z K=10240 M=64 N=2560 dtype=w4a8 group=128
+gemm_w4a8_nt_m64 libr4d mb=0,npw=1,nt=0,sk=4,wv=2 18.849438 2026-12-14T06:27:48Z K=10240 M=8 N=2560 dtype=w4a8 group=128
+gemm_w4a8_nt_m64 libr4d mb=0,npw=1,nt=0,sk=1,wv=2 45.701875 2026-12-14T06:27:23Z K=2560 M=32 N=20480 dtype=w4a8 group=128
+gemm_w4a8_nt_m64 libr4d mb=2,npw=1,nt=0,sk=4,wv=2 85.114500 2026-12-14T06:27:30Z K=2560 M=64 N=20480 dtype=w4a8 group=128
+gemm_w4a8_nt_m64 libr4d mb=1,npw=1,nt=1,sk=1,wv=4 34.787375 2026-12-14T06:27:19Z K=2560 M=8 N=20480 dtype=w4a8 group=128
+gemm_w4a8_prefill libr4d tile=10 99.036625 2026-12-14T06:27:55Z K=10240 M=128 N=2560 dtype=w4a8 group=128
+gemm_w4a8_prefill libr4d tile=27 3556.695312 2026-12-14T06:27:59Z K=10240 M=8192 N=2560 dtype=w4a8 group=128
+gemm_w4a8_prefill libr4d tile=27 130.872750 2026-12-14T06:27:30Z K=2560 M=128 N=20480 dtype=w4a8 group=128
+gemm_w4a8_prefill libr4d tile=27 7723.459187 2026-12-14T06:27:46Z K=2560 M=8192 N=20480 dtype=w4a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=2,nt=0,sk=1,wv=4 34.204813 2026-12-14T06:29:08Z K=10240 M=32 N=2560 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=2,nt=0,sk=1,wv=4 47.701250 2026-12-14T06:29:11Z K=10240 M=64 N=2560 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=0,npw=1,nt=0,sk=4,wv=2 32.217750 2026-12-14T06:29:06Z K=10240 M=8 N=2560 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=0,npw=1,nt=0,sk=4,wv=2 11.168313 2026-12-14T06:27:13Z K=2048 M=32 N=2560 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=2,npw=1,nt=0,sk=1,wv=2 14.486437 2026-12-14T06:27:14Z K=2048 M=64 N=2560 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=0,npw=1,nt=0,sk=16,wv=1 9.852375 2026-12-14T06:27:13Z K=2048 M=8 N=2560 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=0,sk=2,wv=1 10.501500 2026-12-14T06:29:19Z K=2560 M=32 N=2048 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=2,npw=1,nt=1,sk=0,wv=1 169.084062 2026-12-14T06:28:28Z K=2560 M=32 N=20480 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=0,sk=1,wv=2 13.674500 2026-12-14T06:27:08Z K=2560 M=32 N=3072 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=0,sk=1,wv=1 16.574813 2026-12-14T06:29:23Z K=2560 M=32 N=4096 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=0,npw=1,nt=0,sk=10,wv=2 23.331375 2026-12-14T06:28:04Z K=2560 M=32 N=6144 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=0,sk=1,wv=4 13.228000 2026-12-14T06:29:19Z K=2560 M=64 N=2048 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=2,npw=4,nt=0,sk=1,wv=4 187.901938 2026-12-14T06:28:37Z K=2560 M=64 N=20480 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=2,npw=2,nt=0,sk=4,wv=1 18.351750 2026-12-14T06:27:09Z K=2560 M=64 N=3072 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=2,npw=4,nt=0,sk=4,wv=1 23.684313 2026-12-14T06:29:25Z K=2560 M=64 N=4096 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=2,npw=2,nt=0,sk=2,wv=2 31.599500 2026-12-14T06:28:06Z K=2560 M=64 N=6144 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=0,sk=4,wv=2 9.684375 2026-12-14T06:29:18Z K=2560 M=8 N=2048 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=1,sk=1,wv=4 164.821625 2026-12-14T06:28:23Z K=2560 M=8 N=20480 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=0,sk=4,wv=2 12.377625 2026-12-14T06:27:07Z K=2560 M=8 N=3072 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=1,sk=1,wv=4 15.239562 2026-12-14T06:29:22Z K=2560 M=8 N=4096 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=1,sk=1,wv=4 21.689937 2026-12-14T06:28:03Z K=2560 M=8 N=6144 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=1,npw=1,nt=0,sk=1,wv=2 16.745188 2026-12-14T06:28:14Z K=4096 M=32 N=2560 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=2,npw=1,nt=0,sk=1,wv=2 21.580938 2026-12-14T06:28:15Z K=4096 M=64 N=2560 dtype=w8a8 group=128
+gemm_w8a8_nt_m64 libr4d mb=0,npw=1,nt=0,sk=16,wv=1 15.249688 2026-12-14T06:28:13Z K=4096 M=8 N=2560 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=128 126.970500 2026-12-14T06:29:12Z K=10240 M=128 N=2560 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=0 4376.386500 2026-12-14T06:29:18Z K=10240 M=8192 N=2560 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=128 35.585125 2026-12-14T06:27:14Z K=2048 M=128 N=2560 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=0 1023.767375 2026-12-14T06:27:16Z K=2048 M=8192 N=2560 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=6 31.100250 2026-12-14T06:29:19Z K=2560 M=128 N=2048 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=59 217.340375 2026-12-14T06:28:38Z K=2560 M=128 N=20480 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=124 42.602250 2026-12-14T06:27:09Z K=2560 M=128 N=3072 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=6 47.529500 2026-12-14T06:29:25Z K=2560 M=128 N=4096 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=6 64.799625 2026-12-14T06:28:06Z K=2560 M=128 N=6144 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=0 995.908875 2026-12-14T06:29:22Z K=2560 M=8192 N=2048 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=126 12700.355687 2026-12-14T06:29:04Z K=2560 M=8192 N=20480 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=0 1483.381063 2026-12-14T06:27:12Z K=2560 M=8192 N=3072 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=10 1939.658688 2026-12-14T06:29:29Z K=2560 M=8192 N=4096 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=6 2902.837812 2026-12-14T06:28:12Z K=2560 M=8192 N=6144 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=128 51.625750 2026-12-14T06:28:15Z K=4096 M=128 N=2560 dtype=w8a8 group=128
+gemm_w8a8_tiled libr4d tile=0 1883.640500 2026-12-14T06:28:19Z K=4096 M=8192 N=2560 dtype=w8a8 group=128

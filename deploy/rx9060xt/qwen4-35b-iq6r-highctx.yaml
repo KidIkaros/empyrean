@@ -1,0 +1,21 @@
+server:
+  host: 127.0.0.1
+  port: 8098
+models:
+  qwen4-35b-a3b-iq6r:
+    model: ${RADIANCE_RAD_DIR}/qwen4-35b-a3b-iq6r-mtp-ple8.rad
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 16384
+    ngram-placement: disk
+    vision-tower-placement: ram
+    weights-disk-tier: false
+    num-speculative-tokens: 6
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-coupling: on
+    checkpoint-slots: 4
+    prefix-cache-mib: 256
