@@ -6,7 +6,9 @@ import { renderGenUiSpec } from "../genui/renderer.ts"
 import {
   buildDownloadPlan,
   CURATED_HF_REPOS,
+  fetchDynamicHfFeed,
   type HfDownloadPlan,
+  type HfFeedTab,
   type HfRepoInspection,
   type HfSearchHit,
   inspectHfRepo,
@@ -21,6 +23,9 @@ export interface DownloadState {
   inputActive: boolean
   searching: boolean
   inspecting: boolean
+  feedTab: HfFeedTab
+  feedLoaded: boolean
+  feedItems: HfSearchHit[]
   searchHits: HfSearchHit[]
   selectedRepoId: string
   recipes: RecipeItem[]
@@ -48,6 +53,9 @@ export function createInitialDownloadState(recipes: RecipeItem[], defaultAutoCon
     inputActive: false,
     searching: false,
     inspecting: false,
+    feedTab: "radiance",
+    feedLoaded: false,
+    feedItems: [],
     searchHits: [],
     selectedRepoId: CURATED_HF_REPOS[0]?.id ?? "",
     recipes,
@@ -109,6 +117,38 @@ export function applyInspectionResult(st: DownloadState, ins: HfRepoInspection, 
   st.recipeIndex = recIdx >= 0 ? recIdx : 0
   rebuildDownloadPlan(st, cfg)
   st.step = 2
+}
+
+export async function loadDynamicFeed(
+  st: DownloadState,
+  tab: HfFeedTab,
+  onRedraw: () => void,
+): Promise<void> {
+  st.feedTab = tab
+  st.searchHits = []
+  st.query = ""
+  st.searching = true
+  const tabLabel = tab === "radiance" ? "Live Radiance .rad" : tab === "gguf" ? "Trending GGUF" : "Trending HF"
+  st.statusLine = `Loading ${tabLabel} feed from Hugging Face...`
+  onRedraw()
+  try {
+    const items = await fetchDynamicHfFeed(tab, 18)
+    st.feedItems = items
+    st.feedLoaded = true
+    if (items.length > 0 && !items.some((i) => i.id === st.selectedRepoId)) {
+      st.selectedRepoId = items[0]!.id
+    }
+    st.statusLine =
+      items.length > 0
+        ? `Loaded ${items.length} ${tabLabel} repo(s) · [/] search all of HF`
+        : "HF returned no hits; showing offline fallback."
+  } catch (err) {
+    st.feedLoaded = true
+    st.statusLine = `Offline fallback (${String(err).slice(0, 80)})`
+  } finally {
+    st.searching = false
+    onRedraw()
+  }
 }
 
 export async function submitQueryOrRepo(
@@ -263,40 +303,56 @@ export function renderDownloadView(
             Input.Field(root, { x: queryRect.x + 17, y: queryRect.y, columns: Math.max(10, queryRect.columns - 18), rows: 1 }),
         )
       } else {
+        const t1 = st.feedTab === "radiance" ? "[1:Live .rad*]" : "[1:Live .rad]"
+        const t2 = st.feedTab === "gguf" ? "[2:GGUF*]" : "[2:GGUF]"
+        const t3 = st.feedTab === "trending" ? "[3:Trending HF*]" : "[3:Trending HF]"
         const label = st.inspecting
           ? `Inspecting ${st.selectedRepoId || st.query}...`
           : st.searching
-            ? `Searching Hugging Face for "${st.query}"...`
+            ? st.statusLine
             : st.searchHits.length > 0
-              ? `Search "${st.query}" (${st.searchHits.length} results) · [/] new search or org/repo`
-              : "Recommended Radiance-ready repos · Press [/] to type org/repo or search HF"
+              ? `Search "${st.query}" (${st.searchHits.length}) · ${t1} ${t2} ${t3} · [/] search`
+              : `${t1}  ${t2}  ${t3}  ·  [/] Search any repo  ·  [r] Refresh`
         text(frame, queryRect.x + 1, queryRect.y, truncate(label, queryRect.columns - 2), frame.theme.info)
+      }
+    }
+
+    const formatHit = (h: HfSearchHit) => {
+      const tag = h.formatHint === "rad" || h.isRadiance ? "[RAD]         " : h.formatHint === "gguf" ? "[GGUF->RAD]   " : "[HF->RAD]     "
+      return {
+        value: h.id,
+        label: `${tag} ${h.id}  (♥ ${h.likes})`,
+        hint: h.isRadiance
+          ? `Radiance repo (${h.downloads.toLocaleString()} dl) — downloads .rad & autotunes into Fleet`
+          : `HF/GGUF repo (${h.downloads.toLocaleString()} dl) — downloads, converts to .rad & autotunes into Fleet`,
       }
     }
 
     const items =
       st.searchHits.length > 0
-        ? st.searchHits.map((h) => ({
-            value: h.id,
-            label: `${h.isRadiance ? "[RAD]         " : "[AUTO-CONVERT]"} ${h.id}  (♥ ${h.likes})`,
-            hint: h.isRadiance
-              ? "Radiance repo — downloads ready-to-run .rad if present, else auto-converts"
-              : "Inspects format automatically; converts non-.rad weights after download",
-          }))
-        : CURATED_HF_REPOS.map((c) => ({
-            value: c.id,
-            label: `${c.tag === "RAD" ? "[RAD]         " : "[AUTO-CONVERT]"} ${c.label}`,
-            hint: c.hint,
-          }))
+        ? st.searchHits.map(formatHit)
+        : st.feedItems.length > 0
+          ? st.feedItems.map(formatHit)
+          : CURATED_HF_REPOS.map((c) => ({
+              value: c.id,
+              label: `${c.tag === "RAD" ? "[RAD]         " : "[AUTO-CONVERT]"} ${c.label}`,
+              hint: c.hint,
+            }))
 
     if (items.length > 0 && !items.some((i) => i.value === st.selectedRepoId)) {
       st.selectedRepoId = items[0]!.value
     }
 
     if (listRect) {
+      const title =
+        st.searchHits.length > 0
+          ? ` Hugging Face Search (${st.searchHits.length}) `
+          : st.feedItems.length > 0
+            ? ` Live Hugging Face Feed (${st.feedTab}) `
+            : " Quick Picks & Custom Repos "
       const inner = drawBox(frame.cells, listRect, {
         border: "rounded",
-        title: st.searchHits.length > 0 ? " Hugging Face Search Results " : " Quick Picks & Custom Repos ",
+        title,
         style: frame.styles.style(frame.theme.border),
         titleStyle: frame.styles.style(frame.theme.primary),
       })

@@ -105,6 +105,10 @@ export interface PresetItem {
   benchScore?: string
   benchDecode?: string
   benchColdTtft?: string
+  fleetId?: string
+  fleetAliases?: string[]
+  inFleet?: boolean
+  driveLabel?: string
 }
 
 export interface ConvertSource {
@@ -629,9 +633,145 @@ export function loadBenchScorecard(): BenchContender[] {
   }
 }
 
+export function describeDriveLabel(fullPath: string): string {
+  if (fullPath.startsWith("/mnt/")) {
+    const seg = fullPath.slice(5).split("/")[0] ?? "mnt"
+    return seg.length > 18 ? `${seg.slice(0, 15)}...` : seg
+  }
+  const mediaMatch = fullPath.match(/^\/media\/[^/]+\/([^/]+)/)
+  if (mediaMatch?.[1]) return mediaMatch[1]
+  return "local"
+}
+
+export function scanLocalRadFiles(extraRoots: string[] = [], maxDepth = 3): string[] {
+  const roots = Array.from(
+    new Set([
+      PATHS.defaultRadOutDir,
+      PATHS.benchDir,
+      ...discoverModelRoots(),
+      ...discoverModelRoots().map((r) => dirname(r)),
+      ...extraRoots,
+    ].filter((r) => Boolean(r) && existsSync(r))),
+  )
+  const skipDirs = new Set([
+    "node_modules",
+    ".git",
+    ".cache",
+    "build",
+    "dist",
+    "lost+found",
+    "__pycache__",
+    "target",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+  ])
+  const found = new Set<string>()
+  const visitedDirs = new Set<string>()
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth || visitedDirs.has(dir)) return
+    visitedDirs.add(dir)
+    try {
+      const entries = readdirSync(dir, { withFileTypes: true })
+      for (const ent of entries) {
+        if (ent.name.startsWith(".") || skipDirs.has(ent.name)) continue
+        const full = join(dir, ent.name)
+        if (ent.isFile() && ent.name.endsWith(".rad")) {
+          found.add(full)
+        } else if (ent.isDirectory() && depth < maxDepth) {
+          walk(full, depth + 1)
+        }
+      }
+    } catch {
+      // ignore unreadable mount or permission error
+    }
+  }
+
+  for (const r of roots) {
+    walk(r, 0)
+  }
+  return Array.from(found).sort()
+}
+
+export interface FleetYamlEntry {
+  id: string
+  radPath: string
+  aliases: string[]
+  ctx: number
+  kv: string
+  placement: string
+}
+
+export function parseFleetYamlModels(fleetYamlPath: string): FleetYamlEntry[] {
+  try {
+    if (!existsSync(fleetYamlPath)) return []
+    const raw = readFileSync(fleetYamlPath, "utf8")
+    const entries: FleetYamlEntry[] = []
+    let inModels = false
+    let cur: FleetYamlEntry | null = null
+
+    for (const rawLine of raw.split("\n")) {
+      const line = rawLine.replace(/\r$/, "")
+      if (line && !/^\s/.test(line)) {
+        if (line.startsWith("models:")) {
+          inModels = true
+        } else {
+          if (cur) entries.push(cur)
+          cur = null
+          inModels = false
+        }
+        continue
+      }
+      if (!inModels) continue
+      const modelHdr = line.match(/^  ([a-zA-Z0-9._-]+):\s*$/)
+      if (modelHdr?.[1]) {
+        if (cur) entries.push(cur)
+        cur = {
+          id: modelHdr[1],
+          radPath: "",
+          aliases: [],
+          ctx: 65536,
+          kv: "i8",
+          placement: "auto",
+        }
+        continue
+      }
+      if (!cur) continue
+      const trimmed = line.trim()
+      if (trimmed.startsWith("model:")) {
+        cur.radPath = trimmed
+          .slice(6)
+          .trim()
+          .replace(/\$\{RADIANCE_RAD_DIR\}/g, PATHS.defaultRadOutDir)
+          .replace(/\$\{RADIANCE_DEPLOY_DIR\}/g, PATHS.deployDir)
+      } else if (trimmed.startsWith("aliases:")) {
+        const inner = trimmed.slice(8).trim().replace(/^\[|\]$/g, "")
+        cur.aliases = inner
+          .split(",")
+          .map((s) => s.trim().replace(/^['"]|['"]$/g, ""))
+          .filter(Boolean)
+      } else if (trimmed.startsWith("max-model-len:")) {
+        const n = Number(trimmed.slice(14).trim())
+        if (Number.isFinite(n) && n > 0) cur.ctx = n
+      } else if (trimmed.startsWith("kv-cache-dtype:")) {
+        cur.kv = trimmed.slice(15).trim() || cur.kv
+      } else if (trimmed.startsWith("placement:")) {
+        cur.placement = trimmed.slice(10).trim() || cur.placement
+      }
+    }
+    if (cur) entries.push(cur)
+    return entries
+  } catch {
+    return []
+  }
+}
+
 export function discoverPresets(): PresetItem[] {
   const scorecard = loadBenchScorecard()
   const byLabel = new Map(scorecard.map((s) => [s.label, s]))
+  const fleetEntries = parseFleetYamlModels(PATHS.fleetYaml)
+  const fleetByPath = new Map(fleetEntries.map((e) => [e.radPath, e]))
+  const fleetByBase = new Map(fleetEntries.filter((e) => e.radPath).map((e) => [basename(e.radPath), e]))
   const presets: PresetItem[] = []
 
   const known: Array<{
@@ -714,6 +854,10 @@ export function discoverPresets(): PresetItem[] {
       }
     }
     const bench = k.benchKey ? byLabel.get(k.benchKey) : undefined
+    const fleetMatch =
+      k.id === "fleet"
+        ? undefined
+        : fleetByPath.get(parsed.radPath) ?? fleetByBase.get(basename(parsed.radPath))
     presets.push({
       id: k.id,
       friendlyName: k.friendlyName,
@@ -733,47 +877,50 @@ export function discoverPresets(): PresetItem[] {
       benchScore: bench?.score,
       benchDecode: bench?.decodeRange,
       benchColdTtft: bench?.coldTtft,
+      fleetId: fleetMatch?.id,
+      fleetAliases: fleetMatch?.aliases,
+      inFleet: Boolean(fleetMatch),
+      driveLabel: k.id === "fleet" ? "all drives" : describeDriveLabel(parsed.radPath),
     })
   }
 
-  const extraRadDirs = Array.from(
-    new Set([
-      PATHS.defaultRadOutDir,
-      PATHS.benchDir,
-      ...discoverModelRoots().map((r) => join(r, "radiance-rad")),
-      ...discoverModelRoots().map((r) => join(dirname(r), "radiance-rad")),
-    ]),
+  const scannedRadPaths = scanLocalRadFiles(
+    fleetEntries.map((e) => dirname(e.radPath)).filter(Boolean),
+    3,
   )
-  for (const dir of extraRadDirs) {
+  for (const full of scannedRadPaths) {
+    if (seenRadPaths.has(full)) continue
+    seenRadPaths.add(full)
     try {
-      if (!existsSync(dir)) continue
-      for (const file of readdirSync(dir)) {
-        if (!file.endsWith(".rad")) continue
-        const full = join(dir, file)
-        if (seenRadPaths.has(full)) continue
-        seenRadPaths.add(full)
-        const st = statSync(full)
-        const name = basename(file, ".rad")
-        const sizeGiB = st.size / 1024 ** 3
-        presets.push({
-          id: full,
-          friendlyName: name,
-          label: `${name}`,
-          badge: "Custom .rad",
-          tagline: `Standalone container (${sizeGiB.toFixed(1)} GB)`,
-          vramNote: `${sizeGiB.toFixed(1)} GB container · auto placement`,
-          sourceType: "rad",
-          radPath: full,
-          modelId: name,
-          sizeGiB,
-          ctx: 65536,
-          kv: "i8",
-          placement: "auto",
-          summary: `Serve standalone container from ${dir}`,
-        })
-      }
+      const st = statSync(full)
+      const name = basename(full, ".rad")
+      const sizeGiB = st.size / 1024 ** 3
+      const fleetMatch = fleetByPath.get(full) ?? fleetByBase.get(basename(full))
+      const drive = describeDriveLabel(full)
+      presets.push({
+        id: full,
+        friendlyName: name,
+        label: name,
+        badge: fleetMatch ? "In Fleet" : `Local (${drive})`,
+        tagline: fleetMatch
+          ? `Registered in Fleet (${sizeGiB.toFixed(1)} GB · ${drive})`
+          : `Auto-discovered .rad (${sizeGiB.toFixed(1)} GB · ${drive})`,
+        vramNote: `${sizeGiB.toFixed(1)} GB container · ${fleetMatch?.placement || "auto"}`,
+        sourceType: "rad",
+        radPath: full,
+        modelId: fleetMatch?.id || name,
+        sizeGiB,
+        ctx: fleetMatch?.ctx ?? 65536,
+        kv: fleetMatch?.kv ?? "i8",
+        placement: fleetMatch?.placement ?? "auto",
+        summary: `Serve ${name} from ${dirname(full)}`,
+        fleetId: fleetMatch?.id,
+        fleetAliases: fleetMatch?.aliases,
+        inFleet: Boolean(fleetMatch),
+        driveLabel: drive,
+      })
     } catch {
-      // ignore unmounted dirs
+      // ignore stat failure
     }
   }
 
@@ -988,6 +1135,10 @@ export function startRadianceServer(
   }
   child.stdout?.on("data", pump)
   child.stderr?.on("data", pump)
+  child.on("error", (err: Error) => {
+    onOutput(`radiance server failed to start: ${err.message}`)
+    onDone(1)
+  })
   child.on("close", (code) => onDone(code ?? 1))
   return child
 }
@@ -1006,6 +1157,10 @@ export function stopRadianceServer(
   }
   child.stdout?.on("data", pump)
   child.stderr?.on("data", pump)
+  child.on("error", (err: Error) => {
+    onOutput(`radiance server stop failed: ${err.message}`)
+    onDone(1)
+  })
   child.on("close", (code) => onDone(code ?? 1))
   return child
 }
@@ -1040,6 +1195,10 @@ export function runRadConvert(
   }
   child.stdout?.on("data", pump)
   child.stderr?.on("data", pump)
+  child.on("error", (err: Error) => {
+    onOutput(`rad-convert failed to start: ${err.message}`)
+    onDone(1)
+  })
   child.on("close", async (code) => {
     const rc = code ?? 1
     if (rc === 0 && existsSync(opts.outputPath)) {
@@ -1057,6 +1216,67 @@ export function runRadConvert(
       }
     }
     onDone(rc)
+  })
+  return child
+}
+
+export function runRadAutotune(
+  radPath: string,
+  opts: {
+    targetCtx?: number
+    profile?: "agent" | "fast" | "max-ctx"
+    fleetYaml?: string
+    apply?: boolean
+    tuneKernels?: boolean
+  },
+  onOutput: (line: string) => void,
+  onDone: (res: { ok: boolean; code: number; applied: boolean }) => void,
+): ChildProcess {
+  const args = [radPath]
+  if (opts.targetCtx && opts.targetCtx > 0) {
+    args.push("--target-ctx", String(opts.targetCtx))
+  }
+  if (opts.profile) {
+    args.push("--profile", opts.profile)
+  }
+  const fleetYaml = opts.fleetYaml || (opts.apply ? PATHS.fleetYaml : "")
+  if (fleetYaml) {
+    args.push("--fleet-yaml", fleetYaml)
+  }
+  if (opts.apply) {
+    args.push("--apply")
+  }
+  if (opts.tuneKernels) {
+    args.push("--tune-kernels")
+  }
+
+  const child = spawn(PATHS.radAutotuneBin, args, {
+    env: { ...process.env, RADIANCE_HOME: PATHS.radianceHome },
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  const pump = (buf: Buffer) => {
+    for (const l of buf.toString("utf8").split("\n")) {
+      if (l.trim()) onOutput(l)
+    }
+  }
+  child.stdout?.on("data", pump)
+  child.stderr?.on("data", pump)
+  child.on("error", (err: Error) => {
+    onOutput(`rad-autotune failed to start: ${err.message}`)
+    onDone({ ok: false, code: 1, applied: false })
+  })
+  child.on("close", async (code) => {
+    const rc = code ?? 1
+    let applied = rc === 0 && Boolean(opts.apply)
+    if (applied) {
+      try {
+        await execFileAsync("bash", [PATHS.serveScript, "reload"], { timeout: 15000 })
+        onOutput("✔ Live Fleet reloaded with newly tuned model.")
+      } catch {
+        // Fleet not running or single-model mode; YAML update is still saved
+      }
+    }
+    onDone({ ok: rc === 0, code: rc, applied })
   })
   return child
 }

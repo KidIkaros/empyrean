@@ -3,11 +3,12 @@ import { existsSync, mkdirSync, readdirSync, statfsSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { promisify } from "node:util"
 import { discoverModelRoots, PATHS, type RadTuiUserConfig } from "./config.ts"
-import { type RecipeItem, runRadConvert } from "./system.ts"
+import { type RecipeItem, runRadAutotune, runRadConvert } from "./system.ts"
 
 const execFileAsync = promisify(execFile)
 
 export type HfRepoFormat = "rad" | "hf" | "gguf" | "unknown"
+export type HfFeedTab = "radiance" | "gguf" | "trending"
 
 export interface HfSearchHit {
   id: string
@@ -15,6 +16,7 @@ export interface HfSearchHit {
   downloads: number
   isRadiance: boolean
   tags: string[]
+  formatHint?: "rad" | "gguf" | "hf"
 }
 
 export interface HfRepoInspection {
@@ -359,9 +361,95 @@ export async function checkHfCli(): Promise<{ installed: boolean; user: string; 
   return { installed, user, freeBytes }
 }
 
-export async function searchHfModels(query: string, limit = 12): Promise<HfSearchHit[]> {
+function mapHubRows(
+  rows: Array<{
+    id?: string
+    modelId?: string
+    likes?: number
+    downloads?: number
+    library_name?: string
+    tags?: string[]
+  }>,
+): HfSearchHit[] {
+  return (rows ?? [])
+    .filter((r) => typeof (r.id ?? r.modelId) === "string" && (r.id ?? r.modelId)!.length > 0)
+    .map((r) => {
+      const id = (r.id ?? r.modelId)!
+      const tags = Array.isArray(r.tags) ? r.tags : []
+      const low = id.toLowerCase()
+      const isRadiance =
+        r.library_name === "radiance" ||
+        tags.includes("radiance") ||
+        low.includes("radiance") ||
+        low.includes("iqr") ||
+        low.includes("iq8r") ||
+        low.includes("iq6r") ||
+        low.includes("exl3")
+      const isGguf = !isRadiance && (tags.includes("gguf") || low.includes("gguf"))
+      return {
+        id,
+        likes: typeof r.likes === "number" ? r.likes : 0,
+        downloads: typeof r.downloads === "number" ? r.downloads : 0,
+        isRadiance,
+        tags,
+        formatHint: isRadiance ? "rad" : isGguf ? "gguf" : "hf",
+      }
+    })
+}
+
+async function queryHfHubApi(params: Record<string, string>): Promise<HfSearchHit[]> {
+  const qs = new URLSearchParams(params)
+  const resp = await fetch(`https://huggingface.co/api/models?${qs.toString()}`, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(8000),
+  })
+  if (!resp.ok) {
+    throw new Error(`HF Hub HTTP ${resp.status}`)
+  }
+  const rows = (await resp.json()) as Array<{
+    id?: string
+    modelId?: string
+    likes?: number
+    downloads?: number
+    library_name?: string
+    tags?: string[]
+  }>
+  return mapHubRows(rows)
+}
+
+export async function fetchDynamicHfFeed(tab: HfFeedTab, limit = 18): Promise<HfSearchHit[]> {
+  const lim = String(Math.max(5, Math.min(40, limit)))
+  try {
+    if (tab === "radiance") {
+      const rows = await queryHfHubApi({ search: "radiance", sort: "lastModified", direction: "-1", limit: lim })
+      if (rows.length > 0) return rows
+    } else if (tab === "gguf") {
+      const rows = await queryHfHubApi({ filter: "gguf", sort: "trendingScore", direction: "-1", limit: lim })
+      if (rows.length > 0) return rows
+      return await queryHfHubApi({ filter: "gguf", sort: "downloads", direction: "-1", limit: lim })
+    } else {
+      const rows = await queryHfHubApi({ sort: "trendingScore", direction: "-1", limit: lim })
+      if (rows.length > 0) return rows
+      return await queryHfHubApi({ sort: "downloads", direction: "-1", limit: lim })
+    }
+  } catch {
+    // fallback to hf CLI below
+  }
+  const fallbackQuery = tab === "radiance" ? "radiance" : tab === "gguf" ? "gguf" : ""
+  return searchHfModels(fallbackQuery, limit)
+}
+
+export async function searchHfModels(query: string, limit = 18): Promise<HfSearchHit[]> {
   const trimmed = query.trim()
-  const args = ["models", "ls", "--sort", "downloads", "--limit", String(limit), "--json"]
+  const lim = String(Math.max(5, Math.min(40, limit)))
+  try {
+    const params: Record<string, string> = { sort: "downloads", direction: "-1", limit: lim }
+    if (trimmed) params.search = trimmed
+    return await queryHfHubApi(params)
+  } catch {
+    // Fallback to authenticated hf CLI
+  }
+  const args = ["models", "ls", "--sort", "downloads", "--limit", lim, "--json"]
   if (trimmed) {
     args.splice(2, 0, "--search", trimmed)
   }
@@ -373,24 +461,7 @@ export async function searchHfModels(query: string, limit = 12): Promise<HfSearc
     library_name?: string
     tags?: string[]
   }>
-  return (rows ?? [])
-    .filter((r) => typeof r.id === "string" && r.id.length > 0)
-    .map((r) => {
-      const tags = Array.isArray(r.tags) ? r.tags : []
-      const isRadiance =
-        r.library_name === "radiance" ||
-        tags.includes("radiance") ||
-        (r.id ?? "").toLowerCase().includes("radiance") ||
-        (r.id ?? "").toLowerCase().includes("iqr") ||
-        (r.id ?? "").toLowerCase().includes("iq8r")
-      return {
-        id: r.id!,
-        likes: typeof r.likes === "number" ? r.likes : 0,
-        downloads: typeof r.downloads === "number" ? r.downloads : 0,
-        isRadiance,
-        tags,
-      }
-    })
+  return mapHubRows(rows)
 }
 
 export async function inspectHfRepo(repoId: string, recipes: RecipeItem[]): Promise<HfRepoInspection> {
@@ -530,7 +601,50 @@ export function runDownloadAndAutoConvert(
       return
     }
 
-    // Already .rad -> verify with rad-info and finish immediately
+    const finishWithOptionalAutotune = (
+      finalRadPath: string,
+      converted: boolean,
+      baseMessage: string,
+    ) => {
+      if (cancelled) {
+        activeChild = null
+        hooks.onDone({ ok: false, finalRadPath: "", converted, code: 130, message: "Cancelled." })
+        return
+      }
+      if (!hooks.cfg?.autoTuneDownloads || !existsSync(PATHS.radAutotuneBin)) {
+        activeChild = null
+        hooks.onDone({
+          ok: true,
+          finalRadPath,
+          converted,
+          code: 0,
+          message: baseMessage,
+        })
+        return
+      }
+      hooks.onPhase("Auto-tuning into Fleet (rad-autotune)...")
+      hooks.onOutput(`=== rad-autotune ${basename(finalRadPath)} -> ${PATHS.fleetYaml} ===`)
+      const tuneChild = runRadAutotune(
+        finalRadPath,
+        { targetCtx: plan.maxCtx, fleetYaml: PATHS.fleetYaml, apply: true },
+        (line) => hooks.onOutput(line),
+        (tuneRes) => {
+          activeChild = null
+          hooks.onDone({
+            ok: true,
+            finalRadPath,
+            converted,
+            code: 0,
+            message: tuneRes.ok
+              ? `Ready in Fleet (autotuned): ${basename(finalRadPath)}`
+              : `${baseMessage} (autotune warning: exit ${tuneRes.code})`,
+          })
+        },
+      )
+      activeChild = tuneChild
+    }
+
+    // Already .rad -> verify with rad-info and autotune into Fleet
     if (plan.inspection.format === "rad") {
       const foundRad = findDownloadedRadFile(plan.downloadDir, plan.selectedFile) || plan.outputRadPath
       hooks.onPhase("Verifying .rad container...")
@@ -548,14 +662,11 @@ export function runDownloadAndAutoConvert(
           hooks.onOutput(`rad-info check warning: ${String(err)}`)
         })
         .finally(() => {
-          activeChild = null
-          hooks.onDone({
-            ok: true,
-            finalRadPath: foundRad,
-            converted: false,
-            code: 0,
-            message: `Already Radiance (.rad) — ready to serve: ${basename(foundRad)}`,
-          })
+          finishWithOptionalAutotune(
+            foundRad,
+            false,
+            `Already Radiance (.rad) — ready to serve: ${basename(foundRad)}`,
+          )
         })
       return
     }
@@ -605,15 +716,20 @@ export function runDownloadAndAutoConvert(
           hooks.onDone({ ok: false, finalRadPath: "", converted: false, code: 130, message: "Conversion cancelled." })
           return
         }
+        if (convCode === 0) {
+          finishWithOptionalAutotune(
+            plan.outputRadPath,
+            true,
+            `Downloaded & auto-converted to .rad — ready to serve: ${basename(plan.outputRadPath)}`,
+          )
+          return
+        }
         hooks.onDone({
-          ok: convCode === 0,
-          finalRadPath: convCode === 0 ? plan.outputRadPath : "",
-          converted: convCode === 0,
+          ok: false,
+          finalRadPath: "",
+          converted: false,
           code: convCode,
-          message:
-            convCode === 0
-              ? `Downloaded & auto-converted to .rad — ready to serve: ${basename(plan.outputRadPath)}`
-              : `Auto-conversion failed (exit ${convCode}); raw files kept at ${plan.downloadDir}`,
+          message: `Auto-conversion failed (exit ${convCode}); raw files kept at ${plan.downloadDir}`,
         })
       },
     )

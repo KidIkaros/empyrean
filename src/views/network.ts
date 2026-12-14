@@ -131,6 +131,12 @@ export function launchVallumPairing(
   }
   child.stdout?.on("data", pump)
   child.stderr?.on("data", pump)
+  child.on("error", (err: Error) => {
+    st.vallumRunning = false
+    st.vallumChild = null
+    st.vallumLogs.push(`vallum-demo failed to start: ${err.message}`)
+    onRedraw()
+  })
   child.on("close", (rc) => {
     st.vallumRunning = false
     st.vallumChild = null

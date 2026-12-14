@@ -21,10 +21,50 @@ export function getHomeMenuItems(tel: TelemetrySnapshot, presets: PresetItem[]):
   const activeName = activePreset?.friendlyName || tel.loadedModelId || tel.serverTarget || "model"
 
   if (tel.serverRunning) {
-    const netHint =
-      tel.serverHost === "127.0.0.1"
+    const netHint = tel.tailscaleHttpsUrl
+      ? "HTTPS Tailnet Active"
+      : tel.serverHost === "127.0.0.1"
         ? "Local Only — click to expose"
         : `Live on ${tel.serverHost}`
+    if (tel.fleet) {
+      return [
+        {
+          value: "models",
+          label: "▶   Pick / Switch Fleet Model",
+          hint: "Browse all PC & SSD .rad models, warm any model on demand, or auto-tune & add new ones.",
+        },
+        {
+          value: "chat",
+          label: activeName ? `💬  Chat with ${activeName}` : "💬  Chat (wakes default model)",
+          hint: "Talk directly in the terminal with streaming replies and optional visual UI cards.",
+        },
+        {
+          value: "network",
+          label: `🌐  Share / Copy API URL (${netHint})`,
+          hint: "Copy your live HTTPS Tailnet / OpenAI / Hermes URL or toggle access modes.",
+        },
+        {
+          value: "download",
+          label: "⬇   Download from Hugging Face (Live + Auto-Tune)",
+          hint: "Browse live HF feeds or search any repo; auto-converts & tunes into Fleet.",
+        },
+        {
+          value: "convert",
+          label: "📦  Convert a Downloaded Model",
+          hint: "Guided 3-step wizard to pack a Hugging Face or GGUF model into a .rad container.",
+        },
+        {
+          value: "logs",
+          label: "📊  Speed Scorecard & Logs",
+          hint: "See benchmark speeds, live queue/cache health, and server activity logs.",
+        },
+        {
+          value: "stop",
+          label: "■   Stop Fleet Daemon",
+          hint: "Gracefully drain and shut down the background Fleet server.",
+        },
+      ]
+    }
     return [
       {
         value: "chat",

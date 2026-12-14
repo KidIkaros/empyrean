@@ -1,6 +1,5 @@
-import { execFile, spawn } from "node:child_process"
-import { existsSync } from "node:fs"
-import { promisify } from "node:util"
+import { spawn } from "node:child_process"
+import { existsSync, readFileSync } from "node:fs"
 import { select, spinner } from "tui/prompt"
 import { PATHS, type RadTuiUserConfig } from "./config.ts"
 import {
@@ -19,6 +18,7 @@ import { join as pathJoin } from "node:path"
 import {
   buildEndpointInfo,
   buildOmhConfigSnippets,
+  discoverConvertSources,
   discoverPresets,
   discoverRecipes,
   type DoctorCheck,
@@ -31,10 +31,9 @@ import {
   reloadFleetApi,
   resolveBindHost,
   runDoctorChecks,
+  runRadAutotune,
   testRadianceApi,
 } from "./system.ts"
-
-const execFileAsync = promisify(execFile)
 
 const C = {
   reset: "\x1b[0m",
@@ -90,6 +89,9 @@ Fleet Lifecycle (Multi-Model Paid-API Mode):
   radtui fleet warm|unload|park <model>
                                   Pre-warm or unload a fleet model immediately
   radtui fleet reload             Hot-reload fleet.yaml via POST /admin/reload without dropping clients
+  radtui models [--json]          Scan local PC & SSDs for .rad containers + convertible HF/GGUF models
+  radtui autotune <model.rad> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx]
+                                  Run native rad-autotune on a .rad (and optionally add to fleet.yaml)
 
 Hugging Face Download & Auto-Convert:
   radtui search <query> [--limit N]  Search Hugging Face repos ([RAD] vs [AUTO-CONVERT])
@@ -115,6 +117,7 @@ Diagnostics & Guides:
   radtui --doctor                 Same as 'radtui doctor'
   radtui guide                    Print plain-English daily cheat sheet
   radtui --check                  Print compact JSON environment summary
+  radtui --version                Print the installed radtui version
   radtui --help                   Show this help`
 }
 
@@ -164,9 +167,11 @@ export function formatGuideText(): string {
    radtui service install              Install optional user systemd unit (radtui-radiance.service)
    radtui doctor                       Diagnose drives, competing ports (8097/8099), UFW, OMH
 
-6. Download from Hugging Face (Auto-Converts Non-.rad Models)
-   radtui search "radiance qwen4"      Find ready .rad or convertible models
-   radtui download org/model           Pulls via hf CLI -> auto-converts HF/GGUF -> .rad on USB`
+6. Download & Native Auto-Tuning (Live HF Explorer + PC/SSD Scan)
+   radtui models                       Scan PC & mounted SSDs for all .rad & convertible models
+   radtui autotune <model.rad> --apply Generate optimal YAML, update fleet.yaml & hot-reload
+   radtui search "qwen4"               Search Hugging Face dynamically ([RAD] vs [AUTO-CONVERT])
+   radtui download org/model           Pull via hf CLI -> auto-converts -> autotunes into Fleet`
 }
 
 function runScriptCommand(cmd: string, args: string[], envOverrides?: Record<string, string | undefined>): Promise<number> {
@@ -1026,6 +1031,107 @@ export async function cmdHttps(cfg: RadTuiUserConfig, args: string[]): Promise<n
   return 0
 }
 
+export async function cmdModels(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
+  const asJson = args.includes("--json")
+  const presets = discoverPresets()
+  const recipes = discoverRecipes()
+  const convertSources = discoverConvertSources(recipes)
+  const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
+  const radItems = presets.filter((p) => p.id !== "fleet")
+
+  if (asJson) {
+    console.log(
+      JSON.stringify(
+        {
+          radModels: radItems,
+          convertibleCount: convertSources.length,
+          convertibleModels: convertSources.slice(0, 25),
+          fleetActive: Boolean(tel.fleet),
+          fleetModels: tel.fleet?.models ?? [],
+        },
+        null,
+        2,
+      ),
+    )
+    return 0
+  }
+
+  console.log(`Discovered .rad Models (${radItems.length}) across PC & mounted SSDs:`)
+  for (const p of radItems) {
+    const fm = tel.fleet?.models.find(
+      (m) => (p.fleetId && m.id === p.fleetId) || m.id === p.modelId || m.aliases.includes(p.id),
+    )
+    const fleetTag = fm
+      ? `fleet=${fm.state}`
+      : p.inFleet
+        ? "in fleet.yaml"
+        : "unregistered (.rad)"
+    const sizeStr = p.sizeGiB !== null ? `${p.sizeGiB.toFixed(1)} GB` : "?"
+    console.log(
+      `  ${p.friendlyName.padEnd(32)} ${sizeStr.padStart(7)}  ${(p.driveLabel || "local").padEnd(16)} ${fleetTag}`,
+    )
+    if (p.radPath) {
+      console.log(`    ${p.radPath}`)
+    }
+  }
+  console.log(`\nConvertible HF/GGUF models on drives: ${convertSources.length} (run 'radtui' -> Convert to pack into .rad)`)
+  return 0
+}
+
+export async function cmdAutotune(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
+  if (!fsExists(PATHS.radAutotuneBin)) {
+    console.error(`rad-autotune binary not found at ${PATHS.radAutotuneBin}`)
+    return 1
+  }
+  let targetArg = ""
+  let targetCtx = cfg.ctxOverride ?? 65536
+  let profile: "agent" | "fast" | "max-ctx" = "agent"
+  let apply = false
+  let tuneKernels = false
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (a === "--apply") apply = true
+    else if (a === "--tune-kernels") tuneKernels = true
+    else if (a === "--target-ctx" && args[i + 1]) targetCtx = Number(args[++i]) || targetCtx
+    else if (a.startsWith("--target-ctx=")) targetCtx = Number(a.slice("--target-ctx=".length)) || targetCtx
+    else if (a === "--profile" && args[i + 1]) {
+      const p = args[++i]!
+      if (p === "agent" || p === "fast" || p === "max-ctx") profile = p
+    } else if (!a.startsWith("-") && !targetArg) {
+      targetArg = a
+    }
+  }
+
+  if (!targetArg) {
+    console.error("Usage: radtui autotune <model.rad|preset-id> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx]")
+    return 1
+  }
+
+  let radPath = targetArg
+  if (!fsExists(radPath)) {
+    const presets = discoverPresets()
+    const low = targetArg.toLowerCase()
+    const matched = presets.find(
+      (p) => p.radPath && (p.id.toLowerCase() === low || p.friendlyName.toLowerCase().includes(low) || p.radPath.toLowerCase().includes(low)),
+    )
+    if (matched?.radPath) radPath = matched.radPath
+  }
+  if (!fsExists(radPath)) {
+    console.error(`Could not find .rad file for '${targetArg}'`)
+    return 1
+  }
+
+  return new Promise((resolve) => {
+    runRadAutotune(
+      radPath,
+      { targetCtx, profile, fleetYaml: apply ? PATHS.fleetYaml : "", apply, tuneKernels },
+      (line) => console.log(line),
+      (res) => resolve(res.code),
+    )
+  })
+}
+
 export async function dispatchCliSubcommand(
   args: string[],
   cfg: RadTuiUserConfig,
@@ -1035,6 +1141,10 @@ export async function dispatchCliSubcommand(
 
   if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     console.log(formatHelpText())
+    return { handled: true, exitCode: 0 }
+  }
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") {
+    console.log(`radtui ${readPkgVersion()}`)
     return { handled: true, exitCode: 0 }
   }
   if (cmd === "guide") {
@@ -1108,6 +1218,14 @@ export async function dispatchCliSubcommand(
     const code = await cmdHttps(cfg, args.slice(1))
     return { handled: true, exitCode: code }
   }
+  if (cmd === "models") {
+    const code = await cmdModels(cfg, args.slice(1))
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "autotune") {
+    const code = await cmdAutotune(cfg, args.slice(1))
+    return { handled: true, exitCode: code }
+  }
   if (cmd === "--check") {
     const presets = discoverPresets()
     const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
@@ -1135,5 +1253,14 @@ export async function dispatchCliSubcommand(
   return { handled: false, exitCode: 0 }
 }
 
-// Keep reference available to verify no unused helper issues
-void execFileAsync
+function readPkgVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(pathJoin(PATHS.appRoot, "package.json"), "utf8")) as {
+      version?: string
+    }
+    if (typeof pkg.version === "string" && pkg.version.length > 0) return pkg.version
+  } catch {
+    // package.json missing or malformed — fall through to the fallback below
+  }
+  return "0.0.0"
+}

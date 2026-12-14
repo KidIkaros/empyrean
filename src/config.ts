@@ -103,6 +103,7 @@ export interface RadTuiUserConfig {
   omhProfileDir: string
   hfDownloadDir: string
   autoConvertDownloads: boolean
+  autoTuneDownloads: boolean
   vallum: VallumSettings
 }
 
@@ -114,8 +115,10 @@ export const PATHS = {
   radConvertBin: join(RADIANCE_ROOT, "build", "bin", "rad-convert"),
   radInfoBin: join(RADIANCE_ROOT, "build", "bin", "rad-info"),
   radTuneBin: join(RADIANCE_ROOT, "build", "bin", "rad-tune"),
+  radAutotuneBin: join(RADIANCE_ROOT, "build", "bin", "rad-autotune"),
   radianceHome: process.env.RADIANCE_HOME || join(RADIANCE_ROOT, "build", "radiance_home"),
   deployDir: join(RADIANCE_ROOT, "deploy", "rx9060xt"),
+  fleetYaml: join(RADIANCE_ROOT, "deploy", "rx9060xt", "fleet.yaml"),
   recipesDir: join(RADIANCE_ROOT, "data", "recipes"),
   benchDir: resolve(APP_ROOT, "..", "radiance-bench"),
   benchSummary: process.env.RADIANCE_BENCH_SUMMARY || resolve(APP_ROOT, "..", "radiance-bench", "omh-quality-summary.json"),
@@ -147,6 +150,7 @@ export const DEFAULT_USER_CONFIG: RadTuiUserConfig = {
   omhProfileDir: join(homedir(), ".hermes", "profiles", "omh-tui"),
   hfDownloadDir: PATHS.defaultHfDownloadDir,
   autoConvertDownloads: true,
+  autoTuneDownloads: true,
   vallum: {
     enabled: false,
     binPath: "vallum-demo",

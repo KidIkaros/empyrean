@@ -14,14 +14,16 @@ import {
 } from "tui"
 import { agentServer } from "tui/agent"
 import { dispatchCliSubcommand, formatHelpText } from "./cli.ts"
-import { type BindMode, loadUserConfig, type RadTuiUserConfig, saveUserConfig } from "./config.ts"
+import { type BindMode, loadUserConfig, PATHS, type RadTuiUserConfig, saveUserConfig } from "./config.ts"
 import {
   discoverConvertSources,
   discoverPresets,
   discoverRecipes,
   loadBenchScorecard,
+  manageFleetModel,
   pollTelemetry,
   resolveBindHost,
+  runRadAutotune,
   startRadianceServer,
   stopRadianceServer,
   testRadianceApi,
@@ -38,13 +40,14 @@ import {
   createInitialDownloadState,
   type DownloadState,
   inspectSelectedRepo,
+  loadDynamicFeed,
   rebuildDownloadPlan,
   renderDownloadView,
   startHfDownload,
 } from "./views/download.ts"
 import { type HomeState, renderHomeView } from "./views/home.ts"
 import { type LogsBenchState, refreshLogsState, renderLogsBenchView } from "./views/logs.ts"
-import { type ModelsState, renderModelsView } from "./views/models.ts"
+import { matchFleetEntry, type ModelsState, renderModelsView } from "./views/models.ts"
 import {
   createInitialNetworkState,
   cycleVallumMode,
@@ -146,6 +149,8 @@ export function createAppContext(): RadTuiAppContext {
       advancedOpen: false,
       busyMessage: "",
       returnToNetworkAfterStart: false,
+      filterQuery: "",
+      filterActive: false,
     },
     chat: createInitialChatState(),
     download: createInitialDownloadState(recipes, userConfig.autoConvertDownloads),
@@ -186,9 +191,96 @@ export function createRadTuiApp(
     hooks?.redraw?.()
   }
 
+  const autotuneModelById = (targetId: string) => {
+    const preset = ctx.models.presets.find((p) => p.id === targetId)
+    if (!preset?.radPath) {
+      notify("Select a local .rad model (not the Fleet meta-entry) to auto-tune.")
+      return
+    }
+    const friendly = preset.friendlyName || targetId
+    ctx.models.busyMessage = `Auto-tuning ${friendly} for RX 9060 XT...`
+    notify(`Running native rad-autotune on ${friendly}...`)
+    runRadAutotune(
+      preset.radPath,
+      {
+        targetCtx: ctx.userConfig.ctxOverride ?? 65536,
+        fleetYaml: PATHS.fleetYaml,
+        apply: true,
+      },
+      (line) => {
+        ctx.models.busyMessage = line
+        hooks?.redraw?.()
+      },
+      (res) => {
+        ctx.models.busyMessage = ""
+        refreshLibrary()
+        void triggerTelemetryRefresh()
+        if (res.ok) {
+          notify(`Auto-tuned & added ${friendly} to Fleet!`)
+        } else {
+          notify(`Auto-tune failed (exit ${res.code})`)
+        }
+      },
+    )
+  }
+
+  const unloadResidentFleetModel = () => {
+    if (!ctx.telemetry.fleet) {
+      notify("Unload is only used in Fleet mode (use [x] to stop a single-model server).")
+      return
+    }
+    const resident = ctx.telemetry.fleet.models.find((m) => {
+      const s = m.state.toLowerCase()
+      return s === "resident" || s === "open"
+    })
+    if (!resident) {
+      notify("All Fleet models are already unloaded (0 GB standby).")
+      return
+    }
+    ctx.models.busyMessage = `Unloading ${resident.id} to standby...`
+    notify(`Unloading ${resident.id}...`)
+    void manageFleetModel(ctx.userConfig, ctx.telemetry, resident.id, "unload").then((res) => {
+      ctx.models.busyMessage = ""
+      void triggerTelemetryRefresh()
+      notify(res.ok ? `Unloaded ${resident.id} cleanly` : `Unload failed: ${res.message}`)
+    })
+  }
+
   const startModelById = (targetId: string) => {
     const preset = ctx.models.presets.find((p) => p.id === targetId)
     const friendly = preset?.friendlyName ?? targetId
+
+    if (ctx.telemetry.fleet) {
+      const fm = preset ? matchFleetEntry(preset, ctx.telemetry) : undefined
+      if (fm) {
+        const state = fm.state.toLowerCase()
+        if (state === "resident" || state === "open") {
+          ctx.screen = "chat"
+          notify(`Chatting with ${friendly}`)
+          hooks?.redraw?.()
+          return
+        }
+        if (state === "loading") {
+          notify(`${friendly} is still loading into VRAM...`)
+          return
+        }
+        ctx.models.busyMessage = `Warming ${friendly} in Fleet...`
+        notify(`Warming ${friendly} into VRAM...`)
+        void manageFleetModel(ctx.userConfig, ctx.telemetry, fm.id, "load").then((res) => {
+          ctx.models.busyMessage = res.ok ? "" : `Warm failed: ${res.message}`
+          void triggerTelemetryRefresh()
+          notify(res.ok ? `${friendly} is live in Fleet!` : `Could not warm ${friendly}: ${res.message}`)
+        })
+        return
+      }
+      if (preset?.radPath) {
+        autotuneModelById(targetId)
+        return
+      }
+      notify("Select any .rad model to wake or auto-tune into Fleet.")
+      return
+    }
+
     if (ctx.telemetry.serverRunning) {
       const same =
         preset &&
@@ -215,10 +307,13 @@ export function createRadTuiApp(
       (code) => {
         ctx.models.busyMessage = code === 0 ? "" : `Could not start (${code})`
         if (code === 0) {
-          notify(`${friendly} is ready!`)
           if (ctx.models.returnToNetworkAfterStart) {
             ctx.models.returnToNetworkAfterStart = false
             ctx.screen = "network"
+          } else if (targetId === "fleet") {
+            notify("Fleet daemon ready! Pick any model below to warm & use it.")
+          } else {
+            notify(`${friendly} is ready!`)
           }
         }
         void triggerTelemetryRefresh()
@@ -322,13 +417,16 @@ export function createRadTuiApp(
       case "home":
         return "↑/↓ Move  ·  Enter Open  ·  ? Guide  ·  q Quit"
       case "models":
+        if (ctx.models.filterActive) return "Type filter text  ·  Enter Apply  ·  Esc Done"
         return ctx.models.advancedOpen
-          ? "b Network  ·  c Context  ·  k KV  ·  x Stop  ·  Esc Close"
-          : "↑/↓ Pick Model  ·  Enter Start / Stop  ·  a Advanced  ·  Esc Home"
+          ? "b Network  ·  c Context  ·  k KV  ·  t AutoTune  ·  r Rescan  ·  u Unload  ·  x Stop  ·  Esc Close"
+          : ctx.telemetry.fleet
+            ? "↑/↓ Pick  ·  Enter Wake/Chat  ·  u Unload  ·  t AutoTune  ·  / Filter  ·  r Rescan  ·  a Adv  ·  Esc Home"
+            : "↑/↓ Pick  ·  Enter Start/Stop  ·  / Filter  ·  r Rescan  ·  a Advanced  ·  Esc Home"
       case "chat":
         return "Enter Send  ·  Ctrl+G Visual Cards  ·  Esc Home"
       case "download":
-        if (ctx.download.step === 1) return "↑/↓ Pick Repo  ·  / Type org/repo or Search  ·  Enter Inspect  ·  Esc Home"
+        if (ctx.download.step === 1) return "1-3 Feeds  ·  / Search HF or org/repo  ·  r Refresh  ·  Enter Inspect  ·  Esc Home"
         if (ctx.download.step === 2) return "Enter Start  ·  a Auto-Convert  ·  r Recipe  ·  c Ctx  ·  Esc Back"
         return ctx.download.running ? "Downloading / Converting...  ·  Esc Cancel" : "↑/↓ Scroll Log  ·  Esc Back"
       case "convert":
@@ -396,6 +494,13 @@ export function createRadTuiApp(
               return
             }
             if (action === "logs") refreshLogsState(ctx.logs)
+            if (action === "models" || action === "convert") {
+              if (!hooks?.headless) refreshLibrary()
+              ctx.models.filterActive = false
+            }
+            if (action === "download" && !hooks?.headless && !ctx.download.feedLoaded && !ctx.download.searching) {
+              void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
+            }
             if (
               action === "models" ||
               action === "chat" ||
@@ -434,10 +539,6 @@ export function createRadTuiApp(
         case "chat":
           renderChatView(frame, bodyRect, ctx.chat, ctx.telemetry, ctx.userConfig, () => hooks?.redraw?.())
           break
-        case "download":
-        if (ctx.download.step === 1) return "↑/↓ Pick Repo  ·  / Type org/repo or Search  ·  Enter Inspect  ·  Esc Home"
-        if (ctx.download.step === 2) return "Enter Start  ·  a Auto-Convert  ·  r Recipe  ·  c Ctx  ·  Esc Back"
-        return ctx.download.running ? "Downloading / Converting...  ·  Esc Cancel" : "↑/↓ Scroll Log  ·  Esc Back"
       case "convert":
           renderConvertView(
             frame,
@@ -466,6 +567,8 @@ export function createRadTuiApp(
                 const label =
                   choice === "localhost" ? "This computer only" : choice === "tailnet" ? "Tailscale tailnet" : "Home LAN"
                 if (!ctx.telemetry.serverRunning) {
+                  if (!hooks?.headless) refreshLibrary()
+                  ctx.models.filterActive = false
                   ctx.models.returnToNetworkAfterStart = choice !== "localhost"
                   ctx.screen = "models"
                   notify(`${label} saved — press Enter on a model to start serving!`)
@@ -557,6 +660,10 @@ export function createRadTuiApp(
     }
 
     if (key.name === "escape") {
+      if (ctx.screen === "models" && ctx.models.filterActive) {
+        ctx.models.filterActive = false
+        return true
+      }
       if (ctx.screen === "models" && ctx.models.advancedOpen) {
         ctx.models.advancedOpen = false
         return true
@@ -629,7 +736,25 @@ export function createRadTuiApp(
       return true
     }
 
-    if (ctx.screen === "models") {
+    if (ctx.screen === "models" && !ctx.models.filterActive) {
+      if (ch === "/") {
+        ctx.models.filterActive = true
+        return true
+      }
+      if (ch === "r") {
+        refreshLibrary()
+        void triggerTelemetryRefresh()
+        notify(`Rescanned PC & SSDs (${ctx.models.presets.length} entries)`)
+        return true
+      }
+      if (ch === "u") {
+        unloadResidentFleetModel()
+        return true
+      }
+      if (ch === "t") {
+        autotuneModelById(ctx.models.selectedId)
+        return true
+      }
       if (ch === "a") {
         ctx.models.advancedOpen = !ctx.models.advancedOpen
         return true
@@ -680,9 +805,27 @@ export function createRadTuiApp(
     }
 
     if (ctx.screen === "download") {
-      if (ctx.download.step === 1 && (ch === "/" || ch === "i") && !ctx.download.inputActive) {
-        ctx.download.inputActive = true
-        return true
+      if (ctx.download.step === 1 && !ctx.download.inputActive) {
+        if (ch === "/" || ch === "i") {
+          ctx.download.inputActive = true
+          return true
+        }
+        if (ch === "1") {
+          void loadDynamicFeed(ctx.download, "radiance", () => hooks?.redraw?.())
+          return true
+        }
+        if (ch === "2") {
+          void loadDynamicFeed(ctx.download, "gguf", () => hooks?.redraw?.())
+          return true
+        }
+        if (ch === "3") {
+          void loadDynamicFeed(ctx.download, "trending", () => hooks?.redraw?.())
+          return true
+        }
+        if (ch === "r") {
+          void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
+          return true
+        }
       }
       if (ctx.download.step === 2 && !ctx.download.running) {
         if (ch === "a" && ctx.download.inspection?.needsConvert) {
@@ -706,6 +849,7 @@ export function createRadTuiApp(
         if ((ch === "d" || key.name === "enter") && ctx.download.plan) {
           startHfDownload(ctx.download, ctx.userConfig, () => hooks?.redraw?.(), (radPath) => {
             refreshLibrary()
+            void triggerTelemetryRefresh()
             notify(`Ready to serve: ${radPath}`)
           })
           return true

@@ -40,6 +40,8 @@ radtui guide                  # Printable plain-English daily cheat sheet
 | `radtui download <repo>` | Pull via `hf` CLI and auto-convert non-`.rad` weights to `.rad` (`--dry-run` supported) |
 | `radtui stop [--force]` | Cleanly stop Radiance and free GPU VRAM |
 | `radtui status [--json]` | Show PID, model, VRAM, live `/stats`, Fleet state, Tailscale HTTPS, and URLs |
+| `radtui models [--json]` | Scan PC & mounted SSDs dynamically for `.rad` containers and convertible models |
+| `radtui autotune <model.rad> [--apply]` | Run native `rad-autotune` (`--tune-kernels` for `rad-tune --cold-vram`) and update `fleet.yaml` |
 | `radtui fleet [status\|warm\|unload\|reload]` | Manage multi-model Fleet (`on-demand` model load/unload & hot YAML reload) |
 | `radtui https [enable\|disable\|status]` | Toggle Tailscale Serve HTTPS proxy on `:8443 -> 127.0.0.1:8098` (keeps `:443` untouched) |
 | `radtui watch [--once]` | Stream live GPU VRAM, `/stats` queue/stall alerts, and log tail in terminal |

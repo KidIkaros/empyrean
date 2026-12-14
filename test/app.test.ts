@@ -9,6 +9,7 @@ import { buildDownloadPlan, buildHfDownloadArgs, classifyRepoFiles } from "../sr
 import { createAppContext, createRadTuiApp } from "../src/index.ts"
 import { applyInspectionResult } from "../src/views/download.ts"
 import { filterLogLines } from "../src/views/logs.ts"
+import { getVisiblePresets } from "../src/views/models.ts"
 import {
   buildConvertArgs,
   buildEndpointInfo,
@@ -22,6 +23,7 @@ import {
   getLocalProbeHost,
   needsMediumReasoning,
   parseFleetStatus,
+  parseFleetYamlModels,
   parseRadianceStats,
   parseTailscaleServeHttpsUrl,
   runDoctorChecks,
@@ -645,4 +647,79 @@ test("parseRadianceStats detects stalls/evictions, generateSystemdUnit renders c
   app.settle()
   assert.equal(ctx.logs.logFilter, "requests")
   assert.ok(app.screen().join("\n").includes("[Filter: Requests]"))
+})
+
+test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed rendering, and CLI parity work cleanly", () => {
+  const fleetYaml = parseFleetYamlModels(PATHS.fleetYaml)
+  assert.ok(fleetYaml.length >= 4)
+  assert.ok(fleetYaml.some((e) => e.id === "qwen3.8-27b-iq3r-s-v4" && e.aliases.includes("qwen38")))
+
+  const ctx = createAppContext()
+  ctx.telemetry.serverRunning = true
+  ctx.telemetry.apiReady = true
+  ctx.telemetry.serverTarget = "fleet"
+  ctx.telemetry.loadedModelId = "qwen3.8-27b-iq3r-s-v4"
+  ctx.telemetry.fleet = {
+    version: "2.9.0",
+    uptimeS: 42,
+    models: [
+      { id: "qwen3.8-27b-iq3r-s-v4", state: "resident", inFlight: 0, waiting: 0, aliases: ["default", "qwen38"], placement: "vram" },
+      { id: "gemma4-e4b-w4a8", state: "cold", inFlight: 0, waiting: 0, aliases: ["fast", "gemma4"], placement: "vram" },
+    ],
+  }
+
+  // Model filter narrows dynamically while omitting redundant "fleet" meta-entry
+  const visibleAll = getVisiblePresets(ctx.models, ctx.telemetry)
+  assert.equal(visibleAll.some((p) => p.id === "fleet"), false)
+  ctx.models.filterQuery = "gemma4"
+  const filtered = getVisiblePresets(ctx.models, ctx.telemetry)
+  assert.ok(filtered.some((p) => p.id === "gemma4"))
+  assert.equal(filtered.some((p) => p.id === "qwen38"), false)
+  ctx.models.filterQuery = ""
+
+  const app = createTestApp({
+    columns: 100,
+    rows: 30,
+    ...createRadTuiApp(ctx, { headless: true }),
+  })
+  app.settle()
+  const homeScreen = app.screen().join("\n")
+  assert.ok(homeScreen.includes("Pick / Switch Fleet Model"), `Expected Fleet picker in Home:\n${homeScreen}`)
+
+  // Home -> Enter opens Fleet Model Switcher (item 0 = Pick / Switch Fleet Model)
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.screen, "models")
+  const modelsScreen = app.screen().join("\n")
+  assert.ok(modelsScreen.includes("Fleet Models"), `Expected Fleet Models title:\n${modelsScreen}`)
+  assert.ok(modelsScreen.includes("[LIVE]"), `Expected [LIVE] badge:\n${modelsScreen}`)
+  assert.ok(modelsScreen.includes("[STANDBY]"), `Expected [STANDBY] badge:\n${modelsScreen}`)
+  assert.ok(!modelsScreen.includes("Another model is already running"))
+
+  // Enter on resident Qwen 3.8 opens Chat directly instead of blocking
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.screen, "chat")
+
+  // Live HF feed rendering & help text parity (Esc Home -> Down x3 Download -> Enter)
+  ctx.download.feedLoaded = true
+  ctx.download.feedTab = "gguf"
+  ctx.download.feedItems = [
+    { id: "org/example-gguf-model", likes: 42, downloads: 1200, isRadiance: false, tags: ["gguf"], formatHint: "gguf" },
+  ]
+  app.press("escape")
+  app.settle()
+  app.press("down")
+  app.press("down")
+  app.press("down")
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.screen, "download")
+  const dlScreen = app.screen().join("\n")
+  assert.ok(dlScreen.includes("[GGUF->RAD]"), `Expected [GGUF->RAD] in:\n${dlScreen}`)
+  assert.ok(dlScreen.includes("org/example-gguf-model"))
+
+  assert.ok(formatHelpText().includes("radtui models"))
+  assert.ok(formatHelpText().includes("radtui autotune"))
+  assert.ok(formatGuideText().includes("radtui autotune"))
 })
