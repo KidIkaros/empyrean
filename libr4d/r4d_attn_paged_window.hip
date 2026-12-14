@@ -60,6 +60,7 @@
 #include "r4d_launch.h"
 #include "r4d_chain.h"
 #include "rad_plugin.h"
+#include "r4d_common.h"
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32
 #error "this attention is written for wave32 (RDNA): build without -mwavefrontsize64"
@@ -1213,6 +1214,230 @@ __global__ __launch_bounds__(kThreads) void r4dchain_merge_window(AttnArgs A) {
     r4d_chain_done();
 }
 
+__device__ __forceinline__ void win_lds_barrier() {
+#ifdef __GFX12__
+    lds_barrier();
+#else
+    __syncthreads();
+#endif
+}
+
+/* Zero-idle-wave 16-WGP decode path (q_len == 1, 2 <= GQA <= 8): each wave owns 1 active query
+ * head (RW = 1), eliminating the 6 idle waves/workgroup, 4x register pressure, and RW LDS
+ * re-reads in attn_body while writing identical split partials for merge_kernel. */
+template <int HD, int GQA, int KV8>
+__device__ __forceinline__ void attn_decode1_body(AttnArgs A) {
+    constexpr int R = RowsG<HD, GQA>::R, BK = Geo<HD>::BK;
+    constexpr int DWAVES = GQA, DTHREADS = DWAVES * 32;
+    constexpr int EL = HD < 128 ? 2 : 4;
+    constexpr int NC = HD / (32 * EL);
+    constexpr int ESZ = KV8 ? 1 : 2;
+    constexpr int TAIL = KV8 == 2 ? 4 : 0;
+    constexpr int KEY_BYTES = 2 * HD * ESZ + TAIL;
+    constexpr int TILE_U4 = BK * KEY_BYTES / 16;
+    constexpr int NPT = (TILE_U4 + DTHREADS - 1) / DTHREADS;
+    constexpr int BLK_U4 = 16 * KEY_BYTES / 16;
+    constexpr int NB = BK / 16;
+    constexpr bool EXACT = (TAIL == 0) && (TILE_U4 % DTHREADS == 0) && (BLK_U4 % DTHREADS == 0);
+    static_assert(DWAVES <= kWaves && R % GQA == 0, "decode1 assumes 1 wave per GQA head");
+
+    __shared__ uint4 s_kv[NPT * DTHREADS];
+
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int tile = (int)blockIdx.x, kh = (int)blockIdx.y, z = (int)blockIdx.z;
+
+    int s = tile, tok0 = tile, qlen = 1;
+    if (A.cu) {
+        s = 0;
+        tok0 = A.cu[0];
+        qlen = A.cu[1] - tok0;
+    }
+    const int ctx = (s >= 0 && s < A.n_seq) ? A.seqused[s] : 0;
+    if (A.n_split > 1 && kh == 0 && z == 0 && tid == 0) {
+        A.tinfo[2 * tile] = tok0;
+        A.tinfo[2 * tile + 1] = qlen > 0 ? 1 : 0;
+    }
+    if (s < 0 || s >= A.n_seq || qlen <= 0) return;
+
+    const int pos = ctx - qlen;
+    const int causal = A.causal, window = A.window;
+    int hi = causal ? (pos + 1) : ctx;
+    if (!causal && window > 0 && !A.shared_window && !A.ahead) hi = imin(hi, pos + window);
+    hi = imin(imin(hi, ctx), A.max_blocks * 16);
+    const int lo = window > 0 ? imax(0, pos - window + 1) : 0;
+    const int lo_a = lo & ~(BK - 1);
+    const int nkt = hi > lo_a ? (hi - lo_a + BK - 1) / BK : 0;
+    const int per = (nkt + A.n_split - 1) / A.n_split;
+    const int kt_lo = imin(nkt, z * per), kt_hi = imin(nkt, kt_lo + per);
+
+    const float kds = A.kdes ? A.kdes[(long long)s * A.kv_heads + kh] : 1.0f;
+    const float vds = A.vdes ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f;
+
+    float qf[NC][EL], o[NC][EL], m = -__builtin_inff(), l = 0.0f;
+    const uint16_t* qp = A.q + (long long)tok0 * A.q_rs + (long long)(kh * GQA + wave) * A.q_hs;
+    const float qs = A.qscale * kds;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float f[EL];
+        if constexpr (EL == 2) bf16x2(*(const unsigned*)(qp + lane * 2), f);
+        else                   bf16x4(*(const uint2*)(qp + c * 128 + lane * 4), f);
+#pragma unroll
+        for (int e = 0; e < EL; ++e) { qf[c][e] = f[e] * qs; o[c][e] = 0.0f; }
+    }
+
+    uint4 pre[NPT];
+    bool pre_ok[NB];
+    auto fetch = [&](int kt) __attribute__((always_inline)) {
+        const int k0 = lo_a + kt * BK;
+        const unsigned char* src[NB];
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const int lb = (k0 >> 4) + b;
+            int blk = -1;
+            if (lb < A.max_blocks && (lb << 4) < hi) blk = A.bt[(long long)s * A.bt_rs + lb];
+            pre_ok[b] = blk >= 0;
+            src[b] = A.kv + ((long long)(blk >= 0 ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
+        }
+#pragma unroll
+        for (int i = 0; i < NPT; ++i) {
+            if constexpr (EXACT) {
+                const int b = (i * DTHREADS) / BLK_U4;
+                const int off = tid + i * DTHREADS - b * BLK_U4;
+                if (pre_ok[b]) pre[i] = ((const uint4*)src[b])[off];
+                else           pre[i] = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                const int gi = tid + i * DTHREADS;
+                const int b = (NB > 1 && gi >= BLK_U4) ? 1 : 0;
+                const int off = gi - b * BLK_U4;
+                pre[i] = make_uint4(0u, 0u, 0u, 0u);
+                if (gi < TILE_U4 && pre_ok[b]) pre[i] = ((const uint4*)src[b])[off];
+            }
+        }
+    };
+
+    const unsigned char* sb = (const unsigned char*)s_kv;
+    if (kt_lo < kt_hi) fetch(kt_lo);
+    for (int kt = kt_lo; kt < kt_hi; ++kt) {
+        win_lds_barrier();
+#pragma unroll
+        for (int i = 0; i < NPT; ++i) s_kv[tid + i * DTHREADS] = pre[i];
+        const bool ok0 = pre_ok[0], ok1 = pre_ok[NB - 1];
+        win_lds_barrier();
+        const int k0 = lo_a + kt * BK;
+        if (kt + 1 < kt_hi) fetch(kt + 1);
+
+        const int jl = lane & (BK - 1);
+        const int kk = k0 + jl;
+        const bool kok = (jl < 16 ? ok0 : ok1) && kk >= lo && kk < hi;
+
+        float sc[BK];
+#pragma unroll
+        for (int j = 0; j < BK; ++j) {
+            const unsigned char* row = sb + j * KEY_BYTES;
+            float acc = 0.0f;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float k[EL];
+                if constexpr (EL == 2) lds2<KV8>(row, lane * 2, k);
+                else                   lds4<KV8>(row, c * 128 + lane * 4, k);
+#pragma unroll
+                for (int e = 0; e < EL; ++e) acc = __builtin_fmaf(qf[c][e], k[e], acc);
+            }
+            if constexpr (KV8 == 2) acc *= f16_at(row + 2 * HD);
+            sc[j] = acc;
+        }
+        if constexpr (BK == 32) {
+            reduce_scatter<16, BK>(sc, lane);
+        } else {
+#pragma unroll
+            for (int j = 0; j < BK; ++j) sc[j] += shfl_xor(sc[j], 16);
+            reduce_scatter<8, BK>(sc, lane);
+        }
+        bool vis = kok && (causal ? kk <= pos : true);
+        if (window > 0)
+            vis = vis && (pos - kk < window) && (causal || A.ahead || kk - pos < window);
+        const float sv = vis ? sc[0] : -__builtin_inff();
+        const float mn = __builtin_fmaxf(m, wave_max(sv));
+        if (mn == -__builtin_inff()) continue;
+        const float corr = r4d_win::ex2(m - mn);
+        const float p = vis ? r4d_win::ex2(sv - mn) : 0.0f;
+        l = l * corr + wave_sum((BK == 16 && lane >= 16) ? 0.0f : p);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+#pragma unroll
+            for (int e = 0; e < EL; ++e) o[c][e] *= corr;
+#pragma unroll
+        for (int j = 0; j < BK; ++j) {
+            const float pj = readlane(p, j);
+            if (pj != 0.0f) {
+                const unsigned char* row = sb + j * KEY_BYTES;
+                const float pv = KV8 == 2 ? pj * f16_at(row + 2 * HD + 2) : pj;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    float v[EL];
+                    if constexpr (EL == 2) lds2<KV8>(row, HD + lane * 2, v);
+                    else                   lds4<KV8>(row, HD + c * 128 + lane * 4, v);
+#pragma unroll
+                    for (int e = 0; e < EL; ++e) o[c][e] = __builtin_fmaf(pv, v[e], o[c][e]);
+                }
+            }
+        }
+        m = mn;
+    }
+
+    if (A.n_split == 1) {
+        if (A.sinks && m != -__builtin_inff()) {
+            const float s2 = A.sinks[kh * GQA + wave] * 1.4426950408889634f;
+            if (s2 > m) {
+                const float corr = r4d_win::ex2(m - s2);
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+#pragma unroll
+                    for (int e = 0; e < EL; ++e) o[c][e] *= corr;
+                l = l * corr + 1.0f;
+                m = s2;
+            } else {
+                l += r4d_win::ex2(s2 - m);
+            }
+        }
+        const float inv = l > 0.0f ? vds / l : 0.0f;
+        uint16_t* op = A.out + (long long)tok0 * A.o_rs + (long long)(kh * GQA + wave) * A.o_hs;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if constexpr (EL == 2)
+                *(unsigned*)(op + lane * 2) = pack2(o[c][0] * inv, o[c][1] * inv);
+            else
+                *(uint2*)(op + c * 128 + lane * 4) =
+                    make_uint2(pack2(o[c][0] * inv, o[c][1] * inv),
+                               pack2(o[c][2] * inv, o[c][3] * inv));
+        }
+    } else {
+        const long long slot = (((long long)tile * A.kv_heads + kh) * A.n_split + z) * R + wave;
+        float* pp = A.part + slot * (HD + 4);
+        if (lane == 0) { pp[HD] = m; pp[HD + 1] = l; }
+        if (m == -__builtin_inff()) return;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if constexpr (EL == 2)
+                *(float2*)(pp + lane * 2) = make_float2(o[c][0] * vds, o[c][1] * vds);
+            else
+                *(float4*)(pp + c * 128 + lane * 4) =
+                    make_float4(o[c][0] * vds, o[c][1] * vds, o[c][2] * vds, o[c][3] * vds);
+        }
+    }
+}
+
+template <int HD, int GQA, int KV8>
+__global__ __launch_bounds__(GQA * 32) void attn_decode1_kernel(AttnArgs A) {
+    attn_decode1_body<HD, GQA, KV8>(A);
+}
+template <int HD, int GQA, int KV8>
+__global__ __launch_bounds__(GQA * 32) void r4dchain_attn_decode1(AttnArgs A) {
+    r4d_chain_wait_vec();
+    attn_decode1_body<HD, GQA, KV8>(A);
+    r4d_chain_done();
+}
+
 template <int HD, int GQA, int KV8, bool TREE = false, bool SHARED = false, bool FWD = false>
 static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     constexpr int R = RowsG<HD, GQA>::R, BK = Geo<HD>::BK, BQ = R / GQA, ESZ = KV8 ? 1 : 2;
@@ -1369,6 +1594,8 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     }
 
     /* Split-KV only when (tile, kv head) pairs are too few to fill the GPU */
+    const bool is_decode1 = !TREE && (GQA >= 2 && GQA <= kWaves) && r4d_is_wgp16() &&
+                            ((!cu && qlen_u == 1) || (n_seq == 1 && rows == 1));
     int64_t ns = 1;
     const int64_t pairs = nt * kvh;
     if (pairs < kTinfoMax) {
@@ -1413,12 +1640,31 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     /* The chained forms where the row resolved with `chain` (launches chain), at decode heights
      * only: the 31B's full layers at a verify. */
     const bool chain = rad_args_geti_or(a, "chain", 0) != 0 && rows <= 64;
-    if (chain)
-        R4D_KLAUNCH(R4D_KNAME(r4dchain_attn_window<HD, GQA, KV8, TREE>),
-                   dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
-    else
-        R4D_KLAUNCH(R4D_KNAME(attn_kernel<HD, GQA, KV8, TREE>),
-                   dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+    if constexpr (!TREE && GQA >= 2 && GQA <= kWaves) {
+        if (is_decode1) {
+            constexpr int DTHREADS = GQA * 32;
+            if (chain)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_attn_decode1<HD, GQA, KV8>),
+                           dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(DTHREADS), s, A);
+            else
+                R4D_KLAUNCH(R4D_KNAME(attn_decode1_kernel<HD, GQA, KV8>),
+                           dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(DTHREADS), s, A);
+        } else {
+            if (chain)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_attn_window<HD, GQA, KV8, TREE>),
+                           dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+            else
+                R4D_KLAUNCH(R4D_KNAME(attn_kernel<HD, GQA, KV8, TREE>),
+                           dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+        }
+    } else {
+        if (chain)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_attn_window<HD, GQA, KV8, TREE>),
+                       dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+        else
+            R4D_KLAUNCH(R4D_KNAME(attn_kernel<HD, GQA, KV8, TREE>),
+                       dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+    }
     if (ns > 1) {
         if (chain)
             R4D_KLAUNCH(R4D_KNAME(r4dchain_merge_window<HD, GQA>), dim3((unsigned)nt, (unsigned)kvh),

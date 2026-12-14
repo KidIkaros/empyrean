@@ -1639,6 +1639,97 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
     ok(nm, nbadc > 0, fmt("corrupted ref must fail: max_err=%.5g bad=%d", nmax, nbadc));
 }
 
+static void attn_sink_numeric_case(const Plugin& pl, const char* name, int64_t head_dim, int64_t gqa,
+                                   int64_t q_len, const char* kv_dtype, int window, int64_t ctx) {
+    if (!sel(name)) return;
+    FIND_ROW_OR_RETURN(r, pl, name);
+    const int64_t seqs = 1, kv_heads = 8, bs = 16;
+    const int64_t q_heads = kv_heads * gqa;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+    const int64_t total_q = seqs * q_len;
+    const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
+    const int kvq = kvq_of(kv_dtype);
+    const int ew = kv_is_fp8 ? 1 : 2;
+    const int64_t rowe = kvq_row_bytes(head_dim, kvq);
+    const uint32_t kvdt = kvq == 3 ? RAD_I8 : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const float scale = 1.0f / std::sqrt((float)head_dim);
+
+    std::vector<uint16_t> qh((size_t)total_q * q_heads * head_dim);
+    for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16(i + 17);
+    const int64_t nelem = max_blocks * kv_heads * bs * rowe;
+    std::vector<uint8_t> kv((size_t)nelem * ew);
+    for (int64_t e = 0; e < nelem; ++e) {
+        const size_t bo = (size_t)e * ew;
+        if (kv_is_fp8) kv[bo] = st_rand_e4m3(e + 31);
+        else { const uint16_t h = st_rand_bf16(e + 31); kv[bo] = (uint8_t)h; kv[bo + 1] = (uint8_t)(h >> 8); }
+    }
+    if (kvq != 0) kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+    const std::vector<int32_t> bt = iota_i32(max_blocks);
+    std::vector<float> sinks((size_t)q_heads);
+    for (int64_t h = 0; h < q_heads; ++h) sinks[h] = -1.5f + 0.1f * (float)(h % 13);
+
+    void* d_q = dput(qh), *d_kv = dput(kv), *d_out = dalloc((size_t)total_q * q_heads * head_dim * 2);
+    std::vector<RadTensor> ts = { T(d_q,   RAD_BF16, { total_q, q_heads, head_dim }),
+        T(d_kv,  kvdt,     { max_blocks, kv_heads, bs, rowe }), TI32({ seqs, max_blocks }, bt),
+        TI32({ seqs }, rep_i32(seqs, (int32_t)ctx)), TF32({ seqs, kv_heads }, 1.0f),
+        TF32({ seqs, kv_heads }, 1.0f), T(nullptr, RAD_I32,  { seqs + 1 }),
+        TF32({ q_heads }, 0.0f), T(d_out, RAD_BF16, { total_q, q_heads, head_dim }) };
+    dput_into(ts[7].data, sinks);
+    absent(ts[6]);
+    std::vector<RadParam> ps = { PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa),
+        PI("block_size", bs), PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"),
+        PS("kv_dtype", kv_dtype) };
+    run_case(r, ts, ps);
+    auto oh = dget<uint16_t>(d_out, (size_t)total_q * q_heads * head_dim);
+
+    /* Compare against exact oracle including per-head log-domain sink. */
+    float max_err = 0.0f; int nbad = 0;
+    const float abs_tol = 1e-3f, rel_tol = 2e-2f;
+    for (int64_t h = 0; h < q_heads; ++h) {
+        const int64_t kh = h / gqa;
+        const int64_t pos = ctx - 1;
+        const int64_t so = rowe;
+        const int64_t sb = kv_heads * bs * so, sh = bs * so;
+        auto f16at = [](const uint8_t* p) {
+            uint16_t b; std::memcpy(&b, p, 2); return (float)__builtin_bit_cast(_Float16, b);
+        };
+        float mx = sinks[h];
+        for (int64_t j = 0; j < ctx; ++j) {
+            if (window > 0 && (pos - j) >= window) continue;
+            int blk = bt[j / bs];
+            const uint8_t* row = kv.data() + blk * sb + kh * sh + (j % bs) * so;
+            float dot = 0.0f;
+            for (int64_t d = 0; d < head_dim; ++d) dot += h_bf16(qh[h * head_dim + d]) * ((float)(int8_t)row[d] * f16at(row + 2 * head_dim));
+            dot *= scale;
+            if (dot > mx) mx = dot;
+        }
+        float sum = std::exp(sinks[h] - mx);
+        std::vector<float> acc((size_t)head_dim, 0.0f);
+        for (int64_t j = 0; j < ctx; ++j) {
+            if (window > 0 && (pos - j) >= window) continue;
+            int blk = bt[j / bs];
+            const uint8_t* row = kv.data() + blk * sb + kh * sh + (j % bs) * so;
+            float dot = 0.0f;
+            for (int64_t d = 0; d < head_dim; ++d) dot += h_bf16(qh[h * head_dim + d]) * ((float)(int8_t)row[d] * f16at(row + 2 * head_dim));
+            const float w = std::exp(dot * scale - mx);
+            sum += w;
+            const float vs = f16at(row + 2 * head_dim + 2);
+            for (int64_t d = 0; d < head_dim; ++d) acc[d] += w * ((float)(int8_t)row[head_dim + d] * vs);
+        }
+        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        for (int64_t d = 0; d < head_dim; ++d) {
+            const float refv = acc[d] * inv;
+            const float got = h_bf16(oh[h * head_dim + d]);
+            const float diff = std::fabs(got - refv);
+            if (diff > abs_tol + rel_tol * std::fabs(refv)) ++nbad;
+            if (diff > max_err) max_err = diff;
+        }
+    }
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s win=%d ctx=%lld numeric", name, window, (long long)ctx);
+    ok(nm, nbad == 0, fmt("max_err=%.5g bad=%d/%lld", max_err, nbad, (long long)(total_q * q_heads * head_dim)));
+}
+
 /* The tree verify's parents the cases below share: a main path of eight rows and four branches off
  * it, one of them off another branch; 16 rows, five leaves, every root path eight rows or fewer. */
 static const int32_t kTreeParents16[16] = { -1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 1, 2, 11, 12, 3, 9 };
@@ -37386,6 +37477,10 @@ static void device_phase(const Plugin& pl) {
             attn_slice_case(pl, "attn_qrow_h512_gqa8_i8kv", 512, 8, 1, 2048, 1024, ctx, 0);
             attn_slice_case(pl, "attn_window_h512_gqa8_i8kv", 512, 8, 1, 2048, 1024, ctx, 0);
         }
+        attn_sink_numeric_case(pl, "attn_window_sink_h64_gqa8_i8kv", 64, 8, 1, "i8", 0, 256);
+        attn_sink_numeric_case(pl, "attn_window_sink_h64_gqa8_i8kv", 64, 8, 1, "i8", 128, 256);
+        attn_sink_numeric_case(pl, "attn_window_sink_h64_gqa8_i8kv", 64, 8, 1, "i8", 0, 2048);
+        attn_sink_numeric_case(pl, "attn_window_sink_h64_gqa8_i8kv", 64, 8, 1, "i8", 128, 4096);
         static const AttnNum kNum[] = {
             { "attn_prefill_h256_gqa6_i8", 256, 6, 32, "i8", 0, 256 },
             { "attn_decode_h256_gqa6_i8", 256, 6, 1, "i8", 0, 256 },

@@ -374,3 +374,24 @@ __host__ __device__ __forceinline__ uint32_t r4d_cliff_rows(uint32_t rows, uint3
     }
     return rows;
 }
+
+// Return the current HIP device's WGP/multiprocessor count (16 on gfx1200 RX 9060 XT, 32 on
+// gfx1201 R9700), cached per device. Defaults to 32 if queried before device init.
+inline int r4d_wgp_count() {
+    static int cache[64];
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return 32;
+    int v = cache[dev];
+    if (v <= 0) {
+        int attr = 0;
+        if (hipDeviceGetAttribute(&attr, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+            attr > 0) {
+            v = attr;
+            cache[dev] = v;
+        } else {
+            v = 32;
+        }
+    }
+    return v;
+}
+inline bool r4d_is_wgp16() { return r4d_wgp_count() <= 16; }
