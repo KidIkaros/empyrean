@@ -33,6 +33,7 @@ import {
   filterMatchingRecipes,
   generateSystemdUnit,
   getLocalProbeHost,
+  formatShortVallumPin,
   needsMediumReasoning,
   parseFleetStatus,
   parseFleetYamlModels,
@@ -1027,7 +1028,7 @@ test("auto-tuning lifts fit score, cuts VRAM via QSA/KV/vision offload, and togg
   assert.ok(tunedEntry.score > rawEntry.score)
   assert.equal(rawEntry.appliedTechniques.length, 0)
 
-  const ctx = createAppContext(DEFAULT_USER_CONFIG)
+  const ctx = createAppContext()
   ctx.telemetry = {
     ...ctx.telemetry,
     vramTotalBytes: 15.92 * 1024 ** 3,
@@ -1049,5 +1050,169 @@ test("auto-tuning lifts fit score, cuts VRAM via QSA/KV/vision offload, and togg
   app.press("a")
   app.settle()
   assert.equal(ctx.hub.tunedMode, false)
-  assert.ok(app.screen().join("\n").includes("Tune:RAW"))
+  const rawScreen = app.screen().join("\n")
+  assert.ok(rawScreen.includes("Tune:RAW"))
+  // Inspector should still display true tuned target mode/fit in RAW mode
+  assert.ok(rawScreen.includes("-> Tuned:"))
+})
+
+test("dogfood regressions: modals, stopped chat nav, HF hub hints, fit normalization, preset slugs, and 80x24 layout", () => {
+  // 1. Slug IDs in discoverPresets (no raw filesystem path IDs)
+  const presets = discoverPresets()
+  for (const p of presets) {
+    assert.ok(!p.id.startsWith("/"), `preset id should be slug, got ${p.id}`)
+  }
+
+  // 2. Short Vallum pin helper compacts 6.5KB pins cleanly
+  const longPin = `vallum1:0007:${"a1b2c3d4".repeat(400)}`
+  const shortPin = formatShortVallumPin(longPin)
+  assert.ok(shortPin.includes("...") && shortPin.length < 70)
+
+  // 3. fit normalization, HF->BF16, LFM-3 params, and allowMmapPaged MoE
+  const hw = { ...detectHardwareProfile(), vramTotalGiB: 15.92, ramTotalGiB: 31.3, ramFreeGiB: 24.0 }
+  const pagedMoe = scoreModelFit(
+    {
+      sizeGiB: 67.2,
+      totalParamsB: 35,
+      activeParamsB: 3.1,
+      isMoe: true,
+      format: "IQ6R",
+      drafter: "DFlash2",
+      modelMaxCtx: 131072,
+      targetCtx: 65536,
+      compatible: true,
+      measuredDecodeMid: 45.5,
+      allowMmapPaged: true,
+    },
+    hw,
+  )
+  assert.equal(pagedMoe.runMode, "MoE")
+  assert.equal(pagedMoe.fitLevel, "Marginal")
+  assert.ok(pagedMoe.appliedTechniques.includes("mmap-paged"))
+
+  const cat = buildUnifiedFitCatalog({
+    hw,
+    presets: [],
+    convertSources: [
+      {
+        id: "/mock/LFM-3-Coder-Claude-Distill",
+        name: "LFM-3-Coder-Claude-Distill",
+        kind: "hf",
+        path: "/mock/LFM-3-Coder-Claude-Distill",
+        sizeBytes: 3.2 * 1024 ** 3,
+        modelType: "lfm2",
+        suggestedRecipe: "lfm3-1.7b-bf16-iq8r.recipe",
+        compatNote: "Ready",
+        compatible: true,
+      },
+      {
+        id: "/mock/Spark-X2.6-4B-Blender",
+        name: "Spark-X2.6-4B-Blender",
+        kind: "hf",
+        path: "/mock/Spark-X2.6-4B-Blender",
+        sizeBytes: 7.7 * 1024 ** 3,
+        modelType: "spark",
+        suggestedRecipe: "(pack-as-is)",
+        compatNote: "Ready",
+        compatible: true,
+      },
+    ],
+    recipes: discoverRecipes(),
+    scorecard: [],
+    targetCtx: 65536,
+  })
+  const lfmRow = cat.find((r) => r.name === "LFM-3-Coder-Claude-Distill")
+  const sparkRow = cat.find((r) => r.name === "Spark-X2.6-4B-Blender")
+  assert.equal(lfmRow?.paramsLabel, "1.7B")
+  assert.equal(sparkRow?.format, "HF→BF16")
+  const qwen4Matches = filterAndSortFitRows(cat, {
+    fitFilter: "all",
+    sortMode: "score",
+    categoryFilter: "all",
+    showIncompatible: true,
+    query: "qwen4",
+  })
+  assert.ok(qwen4Matches.length >= 2)
+
+  // 4. Interactive TUI regression checks at 120x34
+  const ctx = createAppContext()
+  ctx.telemetry.apiReady = false
+  ctx.telemetry.serverRunning = false
+  const app = createTestApp({
+    columns: 120,
+    rows: 34,
+    ...createRadTuiApp(ctx, { headless: true }),
+  })
+  app.settle()
+
+  // Advanced Launch Options modal handles b/c/k and closes on a
+  const bind0 = ctx.userConfig.bindMode
+  const ctx0 = ctx.userConfig.ctxOverride
+  const kv0 = ctx.userConfig.kvOverride
+  app.press("a")
+  app.settle()
+  assert.equal(ctx.models.advancedOpen, true)
+  app.press("b")
+  app.press("c")
+  app.press("k")
+  app.settle()
+  assert.notEqual(ctx.userConfig.bindMode, bind0)
+  assert.notEqual(ctx.userConfig.ctxOverride, ctx0)
+  assert.notEqual(ctx.userConfig.kvOverride, kv0)
+  assert.equal(ctx.models.advancedOpen, true)
+  app.press("a")
+  app.settle()
+  assert.equal(ctx.models.advancedOpen, false)
+
+  // Help modal closes on ?
+  app.press("?")
+  app.settle()
+  assert.equal(ctx.helpOpen, true)
+  assert.ok(!app.screen().join("\n").includes("Vallum PQC     :  Suite 0x0007 (decaf448 + sntrup761 + HQC-128) via native radco…"))
+  app.press("?")
+  app.settle()
+  assert.equal(ctx.helpOpen, false)
+
+  // Stopped Chat tab does not trap 1-5 navigation
+  app.press("3")
+  app.settle()
+  assert.equal(ctx.screen, "chat")
+  app.press("4")
+  app.settle()
+  assert.equal(ctx.screen, "hub")
+
+  // Tab 4 HF Hub uses [f] Feed (not 1/2/3)
+  app.press("m")
+  app.press("m")
+  app.settle()
+  assert.equal(ctx.hub.mode, "hf")
+  const hfScreen = app.screen().join("\n")
+  assert.ok(hfScreen.includes("[f] Feed:"))
+  assert.ok(!hfScreen.includes("[1:Live .rad"))
+
+  // Vallum subview: [v] enters, [v] exits back cleanly without launching server
+  app.press("2")
+  app.settle()
+  assert.equal(ctx.screen, "network")
+  app.press("v")
+  app.settle()
+  assert.equal(ctx.network.subview, "vallum")
+  assert.ok(app.screen().join("\n").includes("[s] Start/Stop PQC Server"))
+  app.press("v")
+  app.settle()
+  assert.equal(ctx.network.subview, "access")
+
+  // 5. 80x24 narrow terminal check: all 5 compact tabs visible, footer uncorrupted
+  const narrowCtx = createAppContext()
+  const narrowApp = createTestApp({
+    columns: 80,
+    rows: 24,
+    ...createRadTuiApp(narrowCtx, { headless: true }),
+  })
+  narrowApp.settle()
+  const narrowLines = narrowApp.screen()
+  const narrowText = narrowLines.join("\n")
+  assert.ok(narrowText.includes("[1]Models"))
+  assert.ok(narrowText.includes("[5]Logs"))
+  assert.ok(narrowLines[23]!.includes("ctrl+k commands"), `Expected intact footer at 80x24, got: ${narrowLines[23]}`)
 })

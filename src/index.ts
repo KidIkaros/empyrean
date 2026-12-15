@@ -55,7 +55,6 @@ import {
   rebuildDownloadPlan,
   startHfDownload,
 } from "./views/download.ts"
-import { type HomeState } from "./views/home.ts"
 import {
   createInitialHubState,
   cycleCategoryFilter,
@@ -71,6 +70,7 @@ import {
   createInitialNetworkState,
   cycleVallumMode,
   getRemoteCopyCommand,
+  getVallumCopyCommand,
   launchVallumPairing,
   renderNetworkView,
   toggleRandomApiKey,
@@ -92,6 +92,14 @@ const WORKSPACE_TABS: ReadonlyArray<{ value: WorkspaceTabId; label: string }> = 
   { value: "chat", label: " [3] Chat " },
   { value: "hub", label: " [4] Hub & Convert " },
   { value: "logs", label: " [5] Monitor & Logs " },
+]
+
+const COMPACT_WORKSPACE_TABS: ReadonlyArray<{ value: WorkspaceTabId; label: string }> = [
+  { value: "models", label: "[1]Models" },
+  { value: "network", label: "[2]Share" },
+  { value: "chat", label: "[3]Chat" },
+  { value: "hub", label: "[4]Hub" },
+  { value: "logs", label: "[5]Logs" },
 ]
 
 export const RADIANCE_THEME: Theme = {
@@ -116,7 +124,6 @@ export interface RadTuiAppContext {
   toastAt: number
   userConfig: RadTuiUserConfig
   telemetry: TelemetrySnapshot
-  home: HomeState
   models: ModelsState
   chat: ReturnType<typeof createInitialChatState>
   download: DownloadState
@@ -199,7 +206,6 @@ export function createAppContext(): RadTuiAppContext {
     toastAt: 0,
     userConfig,
     telemetry,
-    home: { selectedAction: "models" },
     models: {
       presets,
       selectedId: presets[0]?.id ?? "",
@@ -256,6 +262,7 @@ export function createRadTuiApp(
   const switchWorkspaceTab = (tab: WorkspaceTabId, subMode?: "convert" | "hf") => {
     ctx.models.filterActive = false
     ctx.models.advancedOpen = false
+    ctx.toast = ""
     if (tab === "hub" && subMode) {
       ctx.hub.mode = subMode
     } else if (ctx.screen === "download") {
@@ -336,8 +343,15 @@ export function createRadTuiApp(
   }
 
   const launchTargetModel = (targetId: string, friendly: string, autoWarmFleetId?: string) => {
+    const preset = ctx.models.presets.find((p) => p.id === targetId)
+    const rawTarget =
+      preset?.sourceType === "rad" &&
+      preset.radPath &&
+      !["qwen38", "gemma4", "qwen4", "qwen4-df2", "fleet"].includes(preset.id)
+        ? preset.radPath
+        : targetId
     const displayHost = getDisplayHost(ctx.userConfig.bindMode, ctx.telemetry)
-    const effectiveTarget = autoWarmFleetId ? "fleet" : targetId
+    const effectiveTarget = autoWarmFleetId ? "fleet" : rawTarget
     const cleanProgress = (line: string) => line.replace(/\b0\.0\.0\.0\b/g, displayHost)
     ctx.models.busyMessage = autoWarmFleetId
       ? `Starting Radiance & warming ${friendly} on ${displayHost}:${ctx.userConfig.port}...`
@@ -598,8 +612,8 @@ export function createRadTuiApp(
 
   const isTypingInInput = (): boolean => {
     const tab = getActiveWorkspaceTab(ctx.screen)
-    if (ctx.palette.open || ctx.helpOpen) return true
-    if (tab === "chat") return true
+    if (ctx.palette.open || ctx.helpOpen || ctx.models.advancedOpen) return true
+    if (tab === "chat" && (ctx.telemetry.apiReady || ctx.chat.messages.length > 0)) return true
     if (tab === "models" && ctx.models.filterActive) return true
     if (tab === "network" && (ctx.network.vallumPeerInputOpen || ctx.network.editingField !== "none")) return true
     if (tab === "hub" && ctx.hub.mode === "fit" && ctx.hub.searchActive) return true
@@ -623,13 +637,17 @@ export function createRadTuiApp(
     { keys: "t", action: "models:autotune", description: "autotune", scope: "models", when: () => !ctx.models.filterActive },
     { keys: "a", action: "models:adv", description: "options", scope: "models", when: () => !ctx.models.filterActive },
     { keys: "x", action: "models:stop", description: "stop", scope: "models", when: () => !ctx.models.filterActive },
-    { keys: "v", action: "network:vallum", description: "vallum PQC", scope: "network" },
-    { keys: "t", action: "network:test", description: "test API", scope: "network" },
-    { keys: "y", action: "network:copy", description: "copy OMH", scope: "network" },
-    { keys: "k", action: "network:key", description: "API password", scope: "network" },
+    { keys: "v", action: "network:vallum", description: "vallum PQC", scope: "network", when: () => ctx.network.subview === "access" },
+    { keys: "t", action: "network:test", description: "test API", scope: "network", when: () => ctx.network.subview === "access" },
+    { keys: "y", action: "network:copy", description: "copy OMH", scope: "network", when: () => ctx.network.subview === "access" },
+    { keys: "k", action: "network:key", description: "API password", scope: "network", when: () => ctx.network.subview === "access" },
+    { keys: "s", action: "network:vallum-serve", description: "start/stop PQC", scope: "network", when: () => ctx.network.subview === "vallum" },
     { keys: "p", action: "network:peer", description: "peer pin", scope: "network", when: () => ctx.network.subview === "vallum" },
+    { keys: "y", action: "network:vallum-copy", description: "copy cmd", scope: "network", when: () => ctx.network.subview === "vallum" },
+    { keys: "v", action: "network:back", description: "back", scope: "network", when: () => ctx.network.subview === "vallum" },
+    { keys: "s", action: "chat:start", description: "start qwen38", scope: "chat", when: () => !ctx.telemetry.apiReady && ctx.chat.messages.length === 0 },
     { keys: "ctrl+g", action: "chat:cards", description: "visual cards", scope: "chat" },
-    { keys: "ctrl+x", action: "chat:abort", description: "abort", scope: "chat" },
+    { keys: "ctrl+x", action: "chat:abort", description: "abort", scope: "chat", when: () => ctx.chat.streaming },
     { keys: "f", action: "hub:fit", description: "fit", scope: "hub", when: () => ctx.hub.mode === "fit" },
     { keys: "s", action: "hub:sort", description: "sort", scope: "hub", when: () => ctx.hub.mode === "fit" },
     { keys: "c", action: "hub:src", description: "source", scope: "hub", when: () => ctx.hub.mode === "fit" },
@@ -719,7 +737,13 @@ export function createRadTuiApp(
         ctx.telemetry.gpuTempC !== undefined && ctx.telemetry.gpuTempC !== null
           ? `${ctx.telemetry.gpuTempC.toFixed(0)}C · `
           : ""
-      const rightSummary = `${pqcBadge}LAN ${ctx.telemetry.lanIp}:${ctx.userConfig.port} · ${busyBadge}${tempBadge}VRAM ${usedGB}/${totalGB} GB  `
+      const bindTag =
+        ctx.userConfig.bindMode === "tailnet"
+          ? `TAILNET ${ctx.telemetry.tailscaleIp || getDisplayHost("tailnet", ctx.telemetry)}:${ctx.userConfig.port}`
+          : ctx.userConfig.bindMode === "localhost"
+            ? `LOCAL 127.0.0.1:${ctx.userConfig.port}`
+            : `LAN ${ctx.telemetry.lanIp}:${ctx.userConfig.port}`
+      const rightSummary = `${pqcBadge}${bindTag} · ${busyBadge}${tempBadge}VRAM ${usedGB}/${totalGB} GB  `
       if (topRect.columns > rightSummary.length + 28) {
         text(frame, topRect.x + topRect.columns - rightSummary.length, topRect.y, rightSummary, frame.theme.muted)
       }
@@ -741,6 +765,25 @@ export function createRadTuiApp(
             ctx.userConfig,
             (id) => (ctx.models.selectedId = id),
             (id) => startModelById(id),
+            {
+              onCycleBind: cycleBind,
+              onCycleCtx: () => {
+                cycleCtx()
+                notify(`Context window: ${ctx.userConfig.ctxOverride ?? "Preset default"}`)
+              },
+              onCycleKv: () => {
+                cycleKv()
+                notify(`KV cache mode: ${ctx.userConfig.kvOverride || "Preset default"}`)
+              },
+              onAutotune: () => autotuneModelById(ctx.models.selectedId),
+              onRescan: () => {
+                refreshLibrary()
+                void triggerTelemetryRefresh()
+                notify(`Rescanned PC & SSDs (${ctx.models.presets.length} entries)`)
+              },
+              onUnload: unloadResidentFleetModel,
+              onStop: () => stopActiveServer(false),
+            },
           )
           break
         case "network":
@@ -854,7 +897,7 @@ export function createRadTuiApp(
           id: "workspace-tabs",
           label: "Workspace",
           focusable: false,
-          items: WORKSPACE_TABS,
+          items: frame.rect.columns < 96 ? COMPACT_WORKSPACE_TABS : WORKSPACE_TABS,
           value: activeTab,
           onValueChange: (val) => {
             if (val === "models" || val === "network" || val === "chat" || val === "hub" || val === "logs") {
@@ -886,29 +929,39 @@ export function createRadTuiApp(
     }
 
     if (ctx.helpOpen) {
+      const helpW = Math.min(96, Math.max(54, frame.rect.columns - 4))
+      const helpH = Math.min(16, Math.max(11, frame.rect.rows - 4))
       Dialog.Root(
         frame,
         {
           id: "help-dialog",
           title: " Radiance Keymap & Quick Guide ",
           open: ctx.helpOpen,
+          dismissible: true,
           onOpenChange: (open) => (ctx.helpOpen = open),
+          keys: (key) => {
+            if (key.name === "escape" || (key.name === "char" && key.text === "?")) {
+              ctx.helpOpen = false
+              return true
+            }
+            return false
+          },
         },
         (d) =>
           Dialog.Content(
             d,
             {
-              x: Math.max(2, Math.floor((frame.rect.columns - 72) / 2)),
-              y: Math.max(2, Math.floor((frame.rect.rows - 16) / 2)),
-              columns: Math.min(72, frame.rect.columns - 4),
-              rows: Math.min(16, frame.rect.rows - 4),
+              x: Math.max(2, Math.floor((frame.rect.columns - helpW) / 2)),
+              y: Math.max(2, Math.floor((frame.rect.rows - helpH) / 2)),
+              columns: helpW,
+              rows: helpH,
             },
             (part) => {
               const r = part.rect
               const lines = [
                 "5-Tab Workspace:  [1] Models   [2] Share/PQC   [3] Chat   [4] Hub   [5] Monitor",
-                "Global Keys    :  Ctrl+K Command Palette   ·   ↑/↓ Navigate   ·   Enter Run   ·   Esc Back",
-                "Recommended    :  Qwen 3.8 27B (64K context, 100% VRAM) — hot-swaps & unloads automatically",
+                "Global Keys    :  Ctrl+K Palette   ·   ↑/↓ Navigate   ·   Enter Run   ·   Esc Back",
+                "Recommended    :  Qwen 3.8 27B (64K, 100% VRAM) — hot-swaps & unloads automatically",
                 "Vallum PQC     :  Suite 0x0007 (decaf448 + sntrup761 + HQC-128) via native radcore",
                 "",
                 "Active Tab Shortcuts:",
@@ -1340,10 +1393,20 @@ export function createRadTuiApp(
         }
       } else if (ctx.network.subview === "vallum" && ctx.network.editingField === "none") {
         if (ch === "v") {
+          ctx.network.subview = "access"
+          return true
+        }
+        if (ch === "s") {
           void toggleVallumTunnelServer(ctx.network, ctx.userConfig, ctx.telemetry).then(() => {
             void triggerTelemetryRefresh()
             hooks?.redraw?.()
           })
+          return true
+        }
+        if (ch === "y") {
+          const { fullText } = getVallumCopyCommand(ctx.userConfig, ctx.telemetry)
+          latestFrame?.copy(fullText)
+          notify("Copied Vallum connect & OMH command (full pin) to clipboard")
           return true
         }
         if (ch === "p") {

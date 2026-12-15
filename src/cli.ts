@@ -29,7 +29,7 @@ import {
   rmSync as fsRm,
   writeFileSync as fsWrite,
 } from "node:fs"
-import { join as pathJoin } from "node:path"
+import { basename as pathBasename, join as pathJoin } from "node:path"
 import {
   buildEndpointInfo,
   buildOmhConfigSnippets,
@@ -38,6 +38,7 @@ import {
   discoverPresets,
   discoverRecipes,
   type DoctorCheck,
+  formatShortVallumPin,
   generateSystemdUnit,
   loadBenchScorecard,
   manageFleetModel,
@@ -96,7 +97,8 @@ OMH (oh-my-hermes) Synergy:
 
 Endpoints, Vallum PQC Tunnel & Agent Tools:
   radtui url                      Print OpenAI /v1, Anthropic /v1/messages, Dashboard /, and OMH cmds
-  radtui tunnel status [--json]   Show native radcore Vallum 0x0007 identity pin, peers & tunnel status
+  radtui tunnel status [--json|--full-pin|--pin-only]
+                                  Show native radcore Vallum 0x0007 identity pin, peers & tunnel status
   radtui tunnel allow <pin>       Authorize a remote workstation's vallum1:0007:... identity pin
   radtui tunnel serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon]
                                   Start post-quantum encrypted reverse proxy (decaf448+sntrup761+HQC)
@@ -114,7 +116,7 @@ Multi-Model Auto-Switch & Native Tuning:
                                   Pre-warm or unload a model immediately (free VRAM without exit)
   radtui fleet reload             Hot-reload fleet.yaml via POST /admin/reload without dropping clients
   radtui models [--json]          Scan local PC & SSDs for .rad containers + convertible HF/GGUF models
-  radtui autotune <model.rad> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx]
+  radtui autotune <model.rad> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx] [--json]
                                   Run native rad-autotune on a .rad (and register for auto-switch)
 
 Hugging Face Download, Hardware Fit & Conversion:
@@ -128,6 +130,7 @@ Hugging Face Download, Hardware Fit & Conversion:
     --no-convert                  Download raw weights without converting to .rad
     --dest DIR                    Custom download folder (default USB SSD hf-downloads/)
     --dry-run                     Inspect repo format, size & conversion plan without downloading
+    --force                       Download even if matching .rad already exists locally
 
 Monitoring & Systemd Service:
   radtui watch [--once] [--interval 2] [--lines 8]
@@ -157,7 +160,7 @@ export function formatGuideText(): string {
                Fits 100% in VRAM at 64K ctx · 62-82 tok/s · passes OMH 3/3
                Always pass '--reasoning medium' (radtui omh adds it automatically!)
    • gemma4    Gemma 4 E4B W4A8        [⚡ Fastest / lightest · Text + Vision]
-               ~6.9 GB VRAM at 64K ctx · ~148 tok/s · ~5s cold prefill
+               ~64 tok/s at 64K ctx · 10.5 GB container · ~5s cold prefill
    • qwen4-df2 Qwen 4 35B MoE DFlash2  [Large MoE, hybrid GPU + RAM]
    • qwen4     Qwen 4 35B MoE MTP      [Large MoE, hybrid GPU + RAM]
 
@@ -279,11 +282,18 @@ export async function cmdDoctor(cfg: RadTuiUserConfig, asJson: boolean): Promise
   return hasFail ? 1 : 0
 }
 
-export async function cmdStatus(cfg: RadTuiUserConfig, asJson: boolean): Promise<number> {
+export async function cmdStatus(cfg: RadTuiUserConfig, asJson: boolean, fullPin = false): Promise<number> {
   const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   const info = buildEndpointInfo(cfg, tel)
   if (asJson) {
-    console.log(JSON.stringify({ telemetry: tel, endpoints: info }, null, 2))
+    const outTel = fullPin
+      ? tel
+      : {
+          ...tel,
+          tunnelPublicLine: formatShortVallumPin(tel.tunnelPublicLine),
+          tunnelPublicPinTruncated: Boolean(tel.tunnelPublicLine && tel.tunnelPublicLine.length > 44),
+        }
+    console.log(JSON.stringify({ telemetry: outTel, endpoints: info }, null, 2))
     return 0
   }
 
@@ -478,7 +488,14 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
     }
   }
 
-  const launchTarget = useNativeScheduler ? "fleet" : target
+  const rawLaunchTarget =
+    !useNativeScheduler &&
+    pickedPreset?.sourceType === "rad" &&
+    pickedPreset.radPath &&
+    !["qwen38", "gemma4", "qwen4", "qwen4-df2", "fleet"].includes(pickedPreset.id)
+      ? pickedPreset.radPath
+      : target
+  const launchTarget = useNativeScheduler ? "fleet" : rawLaunchTarget
   const scriptArgs = [PATHS.serveScript, "start", launchTarget]
   if (!extraFlags.includes("--host")) {
     const chosenBind = bindModeOverride || cfg.bindMode
@@ -707,7 +724,12 @@ export async function cmdSearch(args: string[]): Promise<number> {
     }
     console.log(query ? `Hugging Face matches for "${query}":\n` : "Top Hugging Face models:\n")
     for (const h of hits) {
-      const badge = h.isRadiance ? "[RAD]         " : "[AUTO-CONVERT]"
+      const badge =
+        h.formatHint === "rad" || h.isRadiance
+          ? "[RAD]         "
+          : h.formatHint === "gguf"
+            ? "[GGUF · raw]  "
+            : "[HF->RAD]     "
       console.log(`  ${badge}  ${h.id.padEnd(48)}  ♥ ${String(h.likes).padStart(4)}  ↓ ${h.downloads}`)
     }
     console.log("\nDownload & auto-convert with:  radtui download <repo-id>")
@@ -726,6 +748,7 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
   let autoConvert = cfg.autoConvertDownloads
   let destRoot = cfg.hfDownloadDir || PATHS.defaultHfDownloadDir
   let dryRun = false
+  let force = false
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!
@@ -741,6 +764,8 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
       autoConvert = false
     } else if (a === "--dry-run") {
       dryRun = true
+    } else if (a === "--force") {
+      force = true
     } else if (!a.startsWith("-") && !repoId) {
       repoId = a
     }
@@ -815,6 +840,22 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
   if (ins.format === "unknown") {
     console.error("Cannot proceed: no .rad, .safetensors, or .gguf files found in repo.")
     return 1
+  }
+
+  if (!force) {
+    const outBase = pathBasename(plan.outputRadPath).toLowerCase()
+    const repoLeaf = ins.repoId.split("/")[1]?.toLowerCase() ?? ""
+    const existing = discoverPresets().find((p) => {
+      if (!p.radPath || p.id === "fleet") return false
+      const b = pathBasename(p.radPath).toLowerCase()
+      return b === outBase || (repoLeaf.length > 0 && pathBasename(p.radPath, ".rad").toLowerCase() === repoLeaf)
+    })
+    if (existing) {
+      console.log(`\nAlready installed: ${existing.friendlyName} (${existing.radPath})`)
+      console.log(`Serve directly with: radtui start ${existing.id}`)
+      console.log("Pass --force to download anyway.")
+      return 0
+    }
   }
 
   return new Promise((resolve) => {
@@ -1017,7 +1058,7 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
   const sub = args[0] && !args[0].startsWith("-") ? args[0] : "status"
   const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   if (!tel.healthOk && !tel.serverRunning) {
-    console.error(`Radiance does not appear to be running on port ${cfg.port}. Start Fleet with: radtui start fleet`)
+    console.error(`Radiance does not appear to be running on port ${cfg.port}. Start Radiance with: radtui start qwen38`)
     return 1
   }
 
@@ -1167,11 +1208,13 @@ export async function cmdAutotune(cfg: RadTuiUserConfig, args: string[]): Promis
   let profile: "agent" | "fast" | "max-ctx" = "agent"
   let apply = false
   let tuneKernels = false
+  let asJson = false
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!
     if (a === "--apply") apply = true
     else if (a === "--tune-kernels") tuneKernels = true
+    else if (a === "--json") asJson = true
     else if (a === "--target-ctx" && args[i + 1]) targetCtx = Number(args[++i]) || targetCtx
     else if (a.startsWith("--target-ctx=")) targetCtx = Number(a.slice("--target-ctx=".length)) || targetCtx
     else if (a === "--profile" && args[i + 1]) {
@@ -1183,7 +1226,7 @@ export async function cmdAutotune(cfg: RadTuiUserConfig, args: string[]): Promis
   }
 
   if (!targetArg) {
-    console.error("Usage: radtui autotune <model.rad|preset-id> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx]")
+    console.error("Usage: radtui autotune <model.rad|preset-id> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx] [--json]")
     return 1
   }
 
@@ -1204,9 +1247,21 @@ export async function cmdAutotune(cfg: RadTuiUserConfig, args: string[]): Promis
   return new Promise((resolve) => {
     runRadAutotune(
       radPath,
-      { targetCtx, profile, fleetYaml: apply ? PATHS.fleetYaml : "", apply, tuneKernels },
+      { targetCtx, profile, fleetYaml: apply ? PATHS.fleetYaml : "", apply, tuneKernels, json: asJson },
       (line) => console.log(line),
-      (res) => resolve(res.code),
+      (res) => {
+        if (res.ok && apply && !asJson) {
+          void pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
+            .then((tel) => (tel.apiReady && tel.fleet ? reloadFleetApi(cfg, tel) : null))
+            .then((r) => {
+              if (r?.ok) console.log(`✔ Hot-reloaded fleet.yaml (${r.message})`)
+              resolve(res.code)
+            })
+            .catch(() => resolve(res.code))
+          return
+        }
+        resolve(res.code)
+      },
     )
   })
 }
@@ -1287,9 +1342,9 @@ export async function cmdFit(cfg: RadTuiUserConfig, args: string[]): Promise<num
     `Showing ${rows.length} model(s) [fit=${fitFilter}, source=${categoryFilter}, sort=${sortMode}, ctx=${Math.round(targetCtx / 1024)}K, mode=${tunedMode ? "auto-tuned" : "untuned-raw"}]\n`,
   )
   console.log(
-    `${"✓".padEnd(2)} ${"Model".padEnd(36)} ${"Params".padStart(9)} ${"Format".padEnd(11)} ${"Score".padStart(5)} ${"Fit".padEnd(9)} ${"Mode".padEnd(6)} ${"Mem".padStart(6)} ${"tok/s".padStart(6)} ${"Lift".padStart(12)}  Source`,
+    `${"✓".padEnd(2)} ${"Model".padEnd(36)} ${"Params".padStart(9)} ${"Format".padEnd(11)} ${"Score".padStart(5)} ${"Fit".padEnd(9)} ${"Mode".padEnd(9)} ${"Mem".padStart(6)} ${"tok/s".padStart(6)} ${"Lift".padStart(12)}  Source`,
   )
-  console.log("-".repeat(127))
+  console.log("-".repeat(130))
   for (const r of rows) {
     const chk = r.installed ? "✓" : r.compatible ? " " : "✗"
     const scoreStr = r.compatible ? r.score.toFixed(1).padStart(5) : "  —  "
@@ -1299,7 +1354,7 @@ export async function cmdFit(cfg: RadTuiUserConfig, args: string[]): Promise<num
       ? `${r.scoreDelta >= 0 ? "+" : ""}${r.scoreDelta.toFixed(1)}/-${r.vramSavedGiB.toFixed(1)}G`.padStart(12)
       : "—".padStart(12)
     console.log(
-      `${chk.padEnd(2)} ${r.name.slice(0, 35).padEnd(36)} ${r.paramsLabel.padStart(9)} ${r.format.slice(0, 10).padEnd(11)} ${scoreStr} ${r.fitLevel.padEnd(9)} ${r.runMode.slice(0, 6).padEnd(6)} ${memStr} ${tpsStr} ${liftStr}  ${r.sourceLabel}`,
+      `${chk.padEnd(2)} ${r.name.slice(0, 35).padEnd(36)} ${r.paramsLabel.padStart(9)} ${r.format.slice(0, 10).padEnd(11)} ${scoreStr} ${r.fitLevel.padEnd(9)} ${r.runMode.slice(0, 9).padEnd(9)} ${memStr} ${tpsStr} ${liftStr}  ${r.sourceLabel}`,
     )
   }
   const topTuned = rows.find((r) => r.compatible && r.appliedTechniques.length > 0)
@@ -1319,13 +1374,25 @@ export async function cmdTunnel(cfg: RadTuiUserConfig, args: string[]): Promise<
       console.error("Native radcore binary not found. Build with: cargo build --release --manifest-path radcore/Cargo.toml")
       return 1
     }
+    if (args.includes("--pin-only")) {
+      console.log(st.public_line)
+      return 0
+    }
+    const fullPin = args.includes("--full-pin")
     if (args.includes("--json")) {
-      console.log(JSON.stringify(st, null, 2))
+      const out = fullPin
+        ? st
+        : {
+            ...st,
+            public_line: formatShortVallumPin(st.public_line),
+            public_pin_truncated: st.public_line.length > 44,
+          }
+      console.log(JSON.stringify(out, null, 2))
       return 0
     }
     console.log(`Suite            : ${st.suite}`)
     console.log(`Identity File    : ${st.identity_path}`)
-    console.log(`Public Pin       : ${st.public_line}`)
+    console.log(`Public Pin       : ${fullPin ? st.public_line : `${formatShortVallumPin(st.public_line)} (pass --full-pin or --pin-only)`}`)
     console.log(`Peers File       : ${st.peers_file} (${st.authorized_peer_count} authorized)`)
     console.log(`Tunnel Daemon    : ${st.running ? `RUNNING (${st.active_mode} ${st.listen_addr} -> ${st.target_addr})` : "standby"}`)
     return 0
@@ -1395,7 +1462,7 @@ export async function dispatchCliSubcommand(
     return { handled: true, exitCode: code }
   }
   if (cmd === "status") {
-    const code = await cmdStatus(cfg, args.includes("--json"))
+    const code = await cmdStatus(cfg, args.includes("--json"), args.includes("--full-pin"))
     return { handled: true, exitCode: code }
   }
   if (cmd === "url") {

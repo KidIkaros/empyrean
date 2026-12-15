@@ -91,6 +91,8 @@ export interface UnifiedFitEntry {
   untunedFitLevel: FitLevel
   untunedRunMode: RunMode
   untunedMemGiB: number
+  tunedFitLevel: FitLevel
+  tunedRunMode: RunMode
   scoreDelta: number
   vramSavedGiB: number
   appliedTechniques: string[]
@@ -792,13 +794,16 @@ function estimateParamsFromName(name: string, sizeGiB: number, format: string): 
     const activeB = isMoe ? Number(Math.max(2.5, totalB * 0.11).toFixed(1)) : totalB
     return { totalB, activeB, isMoe, paramsLabel: isMoe ? `${denseMatch[1]}B-MoE` : `${denseMatch[1]}B` }
   }
+  if (/lfm-?3/i.test(name)) {
+    return { totalB: 1.7, activeB: 1.7, isMoe: false, paramsLabel: "1.7B" }
+  }
   const bpp = estimateBytesPerParam(format)
   const inferredB = Math.max(0.5, Number((sizeGiB / bpp).toFixed(1)))
   return { totalB: inferredB, activeB: inferredB, isMoe: false, paramsLabel: `~${Math.round(inferredB)}B` }
 }
 
 function estimateTargetFormatFromRecipe(recipeName: string | undefined, srcFormat: string): string {
-  if (!recipeName || recipeName === "(pack-as-is)") return srcFormat || "BF16"
+  if (!recipeName || recipeName === "(pack-as-is)") return srcFormat === "HF" || !srcFormat ? "BF16" : srcFormat
   const r = recipeName.toLowerCase()
   if (r.includes("w4a8") && r.includes("df2")) return "W4A8+DF2"
   if (r.includes("w4a8")) return "W4A8"
@@ -828,6 +833,7 @@ export interface FitScoreInput {
   tuned?: boolean
   hasVision?: boolean
   supportsKvStreaming?: boolean
+  allowMmapPaged?: boolean
 }
 
 export interface FitScoreOutput {
@@ -931,6 +937,11 @@ export function scoreModelFit(
       estVramGiB = gpuShare
       estRamGiB = ramShare
       if (tuned) appliedTechniques.push("expert_tiered")
+    } else if (input.allowMmapPaged && gpuShare <= gpuBudgetGiB) {
+      runMode = "MoE"
+      estVramGiB = gpuShare
+      estRamGiB = Math.min(ramShare, hostBudgetGiB)
+      if (tuned) appliedTechniques.push("mmap-paged")
     }
   } else if (totalNeededGiB <= gpuBudgetGiB + hostBudgetGiB) {
     runMode = "Hybrid"
@@ -952,7 +963,10 @@ export function scoreModelFit(
       fitScore = Math.round(78 + ((1 - ratio) / 0.15) * 12)
     }
   } else if (runMode === "MoE") {
-    if (estRamGiB <= Math.min(18, hostBudgetGiB * 0.72)) {
+    if (appliedTechniques.includes("mmap-paged") || estRamGiB >= hostBudgetGiB * 0.99) {
+      fitLevel = "Marginal"
+      fitScore = 48
+    } else if (estRamGiB <= Math.min(18, hostBudgetGiB * 0.72)) {
       fitLevel = "Good"
       fitScore = Math.round(72 - Math.min(16, (estRamGiB / Math.max(1, hostBudgetGiB)) * 22))
     } else if (totalSysRatio <= 0.96) {
@@ -1060,6 +1074,8 @@ export function computeDualFit(input: FitScoreInput, hw: HardwareProfile, tunedM
     untunedFitLevel: rawScored.fitLevel,
     untunedRunMode: rawScored.runMode,
     untunedMemGiB: rawScored.estMemGiB,
+    tunedFitLevel: tunedScored.fitLevel,
+    tunedRunMode: tunedScored.runMode,
     scoreDelta: Number((tunedScored.score - rawScored.score).toFixed(1)),
     vramSavedGiB: Number(Math.max(0, rawScored.estMemGiB - tunedScored.estMemGiB).toFixed(1)),
     appliedTechniques: tunedMode ? tunedScored.appliedTechniques : [],
@@ -1112,6 +1128,7 @@ export function buildUnifiedFitCatalog(opts: {
         measuredDecodeMid: measuredMid,
         hasVision: spec.hasVision || spec.category === "vision",
         supportsKvStreaming: spec.supportsKvStreaming,
+        allowMmapPaged: Boolean(localPreset),
       },
       hw,
       tunedMode,
@@ -1145,20 +1162,27 @@ export function buildUnifiedFitCatalog(opts: {
   for (const p of presets) {
     if (matchedLocalPresetIds.has(p.id) || !p.radPath) continue
     const sizeGiB = p.sizeGiB ?? 8.0
-    const parsedParams = estimateParamsFromName(p.friendlyName, sizeGiB, p.kv || "iq8r")
+    const radBase = basename(p.radPath, ".rad")
+    const parsedFmt = radBase.toUpperCase().match(/IQ[0-9]R(?:-[A-Z0-9]+)?|EXL3|W[48]A[48]|BF16/)?.[0] || "RAD"
+    const isQwen4Extra = /qwen4|qwen-4/i.test(radBase)
+    const parsedParams = isQwen4Extra
+      ? { totalB: 35, activeB: 3.1, isMoe: true, paramsLabel: "35B-A3B" }
+      : estimateParamsFromName(p.friendlyName, sizeGiB, p.kv || "iq8r")
     const scored = computeDualFit(
       {
         sizeGiB,
         totalParamsB: parsedParams.totalB,
         activeParamsB: parsedParams.activeB,
         isMoe: parsedParams.isMoe,
-        format: basename(p.radPath, ".rad").toUpperCase().match(/IQ[0-9]R(?:-[A-Z0-9]+)?|EXL3|W[48]A[48]|BF16/)?.[0] || "RAD",
-        drafter: p.friendlyName.toLowerCase().includes("df") ? "DFlash2" : "none",
+        format: parsedFmt,
+        drafter: /df/i.test(radBase) ? "DFlash2" : /mtp/i.test(radBase) ? "MTP" : "none",
         modelMaxCtx: p.ctx || 65536,
         targetCtx,
         compatible: true,
         measuredDecodeMid: parseBenchDecodeRangeMid(p.benchDecode),
-        hasVision: p.id === "gemma4" || /vl|vision|omni|e4b/i.test(p.friendlyName),
+        hasVision: p.id === "gemma4" || isQwen4Extra || /vl|vision|omni|e4b/i.test(p.friendlyName),
+        supportsKvStreaming: isQwen4Extra || /qwen3\.8|glm-5|deepseek-v4/i.test(radBase),
+        allowMmapPaged: true,
       },
       hw,
       tunedMode,
@@ -1166,15 +1190,15 @@ export function buildUnifiedFitCatalog(opts: {
     entries.push({
       id: `local-rad:${p.id}`,
       name: p.friendlyName,
-      family: "Local .rad",
+      family: isQwen4Extra ? "Qwen 4" : "Local .rad",
       sourceKind: "local-rad",
       sourceLabel: `✓ ${p.driveLabel || "Local"}`,
       paramsLabel: parsedParams.paramsLabel,
       totalParamsB: parsedParams.totalB,
       activeParamsB: parsedParams.activeB,
       isMoe: parsedParams.isMoe,
-      format: ".rad",
-      drafter: p.friendlyName.toLowerCase().includes("df") ? "DFlash2" : "none",
+      format: parsedFmt,
+      drafter: /df/i.test(radBase) ? "DFlash2" : /mtp/i.test(radBase) ? "MTP" : "none",
       category: parsedParams.isMoe ? "moe" : "general",
       installed: true,
       compatible: true,
@@ -1316,8 +1340,9 @@ export function filterAndSortFitRows(
     if (opts.categoryFilter === "multimodal" && e.category !== "vision" && e.category !== "media") return false
 
     if (q) {
-      const hay = `${e.name} ${e.family} ${e.format} ${e.repoId ?? ""} ${e.notes} ${e.sourceLabel}`.toLowerCase()
-      return hay.includes(q)
+      const hay = `${e.id} ${e.presetId ?? ""} ${e.radPath ?? ""} ${e.name} ${e.family} ${e.format} ${e.repoId ?? ""} ${e.notes} ${e.sourceLabel}`.toLowerCase()
+      const qNorm = q.replace(/[\s_-]+/g, "")
+      return hay.includes(q) || hay.replace(/[\s_-]+/g, "").includes(qNorm)
     }
     return true
   })

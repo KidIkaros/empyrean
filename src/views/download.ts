@@ -304,16 +304,16 @@ export function renderDownloadView(
             Input.Field(root, { x: queryRect.x + 17, y: queryRect.y, columns: Math.max(10, queryRect.columns - 18), rows: 1 }),
         )
       } else {
-        const t1 = st.feedTab === "radiance" ? "[1:Live .rad*]" : "[1:Live .rad]"
-        const t2 = st.feedTab === "gguf" ? "[2:GGUF (raw)*]" : "[2:GGUF (raw)]"
-        const t3 = st.feedTab === "trending" ? "[3:Trending HF*]" : "[3:Trending HF]"
+        const t1 = st.feedTab === "radiance" ? "[● Live .rad]" : "[Live .rad]"
+        const t2 = st.feedTab === "gguf" ? "[● GGUF raw]" : "[GGUF raw]"
+        const t3 = st.feedTab === "trending" ? "[● Trending]" : "[Trending]"
         const label = st.inspecting
           ? `Inspecting ${st.selectedRepoId || st.query}...`
           : st.searching
             ? st.statusLine
             : st.searchHits.length > 0
-              ? `Search "${st.query}" (${st.searchHits.length}) · ${t1} ${t2} ${t3} · [/] search`
-              : `${t1}  ${t2}  ${t3}  ·  [/] Search any repo  ·  [r] Refresh`
+              ? `Search "${st.query}" (${st.searchHits.length}) · [f] Feed: ${t1} ${t2} ${t3} · [/] search`
+              : `[f] Feed: ${t1} ${t2} ${t3}  ·  [/] Search any repo  ·  [r] Refresh`
         text(frame, queryRect.x + 1, queryRect.y, truncate(label, queryRect.columns - 2), frame.theme.info)
       }
     }

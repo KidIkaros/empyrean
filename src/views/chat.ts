@@ -174,7 +174,7 @@ export function renderChatView(
             title: tel.serverRunning ? "Starting Your Model..." : "No AI Model Running Yet",
             message: tel.serverRunning
               ? "Your model is still loading into GPU memory. Chat will become ready automatically in a few seconds."
-              : "Press [s] right now to start the recommended Qwen 3.8 27B model, or press Esc to go back and choose another.",
+              : "Press [s] right now to start the recommended Qwen 3.8 27B model, or press [1]-[5] / Esc to switch tabs.",
             severity: tel.serverRunning ? "warning" : "info",
           },
         },

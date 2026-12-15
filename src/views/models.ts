@@ -1,5 +1,5 @@
 import { createStateStore, type Spec } from "@json-render/core"
-import { Dialog, drawBox, type Frame, Input, Listbox, type Rect, split, text, truncate } from "tui"
+import { Dialog, drawBox, type Frame, Input, type Key, Listbox, type Rect, split, text, truncate } from "tui"
 import { type BindMode, type RadTuiUserConfig } from "../config.ts"
 import { renderGenUiSpec, renderJsonRenderTuiSpec } from "../genui/renderer.ts"
 import { buildEndpointInfo, type FleetModelInfo, type PresetItem, type TelemetrySnapshot } from "../system.ts"
@@ -64,6 +64,16 @@ function baseShortName(p: PresetItem): string {
   return `· ${p.friendlyName}`
 }
 
+export interface AdvancedDialogActions {
+  onCycleBind: () => void
+  onCycleCtx: () => void
+  onCycleKv: () => void
+  onAutotune: () => void
+  onRescan: () => void
+  onUnload: () => void
+  onStop: () => void
+}
+
 export function renderModelsView(
   frame: Frame,
   rect: Rect,
@@ -72,6 +82,7 @@ export function renderModelsView(
   cfg: RadTuiUserConfig,
   onHighlight: (id: string) => void,
   onTrigger: (id: string) => void,
+  advancedActions?: AdvancedDialogActions,
 ): void {
   const leftW = Math.max(34, Math.min(42, Math.floor(rect.columns * 0.40)))
   const [leftRect, rightRect] = split(rect, "columns", [leftW, -1], 2)
@@ -211,6 +222,10 @@ export function renderModelsView(
           ? `Another model is running · Enter = Switch to ${preset?.friendlyName ?? "this model"}`
           : `Ready · Enter = Start ${preset?.friendlyName ?? "this model"} on ${describeBindMode(cfg.bindMode, tel, cfg.port)} (auto-switch enabled)`
 
+  const [telStripRect, detailRect] =
+    rightRect.rows >= 22 ? split(rightRect, "rows", [6, -1], 0) : [null, rightRect]
+
+  const summaryChildren = telStripRect ? ["hero-card", "info-kv"] : ["hero-card", "gpu-meter", "info-kv"]
   const detailSpec: Spec = {
     root: "detail-root",
     elements: {
@@ -225,7 +240,7 @@ export function renderModelsView(
           title: preset ? `${preset.friendlyName} · ${fleetEntry ? fleetEntry.state.toUpperCase() : preset.badge}` : "Model Details",
           tone: isThisRunning ? "success" : isFleetLoading ? "warning" : "primary",
         },
-        children: ["hero-card", "gpu-meter", "info-kv"],
+        children: summaryChildren,
       },
       "hero-card": {
         type: "MetricCard",
@@ -286,8 +301,6 @@ export function renderModelsView(
       },
     },
   }
-  const [telStripRect, detailRect] =
-    rightRect.rows >= 14 ? split(rightRect, "rows", [6, -1], 0) : [null, rightRect]
 
   if (telStripRect) {
     const tInner = drawBox(frame.cells, telStripRect, {
@@ -352,7 +365,23 @@ export function renderModelsView(
         id: "advanced-settings",
         title: " Advanced Launch Options ",
         open: st.advancedOpen,
+        dismissible: true,
         onOpenChange: (open) => (st.advancedOpen = open),
+        keys: (key: Key) => {
+          const ch = key.name === "char" && key.alone ? key.text : ""
+          if (key.name === "escape" || ch === "a") {
+            st.advancedOpen = false
+            return true
+          }
+          if (ch === "b") { advancedActions?.onCycleBind(); return true }
+          if (ch === "c") { advancedActions?.onCycleCtx(); return true }
+          if (ch === "k") { advancedActions?.onCycleKv(); return true }
+          if (ch === "t") { st.advancedOpen = false; advancedActions?.onAutotune(); return true }
+          if (ch === "r") { st.advancedOpen = false; advancedActions?.onRescan(); return true }
+          if (ch === "u") { st.advancedOpen = false; advancedActions?.onUnload(); return true }
+          if (ch === "x") { st.advancedOpen = false; advancedActions?.onStop(); return true }
+          return false
+        },
       },
       (d) =>
         Dialog.Content(

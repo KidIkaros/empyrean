@@ -480,11 +480,12 @@ export async function fetchDynamicHfFeed(tab: HfFeedTab, limit = 18): Promise<Hf
 
 export async function searchHfModels(query: string, limit = 18): Promise<HfSearchHit[]> {
   const trimmed = query.trim()
-  const lim = String(Math.max(5, Math.min(40, limit)))
+  const count = Math.max(1, Math.min(40, limit))
+  const lim = String(count)
   try {
     const params: Record<string, string> = { sort: "downloads", direction: "-1", limit: lim }
     if (trimmed) params.search = trimmed
-    return await queryHfHubApi(params)
+    return (await queryHfHubApi(params)).slice(0, count)
   } catch {
     // Fallback to authenticated hf CLI
   }
@@ -500,7 +501,7 @@ export async function searchHfModels(query: string, limit = 18): Promise<HfSearc
     library_name?: string
     tags?: string[]
   }>
-  return mapHubRows(rows)
+  return mapHubRows(rows).slice(0, count)
 }
 
 export async function inspectHfRepo(repoId: string, recipes: RecipeItem[]): Promise<HfRepoInspection> {

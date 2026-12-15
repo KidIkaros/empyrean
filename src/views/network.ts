@@ -5,7 +5,15 @@ import { Dialog, drawBox, type Frame, Input, Listbox, type Rect, ScrollArea, spl
 import { type BindMode, type RadTuiUserConfig, type VallumMode } from "../config.ts"
 import { renderGenUiSpec } from "../genui/renderer.ts"
 import { allowVallumPeerPin, findRadcoreBin, startVallumTunnelServer, stopVallumTunnelDaemon } from "../radcore.ts"
-import { buildEndpointInfo, buildVallumBridgeCommand, deriveLanSubnet, type TelemetrySnapshot } from "../system.ts"
+import {
+  buildEndpointInfo,
+  buildVallumBridgeCommand,
+  deriveLanSubnet,
+  formatShortVallumPin,
+  getDisplayHost,
+  needsMediumReasoning,
+  type TelemetrySnapshot,
+} from "../system.ts"
 
 export interface NetworkState {
   subview: "access" | "vallum"
@@ -124,6 +132,36 @@ export function getRemoteCopyCommand(
   }
 }
 
+export function getVallumCopyCommand(cfg: RadTuiUserConfig, tel: TelemetrySnapshot): {
+  hostIp: string
+  localPort: number
+  modelId: string
+  connectCmd: string
+  omhCmd: string
+  fullText: string
+} {
+  const hostIp =
+    cfg.bindMode === "lan"
+      ? tel.lanIp && tel.lanIp !== "127.0.0.1"
+        ? tel.lanIp
+        : tel.tailscaleIp || "YOUR_SERVER_IP"
+      : tel.tailscaleIp || (tel.lanIp !== "127.0.0.1" ? tel.lanIp : "YOUR_SERVER_IP")
+  const localPort = tel.serverPort || cfg.port || 8098
+  const modelId = tel.loadedModelId || "qwen3.8-27b-iq3r-s-v4"
+  const reasoningFlag = needsMediumReasoning(modelId) ? " --reasoning medium" : ""
+  const pinArg = tel.tunnelPublicLine || "<HOST_VALLUM_PIN>"
+  const connectCmd = `radtui tunnel connect ${hostIp}:9443 --peer "${pinArg}" --listen 127.0.0.1:${localPort}`
+  const omhCmd = `hermes chat --provider custom --base-url http://127.0.0.1:${localPort}/v1 --api-key ${cfg.apiKey || "local"} -m ${modelId}${reasoningFlag}`
+  return {
+    hostIp,
+    localPort,
+    modelId,
+    connectCmd,
+    omhCmd,
+    fullText: `${connectCmd}\n${omhCmd}`,
+  }
+}
+
 export function launchVallumPairing(
   st: NetworkState,
   cfg: RadTuiUserConfig,
@@ -218,7 +256,7 @@ export function renderNetworkView(
         y++,
         truncate(
           hasNativeRadcore
-            ? `Native radcore PQC: ${tel.tunnelRunning ? `● RUNNING (${tel.tunnelListenAddr} -> ${tel.tunnelTargetAddr})` : "○ STANDBY (press [v] to start server)"}`
+            ? `Native radcore PQC: ${tel.tunnelRunning ? `● RUNNING (${tel.tunnelListenAddr} -> ${tel.tunnelTargetAddr})` : "○ STANDBY (press [s] to start server)"}`
             : tel.vallumAvailable
               ? "vallum-demo: Installed and ready"
               : "vallum-protocol native tunnel offline (build radcore)",
@@ -237,7 +275,7 @@ export function renderNetworkView(
         frame,
         inner.x + 1,
         y++,
-        truncate(`This Node Pin: ${tel.tunnelPublicLine || "(run 'radcore tunnel status' to initialize)"}`, w),
+        truncate(`This Node Pin: ${formatShortVallumPin(tel.tunnelPublicLine)} ([y] copy full)`, w),
         frame.theme.info,
       )
       text(
@@ -251,7 +289,7 @@ export function renderNetworkView(
         frame,
         inner.x + 1,
         y++,
-        truncate(`[m] Mode: ${cfg.vallum.mode}   [e] Rendezvous: ${cfg.vallum.rendezvousAddr || "direct"}`, w),
+        truncate(`[m] Mode: ${cfg.vallum.mode}   [e] Rendezvous: ${cfg.vallum.rendezvousAddr || "direct"}   [v] Back`, w),
         frame.theme.muted,
       )
       if (y < inner.y + inner.rows) {
@@ -260,7 +298,7 @@ export function renderNetworkView(
           inner.x + 1,
           y,
           truncate(
-            st.notice || "[v] Start/Stop PQC Server   [p] Add Peer Pin   [Esc] Back to Share & Tunnel",
+            st.notice || "[s] Start/Stop PQC Server  [p] Add Peer Pin  [y] Copy Command  [v]/[Esc] Back",
             w,
           ),
           st.notice ? frame.theme.warning : frame.theme.info,
@@ -269,11 +307,9 @@ export function renderNetworkView(
     }
 
     if (cmdRect) {
-      const hostIp = tel.tailscaleIp || tel.lanIp || "YOUR_SERVER_IP"
-      const localPort = tel.serverPort || cfg.port || 8098
-      const nativeConnectCmd = `radcore tunnel connect ${hostIp}:9443 --peer "${tel.tunnelPublicLine || "<HOST_VALLUM_PIN>"}" --listen 127.0.0.1:${localPort}`
-      const omhViaTunnelCmd = `hermes chat --provider custom --base-url http://127.0.0.1:${localPort}/v1 --api-key ${cfg.apiKey || "local"} -m qwen3.8-27b-it-i8-dflash`
-      const fallbackCmd = buildVallumBridgeCommand(cfg.vallum, cfg.port, tel.tailscaleIp)
+      const vCopy = getVallumCopyCommand(cfg, tel)
+      const displayConnectCmd = `radtui tunnel connect ${vCopy.hostIp}:9443 --peer "$(radtui tunnel status --pin-only)" --listen 127.0.0.1:${vCopy.localPort}`
+      const fallbackCmd = buildVallumBridgeCommand(cfg.vallum, cfg.port, tel.tailscaleIp || getDisplayHost(cfg.bindMode, tel))
       const spec: Spec = {
         root: "v-cmd",
         elements: {
@@ -282,7 +318,7 @@ export function renderNetworkView(
             props: {
               title: "Second Workstation Command (End-to-End Post-Quantum Encrypted)",
               code: hasNativeRadcore
-                ? `# 1. On remote workstation:\n${nativeConnectCmd}\n# 2. Point OMH at localhost:\n${omhViaTunnelCmd}`
+                ? `# 1. On host, copy pin: [y] or 'radtui tunnel status --pin-only'\n# 2. On remote workstation:\n${displayConnectCmd}\n# 3. Point OMH at localhost:\n${vCopy.omhCmd}`
                 : fallbackCmd,
             },
           },

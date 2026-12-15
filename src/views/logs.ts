@@ -48,12 +48,16 @@ export function renderLogsBenchView(
   const showTelBar = rect.rows >= 22
   const hasLiveQueue = Boolean(tel?.apiReady && tel.liveStats)
   const scoreH = Math.max(8, Math.min(11, Math.floor(rect.rows * 0.34)))
-  const [telRect, scoreRect, queueRect, logRect] = split(
-    rect,
-    "rows",
-    [showTelBar ? 4 : 0, scoreH, hasLiveQueue ? 4 : 0, -1],
-    1,
-  )
+  const paneSpecs: Array<{ key: "tel" | "score" | "queue" | "log"; size: number }> = []
+  if (showTelBar) paneSpecs.push({ key: "tel", size: 4 })
+  paneSpecs.push({ key: "score", size: scoreH })
+  if (hasLiveQueue) paneSpecs.push({ key: "queue", size: 4 })
+  paneSpecs.push({ key: "log", size: -1 })
+  const rects = split(rect, "rows", paneSpecs.map((p) => p.size), 1)
+  const telRect = paneSpecs.findIndex((p) => p.key === "tel") >= 0 ? rects[paneSpecs.findIndex((p) => p.key === "tel")] : undefined
+  const scoreRect = rects[paneSpecs.findIndex((p) => p.key === "score")]
+  const queueRect = paneSpecs.findIndex((p) => p.key === "queue") >= 0 ? rects[paneSpecs.findIndex((p) => p.key === "queue")] : undefined
+  const logRect = rects[paneSpecs.findIndex((p) => p.key === "log")]
   if (!scoreRect || !logRect) return
 
   if (showTelBar && telRect) {

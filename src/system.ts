@@ -953,6 +953,7 @@ export function discoverPresets(): PresetItem[] {
     })
   }
 
+  const usedIds = new Set(presets.map((p) => p.id.toLowerCase()))
   const scannedRadPaths = scanLocalRadFiles(
     fleetEntries.map((e) => dirname(e.radPath)).filter(Boolean),
     3,
@@ -966,8 +967,16 @@ export function discoverPresets(): PresetItem[] {
       const sizeGiB = st.size / 1024 ** 3
       const fleetMatch = fleetByPath.get(full) ?? fleetByBase.get(basename(full))
       const drive = describeDriveLabel(full)
+      const baseSlug = name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || "local-rad"
+      const driveSlug = drive.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "disk"
+      let slugId = usedIds.has(baseSlug) ? `${baseSlug}-${driveSlug}` : baseSlug
+      let seq = 2
+      while (usedIds.has(slugId)) {
+        slugId = `${baseSlug}-${seq++}`
+      }
+      usedIds.add(slugId)
       presets.push({
-        id: full,
+        id: slugId,
         friendlyName: name,
         label: name,
         badge: fleetMatch ? "Auto-Switch Ready" : `Local (${drive})`,
@@ -1467,6 +1476,15 @@ export function getDisplayHost(mode: BindMode, telemetry: TelemetrySnapshot): st
   return "127.0.0.1"
 }
 
+export function formatShortVallumPin(pin: string): string {
+  const t = pin.trim()
+  if (!t) return "(run 'radcore tunnel status' to initialize)"
+  if (t.length <= 44) return t
+  const parts = t.split(":")
+  const prefix = parts.length >= 3 ? `${parts[0]}:${parts[1]}:${parts[2]!.slice(0, 12)}` : t.slice(0, 22)
+  return `${prefix}...${t.slice(-12)} (${t.length} chars)`
+}
+
 export function deriveLanSubnet(lanIp: string): string {
   const m = lanIp.trim().match(/^(\d+)\.(\d+)\.(\d+)\.\d+$/)
   if (!m) return "192.168.1.0/24"
@@ -1649,6 +1667,7 @@ export function runRadAutotune(
     fleetYaml?: string
     apply?: boolean
     tuneKernels?: boolean
+    json?: boolean
   },
   onOutput: (line: string) => void,
   onDone: (res: { ok: boolean; code: number; applied: boolean }) => void,
@@ -1669,6 +1688,9 @@ export function runRadAutotune(
   }
   if (opts.tuneKernels) {
     args.push("--tune-kernels")
+  }
+  if (opts.json) {
+    args.push("--json")
   }
 
   const child = spawn(PATHS.radAutotuneBin, args, {

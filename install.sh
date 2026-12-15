@@ -8,6 +8,13 @@ WRAPPER="${BIN_DIR}/radtui"
 echo "Installing dependencies in ${REPO_DIR}..."
 npm --prefix "$REPO_DIR" install
 
+if command -v cargo >/dev/null 2>&1; then
+  echo "Building native radcore (Vallum 0x0007 PQC tunnel + fast scanner)..."
+  cargo build --release --manifest-path "${REPO_DIR}/radcore/Cargo.toml"
+else
+  echo "Note: 'cargo' not found — install Rust toolchain if you need native radcore Vallum PQC tunnel."
+fi
+
 mkdir -p "$BIN_DIR"
 cat >"$WRAPPER" <<EOF
 #!/usr/bin/env bash

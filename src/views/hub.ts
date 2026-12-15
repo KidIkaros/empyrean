@@ -218,9 +218,9 @@ export function renderHubView(
 
   if (hwStripRect) {
     const ctxK = `${Math.round(targetCtx / 1024)}K`
-    const incompatTag = hub.showIncompatible ? " [u]:+Incompat" : ""
+    const incompatTag = hub.showIncompatible ? " [u]:+Incomp" : ""
     const tuneTag = hub.tunedMode ? "AUTO" : "RAW"
-    const strip = `RX 9060 XT (${hw.vramTotalGiB.toFixed(1)}GB · ${hw.gpuBwGBs}GB/s · ${hw.ramTotalGiB}GB RAM) · [a] Tune:${tuneTag} · [f] Fit:${hub.fitFilter} · [s] Sort:${hub.sortMode} · [c] Src:${hub.categoryFilter} · [x] Ctx:${ctxK}${incompatTag} · (${rows.length})`
+    const strip = `RX 9060 XT ${hw.vramTotalGiB.toFixed(1)}G · [a]Tune:${tuneTag} · [f]Fit:${hub.fitFilter} · [s]Sort:${hub.sortMode} · [c]Src:${hub.categoryFilter} · [x]Ctx:${ctxK}${incompatTag} · (${rows.length})`
     text(frame, hwStripRect.x + 1, hwStripRect.y, truncate(strip, hwStripRect.columns - 2), frame.theme.muted)
   }
 
@@ -376,7 +376,7 @@ export function renderHubView(
       if (leftInfo.rows >= 4) {
         if (sel.compatible) {
           const deltaStr = `${sel.scoreDelta >= 0 ? "+" : ""}${sel.scoreDelta.toFixed(1)}, -${sel.vramSavedGiB.toFixed(1)}G`
-          const liftLine = `Raw: ${sel.untunedRunMode} (${sel.untunedScore.toFixed(1)}) -> Tuned: ${sel.runMode} ${sel.fitLevel} (${deltaStr})`
+          const liftLine = `Raw: ${sel.untunedRunMode} (${sel.untunedScore.toFixed(1)}) -> Tuned: ${sel.tunedRunMode} ${sel.tunedFitLevel} (${deltaStr})`
           text(
             frame,
             leftInfo.x,
