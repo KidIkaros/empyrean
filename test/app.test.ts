@@ -118,13 +118,16 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   })
   app.settle()
 
-  // 1. Lands directly on Tab [1] Models & Fleet (with Tabs bar + @json-render/tui GPU telemetry)
+  // 1. Lands directly on Tab [1] Models (with Tabs bar + @json-render/tui GPU telemetry, no fake Fleet entry)
   let screen = app.screen().join("\n")
   assert.equal(ctx.screen, "models")
   assert.ok(screen.includes("Radiance"))
-  assert.ok(screen.includes("[1] Models & Fleet"))
+  assert.ok(screen.includes("[1] Models"))
+  assert.ok(!screen.includes("[1] Models & Fleet"))
+  assert.ok(!screen.includes("Paid-API"))
+  assert.ok(!screen.includes("Fleet Mode"))
   assert.ok(screen.includes("[2] Share & Tunnel"))
-  assert.ok(screen.includes("Choose an AI Model"))
+  assert.ok(screen.includes("Models ("))
   assert.ok(screen.includes("Qwen 3.8 27B"))
   assert.ok(screen.includes("Live GPU Telemetry"))
   assert.ok(!screen.includes("What would you like to do?"))
@@ -195,7 +198,10 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   assert.equal(ctx.models.returnToNetworkAfterStart, true)
   const step2Screen = app.screen().join("\n")
   assert.ok(step2Screen.includes("Step 2 of 2: Pick a Model"), `Expected Step 2 title in:\n${step2Screen}`)
-  assert.ok(step2Screen.includes("Tailscale (http://100.64.0.10:8098/v1)"), `Expected tailnet target in:\n${step2Screen}`)
+  assert.ok(
+    step2Screen.includes("Tailscale") && step2Screen.includes("(http://100.64.0.10:8098/v1)"),
+    `Expected tailnet target in:\n${step2Screen}`,
+  )
 
   // 4. Press '3' -> Chat tab -> Alt+1 returns to Models
   app.press("3")
@@ -604,7 +610,8 @@ test("parseRadianceStats detects stalls/evictions, generateSystemdUnit renders c
   assert.equal(tlsInfo.httpsTailnetBaseUrl, "https://box.example.ts.net:8443/v1")
 
   const presets = discoverPresets()
-  assert.equal(presets[0]?.id, "fleet")
+  assert.equal(presets[0]?.id, "qwen38")
+  assert.equal(presets.some((p) => p.id === "fleet"), false)
 
   const sampleLog = [
     "I server listening on 0.0.0.0:8098",
@@ -671,11 +678,11 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
     ],
   }
 
-  // Model filter narrows dynamically while omitting redundant "fleet" meta-entry
-  const visibleAll = getVisiblePresets(ctx.models, ctx.telemetry)
+  // Model filter narrows dynamically; real models only (no fake "fleet" entry)
+  const visibleAll = getVisiblePresets(ctx.models)
   assert.equal(visibleAll.some((p) => p.id === "fleet"), false)
   ctx.models.filterQuery = "gemma4"
-  const filtered = getVisiblePresets(ctx.models, ctx.telemetry)
+  const filtered = getVisiblePresets(ctx.models)
   assert.ok(filtered.some((p) => p.id === "gemma4"))
   assert.equal(filtered.some((p) => p.id === "qwen38"), false)
   ctx.models.filterQuery = ""
@@ -688,7 +695,9 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   app.settle()
   assert.equal(ctx.screen, "models")
   const modelsScreen = app.screen().join("\n")
-  assert.ok(modelsScreen.includes("Fleet Models"), `Expected Fleet Models title:\n${modelsScreen}`)
+  assert.ok(modelsScreen.includes("Models ("), `Expected Models title:\n${modelsScreen}`)
+  assert.ok(!modelsScreen.includes("Paid-API"))
+  assert.ok(!modelsScreen.includes("Fleet Mode"))
   assert.ok(modelsScreen.includes("[LIVE]"), `Expected [LIVE] badge:\n${modelsScreen}`)
   assert.ok(modelsScreen.includes("[STANDBY]"), `Expected [STANDBY] badge:\n${modelsScreen}`)
   assert.ok(!modelsScreen.includes("Another model is already running"))
@@ -717,7 +726,9 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   assert.ok(formatHelpText().includes("radtui models"))
   assert.ok(formatHelpText().includes("radtui tunnel"))
   assert.ok(formatHelpText().includes("radtui autotune"))
+  assert.ok(!formatHelpText().includes("Paid-API"))
   assert.ok(formatGuideText().includes("radtui autotune"))
+  assert.ok(!formatGuideText().includes("Paid-API"))
 })
 
 test("LAN mode is not hijacked by Tailscale HTTPS, recipes parse $CALIB/--set flags cleanly, and Convert filters incompatible models", () => {

@@ -18,22 +18,22 @@ Multi-language Terminal Control Center and CLI combining a **Rust native core (`
 
 ```bash
 radtui                        # Open 5-Tab Workspace (1-5 Tabs, Ctrl+K Palette, ? Keymap Help)
-radtui start qwen38 --lan     # Start Qwen 3.8 27B on real LAN IP (:8098/v1)
+radtui start qwen38 --lan     # Start Qwen 3.8 27B with native auto-switch & idle VRAM unload
 radtui tunnel status          # Inspect native Vallum 0x0007 pin & peer ACL
 radtui tunnel serve --daemon  # Expose local Radiance over PQC encrypted tunnel (:9443)
-radtui fleet status           # Inspect resident/standby fleet models & queues
+radtui fleet status           # Inspect loaded/standby models & live queues
 radtui omh qwen38             # Start Qwen 3.8 27B -> open local OMH -> clean stop on exit
 radtui doctor                 # Diagnostics: radcore, drives, VRAM/ports, UFW, Tailscale, Vallum PQC
 ```
 
 ## 5-Tab Workspace & Keys
 
-- **`Ctrl+K`**: Fuzzy Command Palette (jump to any tab, start Qwen 3.8 / Fleet, change LAN/Tailnet/Localhost bind, toggle Vallum PQC Tunnel, copy remote OMH command, test API, rescan drives)
+- **`Ctrl+K`**: Fuzzy Command Palette (jump to any tab, start Qwen 3.8 / Gemma 4, unload VRAM, change LAN/Tailnet/Localhost bind, toggle Vallum PQC Tunnel, copy remote OMH command, test API, rescan drives)
 - **`1`–`5`**: Switch between tabs directly (`Alt+1`..`Alt+5` when inside Chat)
 - **`?`**: Context-aware Keymap & Quick Guide (`Esc` goes back cleanly)
 
 ### Tabs
-1. **`[1] Models & Fleet`**: Auto-discovered `.rad` models across PC & attached drives, live `@json-render/tui` VRAM `Meter` + `Sparkline` telemetry, Fleet warm/unload/auto-tune (`[u]`, `[t]`, `[a]`), `/` filter, and `[r]` rescan.
+1. **`[1] Models`**: Auto-discovered `.rad` models across PC & attached drives, live `@json-render/tui` VRAM `Meter` + `Sparkline` telemetry, native hot-swap / idle VRAM unload (`[u]`, `[t]`, `[a]`), `/` filter, and `[r]` rescan.
 2. **`[2] Share & Tunnel`**: Clear 4-mode access picker (`Home LAN`, `Vallum PQC Tunnel 0x0007`, `Tailscale Tailnet`, `This Computer Only`), exact UFW rule for LAN/Tailscale, interactive `[v]` PQC Server start/stop & `[p]` Peer Pin allowlist, `[t]` API self-test, `[y]` copy OMH command, and `[k]` API password toggle.
 3. **`[3] Chat`**: Streaming chat playground with optional `@json-render/core` visual UI cards (`Ctrl+G`).
 4. **`[4] Hub & Convert`**: Press `[m]` to switch between **Local Convert** (deduplicated model list, `[u]` unsupported toggle, `radcore preflight` validation, 3-step recipe + context wizard) and **Hugging Face Hub** (`[f]` feeds, `/` search, `hf` download + auto-convert to `.rad`).

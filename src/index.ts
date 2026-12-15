@@ -1,4 +1,5 @@
 #!/usr/bin/env -S node --no-warnings
+import { existsSync } from "node:fs"
 import {
   type AppOptions,
   createKeymap,
@@ -75,7 +76,7 @@ export type WorkspaceTabId = "models" | "network" | "chat" | "hub" | "logs"
 export type ScreenId = WorkspaceTabId | "home" | "download" | "convert"
 
 const WORKSPACE_TABS: ReadonlyArray<{ value: WorkspaceTabId; label: string }> = [
-  { value: "models", label: " [1] Models & Fleet " },
+  { value: "models", label: " [1] Models " },
   { value: "network", label: " [2] Share & Tunnel " },
   { value: "chat", label: " [3] Chat " },
   { value: "hub", label: " [4] Hub & Convert " },
@@ -323,13 +324,16 @@ export function createRadTuiApp(
     })
   }
 
-  const launchTargetModel = (targetId: string, friendly: string) => {
+  const launchTargetModel = (targetId: string, friendly: string, autoWarmFleetId?: string) => {
     const displayHost = getDisplayHost(ctx.userConfig.bindMode, ctx.telemetry)
+    const effectiveTarget = autoWarmFleetId ? "fleet" : targetId
     const cleanProgress = (line: string) => line.replace(/\b0\.0\.0\.0\b/g, displayHost)
-    ctx.models.busyMessage = `Starting ${friendly} on ${displayHost}:${ctx.userConfig.port} (~35–95s)...`
+    ctx.models.busyMessage = autoWarmFleetId
+      ? `Starting Radiance & warming ${friendly} on ${displayHost}:${ctx.userConfig.port}...`
+      : `Starting ${friendly} on ${displayHost}:${ctx.userConfig.port} (~35–95s)...`
     notify(`Starting ${friendly}...`)
     startRadianceServer(
-      targetId,
+      effectiveTarget,
       ctx.userConfig,
       ctx.telemetry,
       (line) => {
@@ -337,13 +341,36 @@ export function createRadTuiApp(
         hooks?.redraw?.()
       },
       (code) => {
+        if (code === 0 && autoWarmFleetId) {
+          ctx.models.busyMessage = `Warming ${friendly} into VRAM...`
+          hooks?.redraw?.()
+          const warmTel = {
+            ...ctx.telemetry,
+            serverRunning: true,
+            serverHost: resolveBindHost(ctx.userConfig.bindMode, ctx.telemetry),
+            serverPort: ctx.userConfig.port,
+          }
+          void manageFleetModel(ctx.userConfig, warmTel, autoWarmFleetId, "load").then((res) => {
+            ctx.models.busyMessage = res.ok ? "" : `Warm failed: ${res.message}`
+            if (res.ok) {
+              if (ctx.models.returnToNetworkAfterStart) {
+                ctx.models.returnToNetworkAfterStart = false
+                ctx.screen = "network"
+              } else {
+                notify(`${friendly} is live on http://${displayHost}:${ctx.userConfig.port}/v1!`)
+              }
+            } else {
+              notify(`Could not warm ${friendly}: ${res.message}`)
+            }
+            void triggerTelemetryRefresh()
+          })
+          return
+        }
         ctx.models.busyMessage = code === 0 ? "" : `Could not start (${code})`
         if (code === 0) {
           if (ctx.models.returnToNetworkAfterStart) {
             ctx.models.returnToNetworkAfterStart = false
             ctx.screen = "network"
-          } else if (targetId === "fleet") {
-            notify("Fleet daemon ready! Pick any model below to warm & use it.")
           } else {
             notify(`${friendly} is ready on http://${displayHost}:${ctx.userConfig.port}/v1!`)
           }
@@ -356,6 +383,13 @@ export function createRadTuiApp(
   const startModelById = (targetId: string) => {
     const preset = ctx.models.presets.find((p) => p.id === targetId)
     const friendly = preset?.friendlyName ?? targetId
+    const canNativeAutoSwitch = Boolean(
+      preset?.inFleet &&
+        preset.fleetId &&
+        existsSync(PATHS.fleetYaml) &&
+        !ctx.userConfig.ctxOverride &&
+        !ctx.userConfig.kvOverride,
+    )
 
     if (ctx.telemetry.fleet) {
       const fm = preset ? matchFleetEntry(preset, ctx.telemetry) : undefined
@@ -371,12 +405,12 @@ export function createRadTuiApp(
           notify(`${friendly} is still loading into VRAM...`)
           return
         }
-        ctx.models.busyMessage = `Warming ${friendly} in Fleet...`
+        ctx.models.busyMessage = `Warming ${friendly} into VRAM...`
         notify(`Warming ${friendly} into VRAM...`)
         void manageFleetModel(ctx.userConfig, ctx.telemetry, fm.id, "load").then((res) => {
           ctx.models.busyMessage = res.ok ? "" : `Warm failed: ${res.message}`
           void triggerTelemetryRefresh()
-          notify(res.ok ? `${friendly} is live in Fleet!` : `Could not warm ${friendly}: ${res.message}`)
+          notify(res.ok ? `${friendly} is live!` : `Could not warm ${friendly}: ${res.message}`)
         })
         return
       }
@@ -384,7 +418,7 @@ export function createRadTuiApp(
         autotuneModelById(targetId)
         return
       }
-      notify("Select any .rad model to wake or auto-tune into Fleet.")
+      notify("Select any .rad model to wake or auto-tune.")
       return
     }
 
@@ -407,12 +441,12 @@ export function createRadTuiApp(
           hooks?.redraw?.()
         },
         () => {
-          launchTargetModel(targetId, friendly)
+          launchTargetModel(targetId, friendly, canNativeAutoSwitch ? preset?.fleetId : undefined)
         },
       )
       return
     }
-    launchTargetModel(targetId, friendly)
+    launchTargetModel(targetId, friendly, canNativeAutoSwitch ? preset?.fleetId : undefined)
   }
 
   const rebindRunningServer = (targetMode: BindMode) => {
@@ -592,13 +626,14 @@ export function createRadTuiApp(
   ])
 
   const buildPaletteActions = (): PaletteAction[] => [
-    { id: "tab-models", category: "Tab", label: "Models & Fleet", shortcut: "1", run: () => switchWorkspaceTab("models") },
+    { id: "tab-models", category: "Tab", label: "Models", shortcut: "1", run: () => switchWorkspaceTab("models") },
     { id: "tab-network", category: "Tab", label: "Share & Tunnel", shortcut: "2", run: () => switchWorkspaceTab("network") },
     { id: "tab-chat", category: "Tab", label: "Chat Playground", shortcut: "3", run: () => switchWorkspaceTab("chat") },
     { id: "tab-hub", category: "Tab", label: "Hub & Convert (.rad / HF)", shortcut: "4", run: () => switchWorkspaceTab("hub") },
     { id: "tab-logs", category: "Tab", label: "Monitor & Logs", shortcut: "5", run: () => switchWorkspaceTab("logs") },
     { id: "start-qwen38", category: "Serve", label: "Start Qwen 3.8 27B (Recommended)", run: () => startModelById("qwen38") },
-    { id: "start-fleet", category: "Serve", label: "Start Fleet Mode (Multi-Model)", run: () => startModelById("fleet") },
+    { id: "start-gemma4", category: "Serve", label: "Start Gemma 4 E4B (Fast + Vision)", run: () => startModelById("gemma4") },
+    { id: "unload-vram", category: "Serve", label: "Unload Active Model to 0 GB Standby", run: () => unloadResidentFleetModel() },
     { id: "stop-server", category: "Serve", label: "Stop Background Server (Free VRAM)", run: () => stopActiveServer(false) },
     { id: "bind-lan", category: "Share", label: "Set Network Access: Home LAN", run: () => applyBindModeChoice("lan") },
     { id: "bind-tailnet", category: "Share", label: "Set Network Access: Tailscale Tailnet", run: () => applyBindModeChoice("tailnet") },
@@ -798,7 +833,7 @@ export function createRadTuiApp(
               const lines = [
                 "5-Tab Workspace:  [1] Models   [2] Share/PQC   [3] Chat   [4] Hub   [5] Monitor",
                 "Global Keys    :  Ctrl+K Command Palette   ·   ↑/↓ Navigate   ·   Enter Run   ·   Esc Back",
-                "Recommended    :  Qwen 3.8 27B (64K context, 100% VRAM) or Fleet Mode",
+                "Recommended    :  Qwen 3.8 27B (64K context, 100% VRAM) — hot-swaps & unloads automatically",
                 "Vallum PQC     :  Suite 0x0007 (decaf448 + sntrup761 + HQC-128) via native radcore",
                 "",
                 "Active Tab Shortcuts:",

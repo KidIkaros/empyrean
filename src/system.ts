@@ -871,16 +871,6 @@ export function discoverPresets(): PresetItem[] {
     summary: string
   }> = [
     {
-      id: "fleet",
-      friendlyName: "Always-On Multi-Model Fleet",
-      yaml: join(PATHS.deployDir, "fleet.yaml"),
-      badge: "★ Paid-API Mode",
-      tagline: "One server, on-demand model switching, idle VRAM unload, hot reload",
-      vramNote: "0 GB idle · loads requested model automatically",
-      benchKey: byLabel.has("radiance-qwen38-tuned") ? "radiance-qwen38-tuned" : "radiance-qwen38",
-      summary: "Single persistent endpoint serving Qwen 3.8 27B, Gemma 4 E4B, and Qwen 4 35B on demand with TTL unload and hot reload.",
-    },
-    {
       id: "qwen38",
       friendlyName: "Qwen 3.8 27B",
       yaml: join(PATHS.deployDir, "qwen3.8-27b-highctx.yaml"),
@@ -926,24 +916,17 @@ export function discoverPresets(): PresetItem[] {
   for (const k of known) {
     if (!existsSync(k.yaml)) continue
     const parsed = parseSimplePresetYaml(k.yaml)
-    if (k.id !== "fleet") {
-      seenRadPaths.add(parsed.radPath)
-    }
+    seenRadPaths.add(parsed.radPath)
     let sizeGiB: number | null = null
-    if (k.id !== "fleet") {
-      try {
-        if (parsed.radPath && existsSync(parsed.radPath)) {
-          sizeGiB = statSync(parsed.radPath).size / 1024 ** 3
-        }
-      } catch {
-        // unmounted or inaccessible
+    try {
+      if (parsed.radPath && existsSync(parsed.radPath)) {
+        sizeGiB = statSync(parsed.radPath).size / 1024 ** 3
       }
+    } catch {
+      // unmounted or inaccessible
     }
     const bench = k.benchKey ? byLabel.get(k.benchKey) : undefined
-    const fleetMatch =
-      k.id === "fleet"
-        ? undefined
-        : fleetByPath.get(parsed.radPath) ?? fleetByBase.get(basename(parsed.radPath))
+    const fleetMatch = fleetByPath.get(parsed.radPath) ?? fleetByBase.get(basename(parsed.radPath))
     presets.push({
       id: k.id,
       friendlyName: k.friendlyName,
@@ -953,12 +936,12 @@ export function discoverPresets(): PresetItem[] {
       vramNote: k.vramNote,
       sourceType: "preset",
       yamlPath: k.yaml,
-      radPath: k.id === "fleet" ? "" : parsed.radPath,
-      modelId: k.id === "fleet" ? "default (fleet)" : parsed.modelId,
+      radPath: parsed.radPath,
+      modelId: parsed.modelId,
       sizeGiB,
       ctx: parsed.ctx,
-      kv: k.id === "fleet" ? "i4r / i8" : parsed.kv,
-      placement: k.id === "fleet" ? "on_demand" : parsed.placement,
+      kv: parsed.kv,
+      placement: parsed.placement,
       summary: k.summary,
       benchScore: bench?.score,
       benchDecode: bench?.decodeRange,
@@ -966,7 +949,7 @@ export function discoverPresets(): PresetItem[] {
       fleetId: fleetMatch?.id,
       fleetAliases: fleetMatch?.aliases,
       inFleet: Boolean(fleetMatch),
-      driveLabel: k.id === "fleet" ? "all drives" : describeDriveLabel(parsed.radPath),
+      driveLabel: describeDriveLabel(parsed.radPath),
     })
   }
 
@@ -987,9 +970,9 @@ export function discoverPresets(): PresetItem[] {
         id: full,
         friendlyName: name,
         label: name,
-        badge: fleetMatch ? "In Fleet" : `Local (${drive})`,
+        badge: fleetMatch ? "Auto-Switch Ready" : `Local (${drive})`,
         tagline: fleetMatch
-          ? `Registered in Fleet (${sizeGiB.toFixed(1)} GB · ${drive})`
+          ? `Ready for instant switching (${sizeGiB.toFixed(1)} GB · ${drive})`
           : `Auto-discovered .rad (${sizeGiB.toFixed(1)} GB · ${drive})`,
         vramNote: `${sizeGiB.toFixed(1)} GB container · ${fleetMatch?.placement || "auto"}`,
         sourceType: "rad",

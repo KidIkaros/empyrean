@@ -41,8 +41,8 @@ export function getHomeMenuItems(
       return [
         {
           value: "models",
-          label: "▶   Pick / Switch Fleet Model",
-          hint: "Browse all PC & SSD .rad models, warm any model on demand, or auto-tune & add new ones.",
+          label: "▶   Pick / Switch Model",
+          hint: "Browse all PC & SSD .rad models, load/swap cleanly on demand, or auto-tune new ones.",
         },
         {
           value: "chat",

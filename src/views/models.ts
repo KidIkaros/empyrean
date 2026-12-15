@@ -27,8 +27,8 @@ export function matchFleetEntry(p: PresetItem, tel: TelemetrySnapshot): FleetMod
   )
 }
 
-export function getVisiblePresets(st: ModelsState, tel?: TelemetrySnapshot): PresetItem[] {
-  const base = tel?.fleet ? st.presets.filter((p) => p.id !== "fleet") : st.presets
+export function getVisiblePresets(st: ModelsState): PresetItem[] {
+  const base = st.presets
   const q = st.filterQuery.trim().toLowerCase()
   if (!q) return base
   return base.filter((p) => {
@@ -57,7 +57,6 @@ function describeBindMode(mode: BindMode, tel: TelemetrySnapshot, port: number):
 }
 
 function baseShortName(p: PresetItem): string {
-  if (p.id === "fleet") return "Fleet Mode (★ Paid-API)"
   if (p.id === "qwen38") return "Qwen 3.8 27B (★ Best)"
   if (p.id === "gemma4") return "Gemma 4 E4B (⚡ Fast)"
   if (p.id === "qwen4-df2") return "Qwen 4 35B · DFlash2"
@@ -78,7 +77,7 @@ export function renderModelsView(
   const [leftRect, rightRect] = split(rect, "columns", [leftW, -1], 2)
   if (!leftRect || !rightRect) return
 
-  const visible = getVisiblePresets(st, tel)
+  const visible = getVisiblePresets(st)
 
   const shortListLabel = (p: PresetItem): string => {
     if (!tel.fleet) {
@@ -144,11 +143,9 @@ export function renderModelsView(
   }
 
   if (listRect) {
-    const titlePrefix = tel.fleet
-      ? ` Fleet Models (${visible.length} found) `
-      : st.returnToNetworkAfterStart
-        ? " Step 2 of 2: Pick a Model "
-        : ` Choose an AI Model (${visible.length} found) `
+    const titlePrefix = st.returnToNetworkAfterStart
+      ? " Step 2 of 2: Pick a Model "
+      : ` Models (${visible.length} found) `
     const listInner = drawBox(frame.cells, listRect, {
       border: "rounded",
       title: titlePrefix,
@@ -202,17 +199,17 @@ export function renderModelsView(
       ? !preset
         ? "Press [r] to rescan local PC & SSD drives for .rad containers."
         : !fleetEntry
-          ? `Found on disk (${preset.driveLabel || "local"}) — not in fleet.yaml yet. Enter = Auto-Tune & Add, then warm.`
+          ? `Found on disk (${preset.driveLabel || "local"}) — Enter = Auto-Tune & Load into VRAM.`
           : isFleetResident
-            ? `● LIVE in Fleet · Enter = Open Chat · [u] = Unload to standby · [t] = Auto-Tune`
+            ? `● LIVE now · Enter = Open Chat · [u] = Unload VRAM to standby · [x] = Stop server`
             : isFleetLoading
               ? `◐ Loading into VRAM (${fleetEntry.loadPhase || "preparing"})...`
-              : `○ Standby in Fleet · Enter = Warm & Switch · [t] = Auto-Tune`
+              : `○ Standby · Enter = Load & Hot-Swap · [t] = Auto-Tune`
       : isThisRunning
-        ? `Running now · Enter = Stop & free GPU memory`
+        ? `● LIVE now · Enter = Stop & free GPU memory · [x] = Stop server`
         : tel.serverRunning
-          ? `Another model is running · Enter = Stop it & switch to ${preset?.friendlyName ?? "this model"}`
-          : `Ready · Enter = Start ${preset?.friendlyName ?? "this model"} on ${describeBindMode(cfg.bindMode, tel, cfg.port)}`
+          ? `Another model is running · Enter = Switch to ${preset?.friendlyName ?? "this model"}`
+          : `Ready · Enter = Start ${preset?.friendlyName ?? "this model"} on ${describeBindMode(cfg.bindMode, tel, cfg.port)} (auto-switch enabled)`
 
   const detailSpec: Spec = {
     root: "detail-root",
@@ -225,7 +222,7 @@ export function renderModelsView(
       "summary-panel": {
         type: "Panel",
         props: {
-          title: preset ? `${preset.friendlyName} · ${fleetEntry ? `Fleet (${fleetEntry.state})` : preset.badge}` : "Model Details",
+          title: preset ? `${preset.friendlyName} · ${fleetEntry ? fleetEntry.state.toUpperCase() : preset.badge}` : "Model Details",
           tone: isThisRunning ? "success" : isFleetLoading ? "warning" : "primary",
         },
         children: ["hero-card", "gpu-meter", "info-kv"],
@@ -265,7 +262,7 @@ export function renderModelsView(
                 { key: "GPU Fit", value: preset.vramNote },
                 {
                   key: "Hermes Quality",
-                  value: preset.benchScore ? `${preset.benchScore} agentic tasks passed` : preset.inFleet ? "Registered in Fleet" : "Auto-discovered on disk",
+                  value: preset.benchScore ? `${preset.benchScore} agentic tasks passed` : preset.inFleet ? "Auto-switch ready" : "Auto-discovered on disk",
                 },
                 {
                   key: "Context Window",
@@ -282,7 +279,7 @@ export function renderModelsView(
       "action-banner": {
         type: "AlertBanner",
         props: {
-          title: isThisRunning ? "Live Now" : tel.fleet ? "Fleet Action" : "How to Start",
+          title: isThisRunning ? "Live Now" : tel.fleet ? "Instant Switch" : "How to Start",
           message: actionHint,
           severity: st.busyMessage ? "warning" : isThisRunning ? "success" : "info",
         },
@@ -372,9 +369,9 @@ export function renderModelsView(
               `[b] Network Access : ${describeBindMode(cfg.bindMode, tel, cfg.port)}`,
               `[c] Context Limit  : ${cfg.ctxOverride ? `${cfg.ctxOverride} tokens` : "Preset default"}`,
               `[k] KV Cache Mode  : ${cfg.kvOverride || "Preset default"}`,
-              `[t] Auto-Tune Model: Run native rad-autotune & add to Fleet`,
+              `[t] Auto-Tune Model: Run native rad-autotune & register for switching`,
               `[r] Rescan Drives  : Scan PC & SSDs for new .rad containers`,
-              `[u] Unload Fleet   : Unload active Fleet model to 0 GB standby`,
+              `[u] Unload VRAM    : Unload active model to 0 GB standby`,
               `[x] Stop Server    : Cleanly shut down running server`,
               "",
               `API Host Now: ${buildEndpointInfo(cfg, tel).openAiBaseUrl}`,

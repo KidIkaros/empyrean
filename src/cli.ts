@@ -99,14 +99,14 @@ Endpoints, Vallum PQC Tunnel & Agent Tools:
   radtui proxy start|stop|status  Manage named local URL (http://radiance.localhost:1355 via portless)
   radtui mcp                      Run stdio MCP server (tui/agent) for driving a live radtui UI
 
-Fleet Lifecycle (Multi-Model Paid-API Mode):
-  radtui fleet [status]           Show resident/standby fleet models, aliases, and queues
+Multi-Model Auto-Switch & Native Tuning:
+  radtui fleet [status]           Inspect loaded/standby models, aliases, and live queues
   radtui fleet warm|unload|park <model>
-                                  Pre-warm or unload a fleet model immediately
+                                  Pre-warm or unload a model immediately (free VRAM without exit)
   radtui fleet reload             Hot-reload fleet.yaml via POST /admin/reload without dropping clients
   radtui models [--json]          Scan local PC & SSDs for .rad containers + convertible HF/GGUF models
   radtui autotune <model.rad> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx]
-                                  Run native rad-autotune on a .rad (and optionally add to fleet.yaml)
+                                  Run native rad-autotune on a .rad (and register for auto-switch)
 
 Hugging Face Download & Auto-Convert:
   radtui search <query> [--limit N]  Search Hugging Face repos ([RAD] vs [AUTO-CONVERT])
@@ -122,7 +122,7 @@ Monitoring & Systemd Service:
   radtui watch [--once] [--interval 2] [--lines 8]
                                   Stream live GPU VRAM, /stats queue/stalls, and log tail
   radtui service <action>         install|start|stop|status|uninstall radtui-radiance.service
-    --fleet                       Install always-on multi-model fleet on localhost (with --https)
+    --fleet                       Enable native multi-model scheduler daemon under systemd
     --preset ID                   Preset to run under systemd (default: qwen38)
     --tailnet | --lan | --localhost
     --port N                      Listen port (default: 8098)
@@ -141,9 +141,7 @@ export function formatGuideText(): string {
   Radiance & OMH Quick Cheat Sheet (RX 9060 XT · 16 GiB VRAM)
 ====================================================================
 
-1. Best Daily Models & Always-On Fleet
-   • fleet     Multi-Model Fleet       [★ Paid-API Mode]
-               Always-on daemon on :8098; loads qwen38 / gemma4 / qwen4 on demand & unloads when idle
+1. Best Daily Models (Native Auto-Switch & Idle VRAM Unload Included)
    • qwen38    Qwen 3.8 27B + DFlash2  [★ Best for OMH & coding]
                Fits 100% in VRAM at 64K ctx · 62-82 tok/s · passes OMH 3/3
                Always pass '--reasoning medium' (radtui omh adds it automatically!)
@@ -152,11 +150,10 @@ export function formatGuideText(): string {
    • qwen4-df2 Qwen 4 35B MoE DFlash2  [Large MoE, hybrid GPU + RAM]
    • qwen4     Qwen 4 35B MoE MTP      [Large MoE, hybrid GPU + RAM]
 
-2. Everyday OMH & Paid-API Flow
-   radtui service install --fleet      Run always-on Fleet via systemd --user
-   radtui service start                Start background daemon (+ restart on failure)
+2. Everyday OMH & Multi-Model Flow
+   radtui start qwen38                 Starts daemon & warms Qwen 3.8 (auto-swaps/unloads idle VRAM)
+   radtui fleet status | reload        Inspect resident/standby models or hot-reload fleet.yaml
    radtui https enable                 Expose HTTPS URL via Tailscale (:8443 -> :8098)
-   radtui fleet status | reload        Inspect models or hot-reload fleet.yaml live
    radtui omh qwen38                   Start Qwen 3.8 27B -> open OMH -> auto-stop on exit
    radtui omh qwen38 --keep-alive      Keep Radiance loaded after OMH exits
    radtui stop                         Stop Radiance manually and free GPU VRAM
@@ -385,6 +382,7 @@ export async function cmdTest(cfg: RadTuiUserConfig): Promise<number> {
 export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
   let target = ""
   let bindModeOverride: "tailnet" | "lan" | "localhost" | "" = ""
+  let singleMode = false
   const extraFlags: string[] = []
   let i = 0
   while (i < args.length) {
@@ -401,6 +399,11 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
     }
     if (a === "--localhost") {
       bindModeOverride = "localhost"
+      i++
+      continue
+    }
+    if (a === "--single") {
+      singleMode = true
       i++
       continue
     }
@@ -426,9 +429,10 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
     console.error("Cannot bind --tailnet: Tailscale is offline or has no IP. Run 'tailscale up' or use '--lan'.")
     return 1
   }
+  const presets = discoverPresets()
   if (!target) {
     if (process.stdin.isTTY && process.stdout.isTTY) {
-      const picked = await pickPresetInteractive(discoverPresets(), "Choose a Radiance model to start:")
+      const picked = await pickPresetInteractive(presets, "Choose a Radiance model to start:")
       if (!picked) {
         console.log("Cancelled.")
         return 1
@@ -439,7 +443,31 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
     }
   }
 
-  const scriptArgs = [PATHS.serveScript, "start", target]
+  const pickedPreset = presets.find(
+    (p) => p.id === target || p.fleetId === target || p.fleetAliases?.includes(target) || p.radPath === target,
+  )
+  const useNativeScheduler = Boolean(
+    target !== "fleet" &&
+      !singleMode &&
+      !extraFlags.includes("--ctx") &&
+      !extraFlags.includes("--kv") &&
+      !cfg.ctxOverride &&
+      !cfg.kvOverride &&
+      pickedPreset?.inFleet &&
+      pickedPreset.fleetId &&
+      fsExists(PATHS.fleetYaml),
+  )
+
+  if (useNativeScheduler && tel.serverRunning && tel.fleet && pickedPreset?.fleetId) {
+    const res = await manageFleetModel(cfg, tel, pickedPreset.fleetId, "load")
+    if (res.ok) {
+      console.log(`✔ Switched active model to ${pickedPreset.friendlyName} (${pickedPreset.fleetId})`)
+      return 0
+    }
+  }
+
+  const launchTarget = useNativeScheduler ? "fleet" : target
+  const scriptArgs = [PATHS.serveScript, "start", launchTarget]
   if (!extraFlags.includes("--host")) {
     const chosenBind = bindModeOverride || cfg.bindMode
     scriptArgs.push("--host", resolveBindHost(chosenBind, tel))
@@ -458,7 +486,9 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
   }
   scriptArgs.push(...extraFlags)
 
-  const spin = process.stdout.isTTY ? spinner({ message: `Starting Radiance (${target})...` }) : null
+  const spin = process.stdout.isTTY
+    ? spinner({ message: useNativeScheduler ? `Starting Radiance & warming ${pickedPreset?.friendlyName ?? target}...` : `Starting Radiance (${target})...` })
+    : null
   const { code, lines } = await captureStartScript(scriptArgs, (line) => {
     if (spin) {
       spin.update(line.slice(0, 78))
@@ -475,7 +505,16 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
     return code
   }
 
-  spin?.stop(`Radiance (${target}) is ready!`)
+  if (useNativeScheduler && pickedPreset?.fleetId) {
+    const preWarmTel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
+    const warmRes = await manageFleetModel(cfg, preWarmTel, pickedPreset.fleetId, "load")
+    if (!warmRes.ok) {
+      spin?.fail(`Daemon started, but warming ${pickedPreset.friendlyName} failed: ${warmRes.message}`)
+      return 1
+    }
+  }
+
+  spin?.stop(`Radiance (${pickedPreset?.friendlyName ?? target}) is ready!`)
   const postTel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   const info = buildEndpointInfo(cfg, postTel)
   console.log(`  OpenAI Base URL  : ${info.openAiBaseUrl}`)

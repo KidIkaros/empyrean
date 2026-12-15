@@ -1,6 +1,6 @@
 ---
 name: radiance-rx9060xt
-description: Control Radiance inference on AMD Radeon RX 9060 XT (16 GB VRAM), manage multi-model Fleet mode, expose LAN or post-quantum Vallum 0x0007 tunnels, convert checkpoints to .rad, and connect oh-my-hermes (omh).
+description: Control Radiance inference on AMD Radeon RX 9060 XT (16 GB VRAM), use native multi-model hot-swap and idle VRAM unloading, expose LAN or post-quantum Vallum 0x0007 tunnels, convert checkpoints to .rad, and connect oh-my-hermes (omh).
 ---
 
 # Radiance RX 9060 XT Control (`radtui` + `radcore`)
@@ -16,15 +16,16 @@ radtui tunnel status      # Show Vallum 0x0007 identity pin (decaf448 + sntrup76
 radtui doctor             # Validate radcore, drives, VRAM/ports, UFW, Tailscale, Vallum PQC, OMH
 ```
 
-## Serving Models & Fleet Mode
+## Serving Models & Native Hot-Swap
 
 1. **Start recommended daily driver (`qwen38` — Qwen 3.8 27B + DFlash2, 64K ctx):**
+   Starting any registered model launches Radiance with native on-demand scheduling, hot-swap, and idle VRAM unloading automatically:
    ```bash
    radtui start qwen38 --lan
    ```
-2. **Always-on Multi-Model Fleet (`fleet.yaml` hot-reload):**
+2. **Manage loaded/standby models & hot-reload (`fleet.yaml`):**
    ```bash
-   radtui start fleet --localhost
+   radtui fleet status
    radtui fleet warm qwen38
    radtui fleet unload qwen38
    ```
