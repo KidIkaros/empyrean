@@ -2074,7 +2074,7 @@ export function buildVallumBridgeCommand(vallum: VallumSettings, port: number, t
 
 export interface StreamChatCallbacks {
   onDelta: (textChunk: string) => void
-  onDone: (stats: { ttftMs: number; totalMs: number; tokens: number; tokPerSec: number }) => void
+  onDone: (stats: { ttftMs: number; totalMs: number; tokens: number; reasoningTokens: number; tokPerSec: number }) => void
   onError: (msg: string) => void
 }
 
@@ -2093,6 +2093,7 @@ export async function streamChatCompletion(
   let firstTokAt: number | null = null
   let chunkCount = 0
   let usageCompletionTokens = 0
+  let usageReasoningTokens = 0
 
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" }
@@ -2132,11 +2133,14 @@ export async function streamChatCompletion(
         if (payload === "[DONE]") continue
         try {
           const parsed = JSON.parse(payload) as {
-            usage?: { completion_tokens?: number }
+            usage?: { completion_tokens?: number; completion_tokens_details?: { reasoning_tokens?: number } }
             choices?: Array<{ delta?: { content?: string } }>
           }
           if (parsed.usage?.completion_tokens) {
             usageCompletionTokens = parsed.usage.completion_tokens
+          }
+          if (parsed.usage?.completion_tokens_details?.reasoning_tokens) {
+            usageReasoningTokens = parsed.usage.completion_tokens_details.reasoning_tokens
           }
           const content = parsed.choices?.[0]?.delta?.content
           if (content) {
@@ -2158,6 +2162,7 @@ export async function streamChatCompletion(
       ttftMs,
       totalMs,
       tokens,
+      reasoningTokens: usageReasoningTokens,
       tokPerSec: tokens > 1 ? (tokens - 1) / genSec : tokens / (totalMs / 1000),
     })
   } catch (err) {

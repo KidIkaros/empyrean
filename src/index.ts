@@ -779,6 +779,15 @@ export function createRadTuiApp(
     { id: "chat-start", keys: ["s"], scope: "chat", label: "start qwen38",
       when: () => !ctx.telemetry.apiReady && ctx.chat.messages.length === 0,
       run: () => startModelById("qwen38") },
+    { id: "chat-effort", keys: ["e"], scope: "chat", label: (c) => `effort: ${c.chat.reasoningEffort || "auto"}`,
+      when: () => ctx.telemetry.apiReady,
+      footerPriority: 25,
+      run: () => {
+        const order = ["", "low", "medium", "high"] as const
+        const nextEffort = order[(order.indexOf(ctx.chat.reasoningEffort as never) + 1) % order.length]!
+        ctx.chat.reasoningEffort = nextEffort
+        notify(`Reasoning effort: ${nextEffort || "model default"}`)
+      } },
     { id: "chat-cards", keys: ["ctrl+g"], scope: "chat", label: "visual cards", run: () => {
       ctx.userConfig.genUiEnabled = !ctx.userConfig.genUiEnabled
       persistConfig()

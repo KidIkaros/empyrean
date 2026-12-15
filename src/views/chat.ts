@@ -32,6 +32,7 @@ export interface ChatState {
   messages: ChatMessage[]
   draft: string
   streaming: boolean
+  reasoningEffort: '' | 'low' | 'medium' | 'high'
   abortCtrl: AbortController | null
   streamState: GenUiStreamState | null
   lastSpecState: GenUiStreamState | null
@@ -46,6 +47,9 @@ export function createInitialChatState(): ChatState {
     messages: [],
     draft: "",
     streaming: false,
+    /* "" means the server/model default; the user cycles low/medium/high with e.
+     * reasoning models can otherwise burn the entire budget thinking and reply empty */
+    reasoningEffort: "" as "" | "low" | "medium" | "high",
     abortCtrl: null,
     streamState: null,
     lastSpecState: null,
@@ -105,7 +109,7 @@ export function sendChatMessage(
 
   const probeHost = getLocalProbeHost(tel.serverRunning ? tel.serverHost : resolveBindHost(cfg.bindMode, tel))
   const baseUrl = `http://${probeHost}:${tel.serverPort || cfg.port}/v1`
-  const reasoning = tel.loadedModelId.includes("qwen3.8") ? "medium" : undefined
+  const reasoning = st.reasoningEffort || (tel.loadedModelId.includes("qwen3.8") ? "medium" : undefined)
 
   streamChatCompletion(
     {
@@ -137,7 +141,14 @@ export function sendChatMessage(
         }
         st.streaming = false
         st.abortCtrl = null
-        const summary = `${Math.round(stats.ttftMs)}ms first token · ${stats.tokPerSec.toFixed(1)} tok/s`
+        /* the silent failure this guards: a reasoning model can spend the whole token
+         * budget thinking and produce an empty reply. An empty bubble reads as a broken
+         * server — the truth is a budget/effort interaction the user can act on */
+        if (!assistantMsg.content.trim() && stats.reasoningTokens > 0) {
+          assistantMsg.content = `(the model spent all ${stats.reasoningTokens} tokens reasoning and produced no reply — press e to lower reasoning effort, or ask again with a tighter question)`
+        }
+        const reasonPart = stats.reasoningTokens > 0 ? ` · ${stats.reasoningTokens} reasoning` : ""
+        const summary = `${Math.round(stats.ttftMs)}ms first token · ${stats.tokPerSec.toFixed(1)} tok/s${reasonPart}`
         assistantMsg.meta = summary
         st.lastStats = summary
         onRedraw()
