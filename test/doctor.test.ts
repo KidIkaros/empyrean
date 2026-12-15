@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert"
 import test from "node:test"
 
-import { analyzeFleetConfigHealth } from "../src/system.ts"
+import { analyzeFleetConfigHealth, assessKvDrift, parseFleetYamlModels } from "../src/system.ts"
 
 // Modeled on the real autotune-clobbered fleet.yaml: hardcoded /mnt paths,
 // prefix-cache-save with no prefix-cache-mib anywhere (the server warns it
@@ -66,4 +66,42 @@ test("analyzeFleetConfigHealth: save+mib paired is not dead config", () => {
   const yaml = "    prefix-cache-save: /a\n    prefix-cache-mib: 256\n    prefix-cache-save: /b\n    prefix-cache-mib: 256\n"
   const health = analyzeFleetConfigHealth(yaml, [], () => true)
   assert.equal(health.deadPrefixEntries, 0)
+})
+
+test("assessKvDrift: block-rounding noise is within calibration", () => {
+  const d = assessKvDrift(135104, 131072)
+  assert.equal(d.severity, "ok")
+  assert.match(d.message, /\+3%/)
+})
+
+test("assessKvDrift: severe underestimate of provisioning means overestimating capacity — dangerous drift", () => {
+  // autotune predicts 131072 but the server only provisioned 60% of that:
+  // the estimator overestimates what fits, plans will starve
+  const d = assessKvDrift(78643, 131072)
+  assert.equal(d.severity, "drift")
+  assert.match(d.message, /overestimates/)
+})
+
+test("assessKvDrift: large overprovisioning means the estimator wastes capacity", () => {
+  const d = assessKvDrift(200000, 131072)
+  assert.equal(d.severity, "drift")
+  assert.match(d.message, /underestimates/)
+})
+
+test("assessKvDrift: missing inputs are unknown, never a crash", () => {
+  assert.equal(assessKvDrift(0, 131072).severity, "unknown")
+  assert.equal(assessKvDrift(135104, 0).severity, "unknown")
+})
+
+test("parseFleetYamlModels picks up autotune prediction metadata", async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "radtui-fleet-"))
+  const fp = join(dir, "fleet.yaml")
+  writeFileSync(fp, `server:\n  host: 127.0.0.1\nmodels:\n  some-model:\n    model: /x.rad\n    max-model-len: 65536\n    max-num-seqs: 2\n    metadata:\n      autotuned: true\n      autotune-kv-tokens: 131072\n      autotune-kv-mib: 2212\n`)
+  const entries = parseFleetYamlModels(fp)
+  rmSync(dir, { recursive: true, force: true })
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0]!.autotuneKvTokens, 131072)
 })

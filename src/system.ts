@@ -876,6 +876,8 @@ export interface FleetYamlEntry {
   priority: number
   displayName: string
   role: string
+  /** autotune's prediction of provisioned KV tokens (ctx x seqs at apply time), 0 when unknown */
+  autotuneKvTokens: number
 }
 
 export function parseFleetYamlModels(fleetYamlPath: string): FleetYamlEntry[] {
@@ -912,6 +914,7 @@ export function parseFleetYamlModels(fleetYamlPath: string): FleetYamlEntry[] {
           priority: 0,
           displayName: "",
           role: "",
+          autotuneKvTokens: 0,
         }
         continue
       }
@@ -929,6 +932,9 @@ export function parseFleetYamlModels(fleetYamlPath: string): FleetYamlEntry[] {
           .split(",")
           .map((s) => s.trim().replace(/^['"]|['"]$/g, ""))
           .filter(Boolean)
+      } else if (trimmed.startsWith("autotune-kv-tokens:")) {
+        const n = Number(trimmed.slice(19).trim())
+        if (Number.isFinite(n) && n > 0) cur.autotuneKvTokens = n
       } else if (trimmed.startsWith("max-model-len:")) {
         const n = Number(trimmed.slice(14).trim())
         if (Number.isFinite(n) && n > 0) cur.ctx = n
@@ -2684,6 +2690,45 @@ export interface FleetConfigHealth {
 }
 
 /** Pure fleet.yaml health analysis — separated from IO so it is unit-testable. */
+/**
+ * Closed-loop calibration: autotune predicts how many KV tokens the server will
+ * provision (ctx x seqs at apply time, written into fleet metadata); the running
+ * server measures reality. Persistent large drift means the estimator's memory
+ * model is miscalibrated for this architecture — plans either starve (measured
+ * far below prediction) or waste (far above). Small positive drift is normal:
+ * the server rounds provisioning up to whole cache blocks.
+ */
+export function assessKvDrift(
+  measuredTokens: number,
+  predictedTokens: number,
+): { severity: "ok" | "drift" | "unknown"; ratio: number; message: string } {
+  if (!measuredTokens || !predictedTokens || predictedTokens <= 0) {
+    return { severity: "unknown", ratio: 0, message: "" }
+  }
+  const ratio = measuredTokens / predictedTokens
+  const pct = Math.round((ratio - 1) * 100)
+  const dir = pct >= 0 ? `+${pct}` : `${pct}`
+  if (ratio < 0.75) {
+    return {
+      severity: "drift",
+      ratio,
+      message: `measured KV backing is ${dir}% vs autotune's prediction — the estimator overestimates this arch; hand-tuned plans may starve`,
+    }
+  }
+  if (ratio > 1.35) {
+    return {
+      severity: "drift",
+      ratio,
+      message: `measured KV backing is ${dir}% vs autotune's prediction — the estimator underestimates this arch; tuned plans leave capacity unused`,
+    }
+  }
+  return {
+    severity: "ok",
+    ratio,
+    message: `measured KV backing within calibration (${dir}% vs prediction)`,
+  }
+}
+
 export function analyzeFleetConfigHealth(
   fleetRaw: string,
   entries: Pick<FleetYamlEntry, "id" | "radPath">[],
@@ -2859,6 +2904,36 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
         category: "KV Cache Headroom",
         status: "pass",
         summary: "server not running — backing is assessed live in the Models tab when serving",
+      })
+    }
+  }
+
+  // 3d. Autotune calibration drift — closes the loop on the estimator. Compares the
+  // prediction autotune recorded in fleet metadata at apply time against what the
+  // running server actually provisioned. Large persistent drift means the memory
+  // model is miscalibrated for the loaded architecture.
+  {
+    const entries = parseFleetYamlModels(PATHS.fleetYaml)
+    const loaded = tel.loadedModelId
+    const entry = entries.find((e) => e.id === loaded || e.aliases.includes(loaded))
+    if (tel.serverRunning && entry && entry.autotuneKvTokens > 0 && tel.liveStats && tel.liveStats.kvTokensTotal > 0) {
+      const drift = assessKvDrift(tel.liveStats.kvTokensTotal, entry.autotuneKvTokens)
+      checks.push({
+        id: "kv-calibration",
+        category: "Autotune Calibration",
+        status: drift.severity === "drift" ? "warn" : "pass",
+        summary: `${entry.id}: ${drift.message}`,
+        fixHint:
+          drift.severity === "drift"
+            ? "Report the measured/predicted pair — it recalibrates kv_pool_mib for this architecture. The prediction lives in fleet.yaml metadata (autotune-kv-tokens)."
+            : undefined,
+      })
+    } else if (tel.serverRunning && entry && entry.autotuneKvTokens === 0) {
+      checks.push({
+        id: "kv-calibration",
+        category: "Autotune Calibration",
+        status: "pass",
+        summary: `${entry.id}: no autotune prediction recorded — re-run rad-autotune --apply to enable drift tracking`,
       })
     }
   }
