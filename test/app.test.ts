@@ -48,7 +48,7 @@ test("discoverPresets parses placement accurately and filterMatchingRecipes narr
   assert.ok(presets.length >= 4)
   const qwen38 = presets.find((p) => p.id === "qwen38")
   assert.ok(qwen38)
-  assert.equal(qwen38.friendlyName, "Qwen 3.8 27B")
+  assert.equal(qwen38.friendlyName, "Qwen 3.8 27B (DFlash2)") // from fleet metadata display_name, not a hardcoded string
   assert.equal(qwen38.placement, "all_vram")
 
   const recipes = discoverRecipes()

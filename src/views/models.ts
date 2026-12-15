@@ -62,12 +62,10 @@ function describeBindMode(mode: BindMode, tel: TelemetrySnapshot, port: number):
   return `This computer only (127.0.0.1:${port})`
 }
 
+/* the list label is the preset's own data-driven identity — no id-keyed hardcoding,
+ * so a model the fleet.yaml curates (or autotune adds) presents exactly like the rest */
 function baseShortName(p: PresetItem): string {
-  if (p.id === "qwen38") return "Qwen 3.8 27B (★ Best)"
-  if (p.id === "gemma4") return "Gemma 4 E4B (⚡ Fast)"
-  if (p.id === "qwen4-df2") return "Qwen 4 35B · DFlash2"
-  if (p.id === "qwen4") return "Qwen 4 35B · MTP"
-  return `· ${p.friendlyName}`
+  return p.label
 }
 
 export interface AdvancedDialogActions {
@@ -104,16 +102,10 @@ export function renderModelsView(
       return baseShortName(p)
     }
     const fm = matchFleetEntry(p, tel)
-    const rawName =
-      p.id === "qwen38"
-        ? "Qwen 3.8 27B"
-        : p.id === "gemma4"
-          ? "Gemma 4 E4B"
-          : p.id === "qwen4-df2"
-            ? "Qwen 4 · DFlash2"
-            : p.id === "qwen4"
-              ? "Qwen 4 · MTP"
-              : p.friendlyName
+    /* narrow-column compression: parentheticals of one token (MTP, DFlash2) distinguish
+     * variants and stay; multi-word ones (Fast + Vision) are tagline noise the detail
+     * pane already shows — keeping them would truncate the live-state badge off the row */
+    const rawName = p.friendlyName.replace(/\s*\(([^)]*\s[^)]*)\)/g, "")
     if (!fm) return `+ ${rawName} [TUNE+ADD]`
     const state = fm.state.toLowerCase()
     if (state === "resident" || state === "open") return `● ${rawName} [LIVE]`

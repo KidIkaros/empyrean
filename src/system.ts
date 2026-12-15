@@ -194,6 +194,7 @@ export interface PresetItem {
   benchColdTtft?: string
   fleetId?: string
   fleetAliases?: string[]
+  fleetPriority?: number
   inFleet?: boolean
   driveLabel?: string
 }
@@ -872,6 +873,9 @@ export interface FleetYamlEntry {
   ctx: number
   kv: string
   placement: string
+  priority: number
+  displayName: string
+  role: string
 }
 
 export function parseFleetYamlModels(fleetYamlPath: string): FleetYamlEntry[] {
@@ -905,6 +909,9 @@ export function parseFleetYamlModels(fleetYamlPath: string): FleetYamlEntry[] {
           ctx: 65536,
           kv: "i8",
           placement: "auto",
+          priority: 0,
+          displayName: "",
+          role: "",
         }
         continue
       }
@@ -929,6 +936,13 @@ export function parseFleetYamlModels(fleetYamlPath: string): FleetYamlEntry[] {
         cur.kv = trimmed.slice(15).trim() || cur.kv
       } else if (trimmed.startsWith("placement:")) {
         cur.placement = trimmed.slice(10).trim() || cur.placement
+      } else if (trimmed.startsWith("priority:")) {
+        const n = Number(trimmed.slice(9).trim())
+        if (Number.isFinite(n)) cur.priority = n
+      } else if (trimmed.startsWith("display_name:")) {
+        cur.displayName = trimmed.slice(13).trim().replace(/^['"]|['"]$/g, "")
+      } else if (trimmed.startsWith("role:")) {
+        cur.role = trimmed.slice(5).trim().replace(/^['"]|['"]$/g, "")
       }
     }
     if (cur) entries.push(cur)
@@ -938,6 +952,101 @@ export function parseFleetYamlModels(fleetYamlPath: string): FleetYamlEntry[] {
   }
 }
 
+/** The card's real total VRAM from sysfs — the same truth the driver reports,
+ * no hardcoded fallback pretending to know the hardware. */
+export function probeGpuVramTotalGiB(): number | null {
+  try {
+    for (const card of readdirSync("/sys/class/drm").filter((d) => /^card\d+$/.test(d))) {
+      try {
+        const raw = readFileSync(`/sys/class/drm/${card}/device/mem_info_vram_total`, "utf8").trim()
+        const bytes = Number(raw)
+        if (Number.isFinite(bytes) && bytes > 1024 ** 3) return Number((bytes / 1024 ** 3).toFixed(2))
+      } catch {
+        // card without vram info (integrated) — keep looking
+      }
+    }
+  } catch {
+    // not on linux or no drm — null falls back to a neutral note
+  }
+  return null
+}
+
+/** Aliases that name what a model is FOR, not the model itself. The canonical short id
+ * (the thing users type and the hub displays) never comes from these role words. */
+const GENERIC_ALIAS_ROLES = new Set(["default", "coding", "fast", "vision", "moe", "chat", "base", "small", "large", "primary"])
+
+/** The user's own short name for a fleet entry: first non-role alias, else the entry id.
+ * qwen38/gemma4/qwen4-df2 all resolve from production fleet.yaml exactly this way. */
+export function canonicalFleetShortId(entry: FleetYamlEntry): string {
+  const meaningful = entry.aliases.filter((a) => !GENERIC_ALIAS_ROLES.has(a.toLowerCase()))
+  return meaningful[0] ?? entry.aliases[0] ?? entry.id
+}
+
+/** Noise tokens in container filenames that say nothing about the model's identity. */
+const FILENAME_NOISE_TOKENS = new Set([
+  "iq3r", "iq4r", "iq6r", "iq8r", "i4r", "i6r", "i8", "s", "v2", "v3", "v4", "v5",
+  "w4a8", "bf16", "fp16", "f16", "highctx", "ple8", "rad",
+])
+
+/** Best-effort human title from a container filename when no display_name exists:
+ * keeps family+size+drafter tokens, drops quant/version noise.
+ * "qwen3.8-27b-iq3r-s-v4" -> "Qwen 3.8 27B", "gemma4-e4b-w4a8" -> "Gemma4 E4B" */
+export function humanizeModelTitle(slug: string): string {
+  /* split on dashes/underscores only: the dot in qwen3.8 or 1.7b is part of the token */
+  const tokens = slug.replace(/\.rad$/, "").split(/[-_]+/).filter(Boolean)
+  const kept: string[] = []
+  for (const t of tokens) {
+    const low = t.toLowerCase()
+    if (FILENAME_NOISE_TOKENS.has(low)) continue
+    if (/^\d+$/.test(t)) continue
+    if (/^\d+(\.\d+)?b$/i.test(t)) {
+      kept.push(t.toUpperCase()) // parameter size: 27b -> 27B
+      continue
+    }
+    if (/^[a-z]+[\d.]*$/i.test(t)) {
+      kept.push(t.length <= 2 ? t.toUpperCase() : t[0]!.toUpperCase() + t.slice(1))
+      continue
+    }
+    kept.push(t)
+  }
+  return kept.join(" ") || slug
+}
+
+/** Every fact in the hub's presentation is sourced from measurement or config — never
+ * hand-written text that goes stale the day the model is retuned. */
+function buildPresetPresentation(input: {
+  sizeGiB: number | null
+  ctx: number
+  kv: string
+  placement: string
+  vramTotalGiB: number
+  benchDecode?: string
+  benchScore?: string
+  inFleet: boolean
+  role: string
+  drive: string
+}): { badge: string; tagline: string; vramNote: string; summary: string } {
+  const sizeText = input.sizeGiB !== null ? `${input.sizeGiB.toFixed(1)} GB` : "size unknown"
+  const ctxK = `${Math.round(input.ctx / 1024)}K`
+  const fitsVram = input.sizeGiB !== null && input.sizeGiB <= input.vramTotalGiB * 0.92
+  const vramNote = input.sizeGiB !== null
+    ? fitsVram
+      ? `${sizeText} · fits VRAM (${input.vramTotalGiB.toFixed(0)} GB card)`
+      : `${sizeText} · needs RAM offload`
+    : `container not found on disk`
+  const facts = [`${ctxK} ctx`, `${input.kv} KV`, sizeText]
+  if (input.benchDecode) facts.push(`${input.benchDecode} measured`)
+  const tagline = facts.join(" · ")
+  const badge = input.role
+    ? input.role[0]!.toUpperCase() + input.role.slice(1)
+    : input.inFleet
+      ? "Auto-Switch Ready"
+      : `Local (${input.drive})`
+  const fitText = fitsVram ? "runs fully in GPU memory" : "uses GPU + system RAM"
+  const summary = `${ctxK} context, ${input.kv} KV cache, ${fitText}.${input.benchScore !== undefined ? ` Bench score ${input.benchScore}.` : ""}`
+  return { badge, tagline, vramNote, summary }
+}
+
 export function discoverPresets(): PresetItem[] {
   const scorecard = loadBenchScorecard()
   const byLabel = new Map(scorecard.map((s) => [s.label, s]))
@@ -945,148 +1054,160 @@ export function discoverPresets(): PresetItem[] {
   const fleetByPath = new Map(fleetEntries.map((e) => [e.radPath, e]))
   const fleetByBase = new Map(fleetEntries.filter((e) => e.radPath).map((e) => [basename(e.radPath), e]))
   const presets: PresetItem[] = []
+  const usedIds = new Set<string>()
 
-  const known: Array<{
-    id: string
-    friendlyName: string
-    yaml: string
-    badge: string
-    tagline: string
-    vramNote: string
-    benchKey: string
-    summary: string
-  }> = [
-    {
-      id: "qwen38",
-      friendlyName: "Qwen 3.8 27B",
-      yaml: join(PATHS.deployDir, "qwen3.8-27b-highctx.yaml"),
-      badge: "★ Best",
-      tagline: "Best overall for Hermes & coding · Fits 100% on GPU",
-      vramNote: "13.5 / 15.9 GB VRAM (100% on GPU)",
-      benchKey: byLabel.has("radiance-qwen38-tuned") ? "radiance-qwen38-tuned" : "radiance-qwen38",
-      summary: "Top choice for daily Hermes & coding work. Runs completely inside GPU memory at 64K context.",
-    },
-    {
-      id: "gemma4",
-      friendlyName: "Gemma 4 E4B",
-      yaml: join(PATHS.deployDir, "gemma4-e4b-highctx.yaml"),
-      badge: "⚡ Fast",
-      tagline: "Fastest & lightest · Text + vision · Half your GPU",
-      vramNote: "6.9 / 15.9 GB VRAM (100% on GPU)",
-      benchKey: "radiance-gemma4",
-      summary: "Starts fast and answers in ~5s on long prompts. Great lightweight multimodal runner.",
-    },
-    {
-      id: "qwen4-df2",
-      friendlyName: "Qwen 4 35B MoE (DFlash2)",
-      yaml: join(PATHS.deployDir, "qwen4-35b-iq6r-df2-highctx.yaml"),
-      badge: "Large MoE",
-      tagline: "Large 35B sparse MoE · Uses GPU + system RAM",
-      vramNote: "15.7 / 15.9 GB VRAM + 13.8 GB RAM",
-      benchKey: "radiance-qwen4-iq6r-df2",
-      summary: "High-parameter MoE with pinned hot experts and DFlash2 speculative decoding.",
-    },
-    {
-      id: "qwen4",
-      friendlyName: "Qwen 4 35B MoE (MTP)",
-      yaml: join(PATHS.deployDir, "qwen4-35b-iq6r-highctx.yaml"),
-      badge: "Large MoE",
-      tagline: "Large 35B MoE with MTP drafter · Uses GPU + RAM",
-      vramNote: "15.7 / 15.9 GB VRAM + 14.9 GB RAM",
-      benchKey: "radiance-qwen4-iq6r",
-      summary: "35B MoE using MTP prediction and disk-backed embeddings.",
-    },
-  ]
+  const claimId = (base: string): string => {
+    const slug = base.toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || "model"
+    if (!usedIds.has(slug)) {
+      usedIds.add(slug)
+      return slug
+    }
+    let seq = 2
+    while (usedIds.has(`${slug}-${seq}`)) seq++
+    const id = `${slug}-${seq}`
+    usedIds.add(id)
+    return id
+  }
+
+  /* the vram budget for fit presentation comes from the real hardware, not a hand-written note */
+  let vramTotalGiB = probeGpuVramTotalGiB() ?? 16
+
+  const matchFleet = (radPath: string): FleetYamlEntry | undefined =>
+    fleetByPath.get(radPath) ?? fleetByBase.get(basename(radPath))
+
+  const matchBench = (names: string[]): { score?: string; decodeRange?: string; coldTtft?: string } => {
+    for (const n of names) {
+      const hit = byLabel.get(n)
+      if (hit) return hit
+    }
+    /* fall back to any scorecard entry whose label mentions the family token */
+    for (const n of names) {
+      for (const s of scorecard) {
+        if (s.label.includes(n)) return s
+      }
+    }
+    return {}
+  }
 
   const seenRadPaths = new Set<string>()
-  for (const k of known) {
-    if (!existsSync(k.yaml)) continue
-    const parsed = parseSimplePresetYaml(k.yaml)
-    seenRadPaths.add(parsed.radPath)
+  const pushPreset = (input: {
+    radPath: string
+    yamlPath?: string
+    sourceType: "preset" | "rad"
+    yamlCtx?: number
+    yamlKv?: string
+    yamlPlacement?: string
+  }) => {
+    if (!input.radPath || seenRadPaths.has(input.radPath)) return
+    seenRadPaths.add(input.radPath)
+    const fleetMatch = matchFleet(input.radPath)
     let sizeGiB: number | null = null
     try {
-      if (parsed.radPath && existsSync(parsed.radPath)) {
-        sizeGiB = statSync(parsed.radPath).size / 1024 ** 3
-      }
+      if (existsSync(input.radPath)) sizeGiB = statSync(input.radPath).size / 1024 ** 3
     } catch {
-      // unmounted or inaccessible
+      // unmounted or inaccessible — the note says so instead of pretending
     }
-    const bench = k.benchKey ? byLabel.get(k.benchKey) : undefined
-    const fleetMatch = fleetByPath.get(parsed.radPath) ?? fleetByBase.get(basename(parsed.radPath))
-    presets.push({
-      id: k.id,
-      friendlyName: k.friendlyName,
-      label: `${k.friendlyName} (${k.badge})`,
-      badge: k.badge,
-      tagline: k.tagline,
-      vramNote: k.vramNote,
-      sourceType: "preset",
-      yamlPath: k.yaml,
-      radPath: parsed.radPath,
-      modelId: parsed.modelId,
+    const base = basename(input.radPath, ".rad")
+    const familyTokens = [base.replace(/^(qwen|gemma|inkling|ling|lfm|glm|deepseek|ernie).*/i, "$1").toLowerCase()]
+    const bench = matchBench([
+      `radiance-${canonicalFleetShortId(fleetMatch ?? { aliases: [], id: base } as FleetYamlEntry)}-tuned`,
+      `radiance-${canonicalFleetShortId(fleetMatch ?? { aliases: [], id: base } as FleetYamlEntry)}`,
+      ...familyTokens.map((t) => `radiance-${t}`),
+    ])
+    const drive = describeDriveLabel(input.radPath)
+    const id = claimId(
+      fleetMatch ? canonicalFleetShortId(fleetMatch) : base.replace(/-highctx$/, ""),
+    )
+    const friendlyName = fleetMatch?.displayName || humanizeModelTitle(base)
+    const ctx = fleetMatch?.ctx ?? input.yamlCtx ?? 65536
+    const kv = fleetMatch?.kv ?? input.yamlKv ?? "i8"
+    /* the fleet parser defaults placement to "auto" when the key is absent, so an
+     * unconfigured fleet entry must not shadow the preset yaml's real placement */
+    const placement = (fleetMatch && fleetMatch.placement !== "auto" ? fleetMatch.placement : undefined)
+      ?? input.yamlPlacement ?? fleetMatch?.placement ?? "auto"
+    const presentation = buildPresetPresentation({
       sizeGiB,
-      ctx: parsed.ctx,
-      kv: parsed.kv,
-      placement: parsed.placement,
-      summary: k.summary,
-      benchScore: bench?.score,
-      benchDecode: bench?.decodeRange,
-      benchColdTtft: bench?.coldTtft,
+      ctx,
+      kv,
+      placement,
+      vramTotalGiB,
+      benchDecode: bench.decodeRange,
+      benchScore: bench.score,
+      inFleet: Boolean(fleetMatch),
+      role: fleetMatch?.role ?? "",
+      drive,
+    })
+    presets.push({
+      id,
+      friendlyName,
+      label: `${friendlyName} (${presentation.badge})`,
+      badge: presentation.badge,
+      tagline: presentation.tagline,
+      vramNote: presentation.vramNote,
+      sourceType: input.sourceType,
+      yamlPath: input.yamlPath,
+      radPath: input.radPath,
+      modelId: fleetMatch?.id || base,
+      sizeGiB,
+      ctx,
+      kv,
+      placement,
+      summary: presentation.summary,
+      benchScore: bench.score,
+      benchDecode: bench.decodeRange,
+      benchColdTtft: bench.coldTtft,
       fleetId: fleetMatch?.id,
       fleetAliases: fleetMatch?.aliases,
+      fleetPriority: fleetMatch?.priority ?? 0,
       inFleet: Boolean(fleetMatch),
-      driveLabel: describeDriveLabel(parsed.radPath),
+      driveLabel: drive,
     })
   }
 
-  const usedIds = new Set(presets.map((p) => p.id.toLowerCase()))
+  /* every preset yaml in the deploy directory appears — adding one needs no code change */
+  try {
+    if (existsSync(PATHS.deployDir)) {
+      for (const f of readdirSync(PATHS.deployDir).filter((f) => f.endsWith(".yaml") && f !== "fleet.yaml").sort()) {
+        const parsed = parseSimplePresetYaml(join(PATHS.deployDir, f))
+        if (!parsed.radPath) continue
+        pushPreset({
+          radPath: parsed.radPath,
+          yamlPath: join(PATHS.deployDir, f),
+          sourceType: "preset",
+          yamlCtx: parsed.ctx,
+          yamlKv: parsed.kv,
+          yamlPlacement: parsed.placement,
+        })
+      }
+    }
+  } catch {
+    // deploy dir unreadable — scanned .rad files below still surface
+  }
+
+  /* fleet entries whose rad never had a preset yaml still appear (autotune-only models) */
+  for (const e of fleetEntries) {
+    if (e.radPath) pushPreset({ radPath: e.radPath, sourceType: "rad" })
+  }
+
+  /* loose .rad files on any drive, fleet or not */
   const scannedRadPaths = scanLocalRadFiles(
     fleetEntries.map((e) => dirname(e.radPath)).filter(Boolean),
     3,
   )
   for (const full of scannedRadPaths) {
-    if (seenRadPaths.has(full)) continue
-    seenRadPaths.add(full)
-    try {
-      const st = statSync(full)
-      const name = basename(full, ".rad")
-      const sizeGiB = st.size / 1024 ** 3
-      const fleetMatch = fleetByPath.get(full) ?? fleetByBase.get(basename(full))
-      const drive = describeDriveLabel(full)
-      const baseSlug = name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || "local-rad"
-      const driveSlug = drive.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "disk"
-      let slugId = usedIds.has(baseSlug) ? `${baseSlug}-${driveSlug}` : baseSlug
-      let seq = 2
-      while (usedIds.has(slugId)) {
-        slugId = `${baseSlug}-${seq++}`
-      }
-      usedIds.add(slugId)
-      presets.push({
-        id: slugId,
-        friendlyName: name,
-        label: name,
-        badge: fleetMatch ? "Auto-Switch Ready" : `Local (${drive})`,
-        tagline: fleetMatch
-          ? `Ready for instant switching (${sizeGiB.toFixed(1)} GB · ${drive})`
-          : `Auto-discovered .rad (${sizeGiB.toFixed(1)} GB · ${drive})`,
-        vramNote: `${sizeGiB.toFixed(1)} GB container · ${fleetMatch?.placement || "auto"}`,
-        sourceType: "rad",
-        radPath: full,
-        modelId: fleetMatch?.id || name,
-        sizeGiB,
-        ctx: fleetMatch?.ctx ?? 65536,
-        kv: fleetMatch?.kv ?? "i8",
-        placement: fleetMatch?.placement ?? "auto",
-        summary: `Serve ${name} from ${dirname(full)}`,
-        fleetId: fleetMatch?.id,
-        fleetAliases: fleetMatch?.aliases,
-        inFleet: Boolean(fleetMatch),
-        driveLabel: drive,
-      })
-    } catch {
-      // ignore stat failure
-    }
+    pushPreset({ radPath: full, sourceType: "rad" })
   }
+
+  /* most useful first: the user's own priority ordering, then measured quality, then size */
+  const scoreNum = (v?: string): number => {
+    const n = Number.parseFloat(v ?? "")
+    return Number.isFinite(n) ? n : -1
+  }
+  presets.sort((a, b) =>
+    (b.fleetPriority ?? 0) - (a.fleetPriority ?? 0)
+    || scoreNum(b.benchScore) - scoreNum(a.benchScore)
+    || (a.sizeGiB ?? 999) - (b.sizeGiB ?? 999),
+  )
 
   return presets
 }
