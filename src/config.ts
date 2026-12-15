@@ -104,6 +104,11 @@ export interface RadTuiUserConfig {
   hfDownloadDir: string
   autoConvertDownloads: boolean
   autoTuneDownloads: boolean
+  /** agent control socket posture: "full" allows automation to act (the user's own
+   * agents drive the app through it), "readonly" permits snapshots but denies acts,
+   * "off" never opens the socket. Same-user processes are already inside the trust
+   * boundary, so this is visibility + hardening, not a primary defense. */
+  agentAccess: "full" | "readonly" | "off"
   vallum: VallumSettings
 }
 
@@ -156,6 +161,7 @@ export const DEFAULT_USER_CONFIG: RadTuiUserConfig = {
   hfDownloadDir: PATHS.defaultHfDownloadDir,
   autoConvertDownloads: true,
   autoTuneDownloads: true,
+  agentAccess: "full",
   vallum: {
     enabled: false,
     binPath: "vallum-demo",

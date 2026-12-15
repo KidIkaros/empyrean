@@ -544,7 +544,13 @@ export function renderNetworkView(
         type: "Panel",
         props: {
           title: panelTitle,
-          tone: st.rebindMessage ? "warning" : localhostOnly ? "warning" : isRemoteReachable ? "success" : "primary",
+          tone: st.rebindMessage
+            ? "warning"
+            : localhostOnly || (isRemoteReachable && !cfg.apiKey)
+              ? "warning"
+              : isRemoteReachable
+                ? "success"
+                : "primary",
         },
         children: ["share-kv"],
       },
@@ -576,7 +582,9 @@ export function renderNetworkView(
               key: "API Password",
               value: cfg.apiKey
                 ? `${cfg.apiKey}  ([k] clear · env RADIANCE_API_KEY)`
-                : "None  ([k] generate before sharing)",
+                : isRemoteReachable
+                  ? "NONE — endpoint is OPEN to the network, anyone on it can use this GPU ([k] generate)"
+                  : "None  ([k] generate before sharing)",
             },
             {
               key: "API Self-Test",

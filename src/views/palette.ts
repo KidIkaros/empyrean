@@ -5,6 +5,9 @@ export interface PaletteAction {
   label: string
   category: string
   shortcut?: string
+  /** destructive actions carry the confirm prompt instead of executing blind —
+   * the palette must not bypass the two-step semantics keys get */
+  danger?: string
   run: () => void
 }
 
@@ -45,6 +48,7 @@ export function renderCommandPalette(
   st: PaletteState,
   actions: readonly PaletteAction[],
   onClose: () => void,
+  onDanger?: (action: PaletteAction) => void,
 ): void {
   if (!st.open) return
 
@@ -96,7 +100,12 @@ export function renderCommandPalette(
         if (key.name === "enter") {
           const chosen = matches[st.selectedIndex] ?? matches[0]
           onClose()
-          chosen?.run()
+          if (!chosen) return true
+          if (chosen.danger) {
+            onDanger?.(chosen)
+          } else {
+            chosen.run()
+          }
           return true
         }
         return false

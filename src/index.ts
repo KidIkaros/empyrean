@@ -1,5 +1,6 @@
 #!/usr/bin/env -S node --no-warnings
-import { existsSync } from "node:fs"
+import { join } from "node:path"
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs"
 import {
   type AppOptions,
   defaultTheme,
@@ -121,6 +122,10 @@ export const RADIANCE_THEME: Theme = {
 export interface RadTuiAppContext {
   screen: ScreenId
   helpOpen: boolean
+  /** a modal confirm for destructive actions launched outside key-driven flow
+   * (the command palette) — the palette-idiomatic form of the two-step:
+   * Enter/y executes, Esc/n cancels */
+  confirmDialog: { title: string; message: string; onConfirm: () => void } | null
   toast: string
   toastAt: number
   userConfig: RadTuiUserConfig
@@ -203,6 +208,7 @@ export function createAppContext(): RadTuiAppContext {
   return {
     screen: "models",
     helpOpen: false,
+    confirmDialog: null,
     toast: "",
     toastAt: 0,
     userConfig,
@@ -552,7 +558,10 @@ export function createRadTuiApp(
       ctx.models.filterActive = false
       ctx.models.returnToNetworkAfterStart = choice !== "localhost"
       ctx.screen = "models"
-      notify(`${label} saved — press Enter on a model to start serving!`)
+      const keylessHint = choice !== "localhost" && !ctx.userConfig.apiKey
+        ? " — no API password set: anyone on the network can use it ([k] in Share adds one)"
+        : ""
+      notify(`${label} saved — press Enter on a model to start serving!${keylessHint}`)
       return
     }
     const desiredHost = resolveBindHost(choice, ctx.telemetry)
@@ -614,7 +623,7 @@ export function createRadTuiApp(
     const tab = getActiveWorkspaceTab(ctx.screen)
     /* note: models.advancedOpen is deliberately absent — the launch-options dialog is a
      * cheat-sheet, not an input; its letters must reach the registry actions it documents */
-    if (ctx.palette.open || ctx.helpOpen) return true
+    if (ctx.palette.open || ctx.helpOpen || ctx.confirmDialog) return true
     if (tab === "chat" && (ctx.telemetry.apiReady || ctx.chat.messages.length > 0)) return true
     if (tab === "models" && ctx.models.filterActive) return true
     if (tab === "network" && (ctx.network.vallumPeerInputOpen || ctx.network.editingField !== "none")) return true
@@ -995,10 +1004,21 @@ export function createRadTuiApp(
     { id: "tab-chat", category: "Tab", label: "Chat Playground", shortcut: "3", run: () => switchWorkspaceTab("chat") },
     { id: "tab-hub", category: "Tab", label: "Hub & Convert (.rad / HF)", shortcut: "4", run: () => switchWorkspaceTab("hub") },
     { id: "tab-logs", category: "Tab", label: "Monitor & Logs", shortcut: "5", run: () => switchWorkspaceTab("logs") },
-    { id: "start-qwen38", category: "Serve", label: "Start Qwen 3.8 27B (Recommended)", run: () => startModelById("qwen38") },
-    { id: "start-gemma4", category: "Serve", label: "Start Gemma 4 E4B (Fast + Vision)", run: () => startModelById("gemma4") },
-    { id: "unload-vram", category: "Serve", label: "Unload Active Model to 0 GB Standby", run: () => unloadResidentFleetModel() },
-    { id: "stop-server", category: "Serve", label: "Stop Background Server (Free VRAM)", run: () => stopActiveServer(false) },
+    /* serve entries are generated from the discovered library in fleet-priority order —
+     * the palette reflects the user's real models exactly like the hub does, instead of
+     * naming a hardcoded few */
+    ...ctx.models.presets.slice(0, 6).map((p) => ({
+      id: `start-${p.id}`,
+      category: "Serve",
+      label: `Start ${p.friendlyName}${p.inFleet ? " (auto-switch)" : ""}`,
+      run: () => startModelById(p.id),
+    })),
+    { id: "unload-vram", category: "Serve", label: "Unload Active Model to 0 GB Standby",
+      danger: "Unload the resident model to 0 GB standby? In-flight sessions drop.",
+      run: () => unloadResidentFleetModel() },
+    { id: "stop-server", category: "Serve", label: "Stop Background Server (Free VRAM)",
+      danger: "Stop the running server and free VRAM? In-flight sessions drop.",
+      run: () => stopActiveServer(false) },
     { id: "bind-lan", category: "Share", label: "Set Network Access: Home LAN", run: () => applyBindModeChoice("lan") },
     { id: "bind-tailnet", category: "Share", label: "Set Network Access: Tailscale Tailnet", run: () => applyBindModeChoice("tailnet") },
     { id: "bind-local", category: "Share", label: "Set Network Access: This Computer Only", run: () => applyBindModeChoice("localhost") },
@@ -1298,10 +1318,64 @@ export function createRadTuiApp(
       }
     }
 
+    if (ctx.confirmDialog) {
+      const cd = ctx.confirmDialog
+      const w = Math.min(64, Math.max(40, frame.rect.columns - 8))
+      Dialog.Root(
+        frame,
+        {
+          id: "confirm-dialog",
+          title: ` Confirm: ${cd.title} `,
+          open: true,
+          dismissible: true,
+          onOpenChange: (open) => {
+            if (!open) ctx.confirmDialog = null
+          },
+          keys: (key) => {
+            if (key.name === "escape" || (key.name === "char" && key.text === "n")) {
+              ctx.confirmDialog = null
+              notify("cancelled")
+              return true
+            }
+            if (key.name === "enter" || (key.name === "char" && key.text === "y")) {
+              const run = cd.onConfirm
+              ctx.confirmDialog = null
+              run()
+              return true
+            }
+            return true
+          },
+        },
+        (d) =>
+          Dialog.Content(
+            d,
+            {
+              x: Math.max(2, Math.floor((frame.rect.columns - w) / 2)),
+              y: Math.max(2, Math.floor(frame.rect.rows / 3)),
+              columns: w,
+              rows: 5,
+            },
+            (part) => {
+              const r = part.rect
+              text(frame, r.x + 1, r.y + 1, truncate(cd.message, r.columns - 2), frame.theme.primary)
+              text(frame, r.x + 1, r.y + 3, "Enter/y confirms · Esc/n cancels", frame.theme.muted)
+            },
+          ),
+      )
+    }
+
     if (ctx.palette.open) {
-      renderCommandPalette(frame, ctx.palette, buildPaletteActions(), () => {
-        ctx.palette.open = false
-      })
+      renderCommandPalette(
+        frame,
+        ctx.palette,
+        buildPaletteActions(),
+        () => {
+          ctx.palette.open = false
+        },
+        (action) => {
+          ctx.confirmDialog = { title: action.label, message: action.danger ?? "Are you sure?", onConfirm: action.run }
+        },
+      )
     }
 
     if (ctx.helpOpen) {
@@ -1432,10 +1506,44 @@ export function createRadTuiApp(
   }
 }
 
+/* Every action an agent attempts through the control socket lands in an append-only
+ * audit log — automation is powerful specifically because it is invisible, so it must
+ * not be. The log is size-capped: visibility that itself becomes a disk leak would be
+ * its own bug. */
+const AGENT_AUDIT_MAX_BYTES = 512 * 1024
+function auditAgentAction(entry: Record<string, unknown>): void {
+  try {
+    mkdirSync(PATHS.userConfigDir, { recursive: true })
+    const file = join(PATHS.userConfigDir, "agent-audit.jsonl")
+    try {
+      if (statSync(file).size > AGENT_AUDIT_MAX_BYTES) {
+        renameSync(file, `${file}.1`)
+      }
+    } catch {
+      // no log yet
+    }
+    appendFileSync(file, `${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`)
+  } catch {
+    // auditing never breaks the app
+  }
+}
+
 async function runCli(): Promise<void> {
+  const userConfigForAgent = loadUserConfig()
   const agent = agentServer({
     name: "radtui",
-    allow: () => true,
+    allow: (action) => {
+      const mode = userConfigForAgent.agentAccess ?? "full"
+      const permitted = mode === "full"
+      auditAgentAction({
+        ref: action.ref,
+        component: action.component,
+        action: action.action,
+        args: action.args.map((a) => a.slice(0, 80)),
+        permitted,
+      })
+      return permitted
+    },
   })
   if (agent.serve()) {
     return
@@ -1461,7 +1569,9 @@ async function runCli(): Promise<void> {
     redraw: () => appRef?.redraw(),
     stop: () => appRef?.stop(),
   })
-  appRef = runApp({ ...opts, agent })
+  /* "off" never opens the socket at all; "readonly" still serves snapshots but the
+   * allow gate above denies every act step */
+  appRef = runApp({ ...opts, agent: (userConfigForAgent.agentAccess ?? "full") === "off" ? undefined : agent })
 
   let portlessCached = ""
   const watcher = !process.env.RADTUI_NO_RADCORE && findRadcoreBin()

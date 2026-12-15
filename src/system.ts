@@ -2858,6 +2858,30 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     }
   }
 
+  // 3b. Exposure posture: a non-loopback bind without an API password is an open endpoint.
+  // Warn rather than fail — keyless LAN is a legitimate deliberate choice for a trusted
+  // network, but it must never be invisible.
+  {
+    const exposed = tel.serverRunning && tel.serverHost && tel.serverHost !== "127.0.0.1" && tel.serverHost !== "::1" && tel.serverHost !== "localhost"
+    const keyed = Boolean(cfg.apiKey || process.env.RADIANCE_API_KEY)
+    checks.push({
+      id: "bind-auth",
+      category: "Endpoint Exposure",
+      status: !tel.serverRunning ? "pass" : !exposed ? "pass" : keyed ? "pass" : "warn",
+      summary: !tel.serverRunning
+        ? "server not running — no endpoint exposed"
+        : !exposed
+          ? `bound to ${tel.serverHost || "loopback"} — not network-reachable`
+          : keyed
+            ? `bound to ${tel.serverHost} with an API password set`
+            : `bound to ${tel.serverHost} with NO API password — anyone who can reach it can use the GPU and read/inject conversations`,
+      fixHint:
+        exposed && !keyed
+          ? "Set a password: press k in the Share tab (or RADIANCE_API_KEY) and restart — clients then need the key. Deliberate keyless LAN use is fine on a trusted network; just know it is open."
+          : undefined,
+    })
+  }
+
   // 4. RLIMIT_MEMLOCK
   let memlockDesc = "unknown"
   let memlockOk = true
