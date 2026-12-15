@@ -1,16 +1,135 @@
-import { type Frame, type Rect, split, text, truncate } from "tui"
+import {
+  drawBox,
+  drawMeter,
+  type Frame,
+  Input,
+  type Rect,
+  split,
+  Table,
+  text,
+  truncate,
+} from "tui"
 import { type RadTuiUserConfig } from "../config.ts"
+import {
+  buildRadConvertCommandPreview,
+  buildUnifiedFitCatalog,
+  detectHardwareProfile,
+  filterAndSortFitRows,
+  type FitCategoryFilter,
+  type FitFilterMode,
+  type FitSortMode,
+  type HardwareProfile,
+  type UnifiedFitEntry,
+} from "../fit.ts"
+import { type HfSearchHit } from "../hf.ts"
+import {
+  type BenchContender,
+  type PresetItem,
+  type TelemetrySnapshot,
+} from "../system.ts"
 import { type ConvertState, renderConvertView } from "./convert.ts"
 import { type DownloadState, renderDownloadView } from "./download.ts"
 
-export type HubMode = "convert" | "hf"
+export type HubMode = "fit" | "convert" | "hf"
 
 export interface HubState {
   mode: HubMode
+  fitFilter: FitFilterMode
+  sortMode: FitSortMode
+  categoryFilter: FitCategoryFilter
+  showIncompatible: boolean
+  searchQuery: string
+  searchActive: boolean
+  searchingHf: boolean
+  selectedId: string
+  ctxOptions: number[]
+  ctxIndex: number
+  recipeOverrideIndex: number
+  liveHfHits: HfSearchHit[]
+  preflightStatus: Record<string, { checking: boolean; ok?: boolean; summary?: string; error?: string }>
 }
 
-export function createInitialHubState(defaultMode: HubMode = "convert"): HubState {
-  return { mode: defaultMode }
+export function createInitialHubState(defaultMode: HubMode = "fit"): HubState {
+  return {
+    mode: defaultMode,
+    fitFilter: "runnable",
+    sortMode: "score",
+    categoryFilter: "all",
+    showIncompatible: false,
+    searchQuery: "",
+    searchActive: false,
+    searchingHf: false,
+    selectedId: "",
+    ctxOptions: [65536, 32768, 16384, 4096],
+    ctxIndex: 0,
+    recipeOverrideIndex: 0,
+    liveHfHits: [],
+    preflightStatus: {},
+  }
+}
+
+export function cycleFitFilter(st: HubState): FitFilterMode {
+  const order: FitFilterMode[] = ["runnable", "perfect", "good+", "all"]
+  const next = order[(order.indexOf(st.fitFilter) + 1) % order.length]!
+  st.fitFilter = next
+  return next
+}
+
+export function cycleSortMode(st: HubState): FitSortMode {
+  const order: FitSortMode[] = ["score", "tps", "mem", "params", "name"]
+  const next = order[(order.indexOf(st.sortMode) + 1) % order.length]!
+  st.sortMode = next
+  return next
+}
+
+export function cycleCategoryFilter(st: HubState): FitCategoryFilter {
+  const order: FitCategoryFilter[] = ["all", "rad-hf", "local-convert", "installed", "coding", "moe", "multimodal"]
+  const next = order[(order.indexOf(st.categoryFilter) + 1) % order.length]!
+  st.categoryFilter = next
+  return next
+}
+
+export function getHubFitRows(
+  hub: HubState,
+  opts: {
+    tel: TelemetrySnapshot
+    presets: PresetItem[]
+    convertState: ConvertState
+    scorecard: BenchContender[]
+  },
+): { hw: HardwareProfile; rows: UnifiedFitEntry[]; targetCtx: number } {
+  const hw = detectHardwareProfile(opts.tel)
+  const targetCtx = hub.ctxOptions[hub.ctxIndex] ?? 65536
+  const all = buildUnifiedFitCatalog({
+    hw,
+    presets: opts.presets,
+    convertSources: opts.convertState.sources,
+    recipes: opts.convertState.recipes,
+    scorecard: opts.scorecard,
+    hfHits: hub.liveHfHits,
+    targetCtx,
+  })
+  const rows = filterAndSortFitRows(all, {
+    fitFilter: hub.fitFilter,
+    sortMode: hub.sortMode,
+    categoryFilter: hub.categoryFilter,
+    showIncompatible: hub.showIncompatible,
+    query: hub.searchQuery,
+  })
+  return { hw, rows, targetCtx }
+}
+
+function fitGlyph(fitLevel: UnifiedFitEntry["fitLevel"]): string {
+  switch (fitLevel) {
+    case "Perfect":
+      return "Perfect"
+    case "Good":
+      return "Good"
+    case "Marginal":
+      return "Tight"
+    default:
+      return "NoFit"
+  }
 }
 
 export function renderHubView(
@@ -20,6 +139,9 @@ export function renderHubView(
   convertState: ConvertState,
   downloadState: DownloadState,
   cfg: RadTuiUserConfig,
+  tel: TelemetrySnapshot,
+  presets: PresetItem[],
+  scorecard: BenchContender[],
   handlers: {
     onSelectConvertSource: (id: string) => void
     onSelectConvertRecipe: (name: string) => void
@@ -27,18 +149,21 @@ export function renderHubView(
     onIncompatibleBlocked: (reason: string) => void
     onInspectHfRepo: (repoId: string) => void
     onStartHfDownload: () => void
+    onTriggerFitEntry: (entry: UnifiedFitEntry) => void
+    onSearchHfQuery: (query: string) => void
     onRedraw: () => void
   },
 ): void {
   const [barRect, bodyRect] = split(rect, "rows", [1, -1], 0)
   if (barRect) {
+    const fitBadge = hub.mode === "fit" ? "[● Hardware Fit (llmfit)]" : "[ Hardware Fit (llmfit) ]"
     const convBadge = hub.mode === "convert" ? "[● Local Convert (.rad)]" : "[ Local Convert (.rad) ]"
-    const hfBadge = hub.mode === "hf" ? "[● Hugging Face Hub (hf)]" : "[ Hugging Face Hub (hf) ]"
+    const hfBadge = hub.mode === "hf" ? "[● HF Hub]" : "[ HF Hub ]"
     text(
       frame,
       barRect.x + 1,
       barRect.y,
-      truncate(`Hub & Convert:  ${convBadge}   ${hfBadge}   (Press [m] to switch mode)`, barRect.columns - 2),
+      truncate(`Hub & Convert:  ${fitBadge}  ${convBadge}  ${hfBadge}  ([m] cycle)`, barRect.columns - 2),
       frame.theme.info,
     )
   }
@@ -57,16 +182,245 @@ export function renderHubView(
     return
   }
 
-  renderConvertView(
-    frame,
+  if (hub.mode === "convert") {
+    renderConvertView(
+      frame,
+      bodyRect,
+      convertState,
+      handlers.onSelectConvertSource,
+      handlers.onSelectConvertRecipe,
+      handlers.onRedraw,
+      {
+        onEnterStep3: handlers.onEnterConvertStep3,
+        onIncompatibleBlocked: handlers.onIncompatibleBlocked,
+      },
+    )
+    return
+  }
+
+  // Primary "llmfit" Hardware-Scored Explorer mode
+  const { hw, rows, targetCtx } = getHubFitRows(hub, { tel, presets, convertState, scorecard })
+  if (!rows.some((r) => r.id === hub.selectedId)) {
+    hub.selectedId = rows[0]?.id ?? ""
+  }
+
+  const showSearchRow = hub.searchActive || Boolean(hub.searchQuery.trim())
+  const inspectorH = Math.max(7, Math.min(9, Math.floor(bodyRect.rows * 0.34)))
+  const [hwStripRect, searchRect, tableRect, inspectorRect] = split(
     bodyRect,
-    convertState,
-    handlers.onSelectConvertSource,
-    handlers.onSelectConvertRecipe,
-    handlers.onRedraw,
-    {
-      onEnterStep3: handlers.onEnterConvertStep3,
-      onIncompatibleBlocked: handlers.onIncompatibleBlocked,
-    },
+    "rows",
+    [1, showSearchRow ? 1 : 0, -1, inspectorH],
+    0,
   )
+
+  if (hwStripRect) {
+    const ctxK = `${Math.round(targetCtx / 1024)}K`
+    const incompatTag = hub.showIncompatible ? " [u]:+Incompat" : ""
+    const strip = `RX 9060 XT (${hw.vramTotalGiB.toFixed(1)}GB VRAM · ${hw.gpuBwGBs}GB/s · ${hw.ramTotalGiB}GB RAM) · [f] Fit:${hub.fitFilter} · [s] Sort:${hub.sortMode} · [c] Src:${hub.categoryFilter} · [x] Ctx:${ctxK}${incompatTag} · (${rows.length})`
+    text(frame, hwStripRect.x + 1, hwStripRect.y, truncate(strip, hwStripRect.columns - 2), frame.theme.muted)
+  }
+
+  if (showSearchRow && searchRect) {
+    if (hub.searchActive) {
+      text(frame, searchRect.x + 1, searchRect.y, "Search/HF:", frame.theme.primary)
+      Input.Root(
+        frame,
+        {
+          id: "hub-fit-search",
+          label: "Search Catalog & Hugging Face",
+          value: hub.searchQuery,
+          placeholder: "filter or press Enter to search HF (e.g. qwen4, gemma4, exl3)...",
+          onValueChange: (val) => (hub.searchQuery = val),
+          onSubmit: (val) => {
+            hub.searchActive = false
+            const q = val.trim()
+            if (q) handlers.onSearchHfQuery(q)
+          },
+        },
+        (root) =>
+          Input.Field(root, {
+            x: searchRect.x + 12,
+            y: searchRect.y,
+            columns: Math.max(10, searchRect.columns - 14),
+            rows: 1,
+          }),
+      )
+    } else {
+      const hfTag = hub.searchingHf ? " · querying HF Hub..." : " · [/] edit · [u] clear/incompat"
+      text(
+        frame,
+        searchRect.x + 1,
+        searchRect.y,
+        truncate(`Filter: "${hub.searchQuery}" (${rows.length} match${hfTag})`, searchRect.columns - 2),
+        frame.theme.info,
+      )
+    }
+  }
+
+  if (tableRect) {
+    const tInner = drawBox(frame.cells, tableRect, {
+      border: "rounded",
+      title: ` Hardware-Scored Models (${rows.length}) · Enter = Inspect / Convert / Serve `,
+      style: frame.styles.style(frame.theme.border),
+      titleStyle: frame.styles.style({ ...frame.theme.primary, bold: true }),
+    })
+
+    if (rows.length === 0) {
+      text(
+        frame,
+        tInner.x + 1,
+        tInner.y,
+        "No models matched filters. Press [f] Fit:all, [c] Src:all, or [u] show incompatible.",
+        frame.theme.warning,
+      )
+    } else {
+      const tw = Math.max(40, tInner.columns - 2)
+      const tableRows = rows.map((r) => ({
+        value: r.id,
+        cells: [
+          r.installed ? "✓" : r.compatible ? " " : "✗",
+          r.name,
+          r.paramsLabel,
+          r.format,
+          r.compatible ? r.score.toFixed(1) : "—",
+          fitGlyph(r.fitLevel),
+          r.runMode,
+          `${r.estMemGiB.toFixed(1)}G`,
+          r.estTps > 0 ? `${r.estTps.toFixed(0)}/s` : "—",
+          r.sourceLabel,
+        ],
+      }))
+
+      Table.Root(
+        frame,
+        {
+          id: "hub-fit-table",
+          label: "Hardware-Scored Models",
+          columns: [
+            { label: "✓", width: 2, align: "left" },
+            { label: "Model", width: Math.max(18, Math.floor(tw * 0.28)), align: "left" },
+            { label: "Params", width: 9, align: "right" },
+            { label: "Format", width: 10, align: "left" },
+            { label: "Score", width: 6, align: "right" },
+            { label: "Fit", width: 8, align: "left" },
+            { label: "Mode", width: 7, align: "left" },
+            { label: "Mem", width: 7, align: "right" },
+            { label: "tok/s", width: 6, align: "right" },
+            { label: "Source", align: "right" },
+          ],
+          rows: tableRows,
+          highlighted: hub.selectedId,
+          value: hub.selectedId,
+          onHighlight: (val) => (hub.selectedId = val),
+          onValueChange: (val) => {
+            hub.selectedId = val
+            const picked = rows.find((x) => x.id === val)
+            if (picked) handlers.onTriggerFitEntry(picked)
+          },
+        },
+        (root) => Table.Content(root, { ...tInner, x: tInner.x + 1, columns: tw }),
+      )
+    }
+  }
+
+  if (inspectorRect) {
+    const sel = rows.find((r) => r.id === hub.selectedId) ?? rows[0]
+    const iInner = drawBox(frame.cells, inspectorRect, {
+      border: "rounded",
+      title: sel ? ` ${sel.name} · ${sel.family} (${sel.drafter !== "none" ? sel.drafter : "Std"}) ` : " Inspector ",
+      style: frame.styles.style(
+        !sel
+          ? frame.theme.border
+          : !sel.compatible
+            ? frame.theme.destructive
+            : sel.fitLevel === "Perfect"
+              ? frame.theme.success
+              : sel.fitLevel === "Good"
+                ? frame.theme.primary
+                : frame.theme.warning,
+      ),
+      titleStyle: frame.styles.style({ ...frame.theme.selected, bold: true }),
+    })
+
+    if (!sel) {
+      text(frame, iInner.x + 1, iInner.y, "Highlight any model above to inspect hardware fit and conversion.", frame.theme.muted)
+      return
+    }
+
+    const [leftInfo, rightPlan] = split(
+      { ...iInner, x: iInner.x + 1, columns: Math.max(20, iInner.columns - 2) },
+      "columns",
+      [-1, Math.max(30, Math.floor(iInner.columns * 0.52))],
+      2,
+    )
+
+    if (leftInfo) {
+      const lw = leftInfo.columns
+      const scoreHdr = sel.compatible
+        ? `Score ${sel.score.toFixed(1)}/100 · Fit:${sel.fitScore} Spd:${sel.speedScore} Qlt:${sel.qualityScore} Ctx:${sel.contextScore}`
+        : `Unsupported: ${sel.incompatibleReason || "Incompatible"}`
+      text(frame, leftInfo.x, leftInfo.y, truncate(scoreHdr, lw), sel.compatible ? frame.theme.primary : frame.theme.destructive)
+      if (leftInfo.rows >= 2) {
+        drawMeter(frame, { x: leftInfo.x, y: leftInfo.y + 1, columns: lw, rows: 1 }, sel.score / 100, {
+          style: sel.fitLevel === "Perfect" ? frame.theme.success : sel.fitLevel === "Good" ? frame.theme.primary : frame.theme.warning,
+        })
+      }
+      if (leftInfo.rows >= 3) {
+        const memLine = `Memory: VRAM ${sel.estVramGiB.toFixed(1)}GB (${sel.memPctOfVram}%) + RAM ${sel.estRamGiB.toFixed(1)}GB · Est ${sel.estTps.toFixed(1)} tok/s @ ${Math.round(targetCtx / 1024)}K`
+        text(frame, leftInfo.x, leftInfo.y + 2, truncate(memLine, lw), frame.theme.selected)
+      }
+      if (leftInfo.rows >= 4) {
+        text(frame, leftInfo.x, leftInfo.y + 3, truncate(sel.notes, lw), frame.theme.muted)
+      }
+    }
+
+    if (rightPlan) {
+      const rw = rightPlan.columns
+      const pre = hub.preflightStatus[sel.id]
+      let chosenRecipe = sel.suggestedRecipe || "(pack-as-is)"
+      if (sel.sourceKind === "local-convert" && convertState.recipes.length > 0 && hub.recipeOverrideIndex > 0) {
+        chosenRecipe = convertState.recipes[hub.recipeOverrideIndex % convertState.recipes.length]?.name ?? chosenRecipe
+      }
+      const cmdPreview = buildRadConvertCommandPreview(sel, {
+        recipeName: chosenRecipe,
+        maxCtx: targetCtx,
+      })
+
+      const actionHead = sel.installed
+        ? "Action: Installed (.rad) — Enter = Open on Models tab to serve"
+        : sel.sourceKind === "rad-hf" || sel.sourceKind === "hf-live"
+          ? `Action: Enter = Inspect & Download ${sel.repoId}`
+          : sel.compatible
+            ? `Action: [Enter] Open Convert Wizard  [r] Recipe:${chosenRecipe}  [p] Preflight`
+            : "Action: Not directly convertible via rad-convert ([u] toggle)"
+
+      text(frame, rightPlan.x, rightPlan.y, truncate(actionHead, rw), frame.theme.info)
+      if (rightPlan.rows >= 2) {
+        text(frame, rightPlan.x, rightPlan.y + 1, truncate(`$ ${cmdPreview}`, rw), frame.theme.code)
+      }
+      if (rightPlan.rows >= 3 && pre) {
+        const pLine = pre.checking
+          ? "Preflight: Running radcore / rad-convert --plan-only..."
+          : pre.ok
+            ? `Preflight OK: ${pre.summary}`
+            : `Preflight Err: ${pre.error}`
+        text(
+          frame,
+          rightPlan.x,
+          rightPlan.y + 2,
+          truncate(pLine, rw),
+          pre.checking ? frame.theme.warning : pre.ok ? frame.theme.success : frame.theme.destructive,
+        )
+      }
+      if (rightPlan.rows >= 4) {
+        text(
+          frame,
+          rightPlan.x,
+          rightPlan.y + rightPlan.rows - 1,
+          truncate("[m] Wizard  [/] Search HF  [f] Fit  [s] Sort  [c] Source  [x] Ctx", rw),
+          frame.theme.muted,
+        )
+      }
+    }
+  }
 }

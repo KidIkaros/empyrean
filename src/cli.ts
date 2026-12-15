@@ -3,6 +3,14 @@ import { existsSync, readFileSync } from "node:fs"
 import { select, spinner } from "tui/prompt"
 import { PATHS, type RadTuiUserConfig } from "./config.ts"
 import {
+  buildUnifiedFitCatalog,
+  detectHardwareProfile,
+  filterAndSortFitRows,
+  type FitCategoryFilter,
+  type FitFilterMode,
+  type FitSortMode,
+} from "./fit.ts"
+import {
   buildDownloadPlan,
   inspectHfRepo,
   runDownloadAndAutoConvert,
@@ -31,6 +39,7 @@ import {
   discoverRecipes,
   type DoctorCheck,
   generateSystemdUnit,
+  loadBenchScorecard,
   manageFleetModel,
   manageTailscaleHttps,
   pollTelemetry,
@@ -108,7 +117,9 @@ Multi-Model Auto-Switch & Native Tuning:
   radtui autotune <model.rad> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx]
                                   Run native rad-autotune on a .rad (and register for auto-switch)
 
-Hugging Face Download & Auto-Convert:
+Hugging Face Download, Hardware Fit & Conversion:
+  radtui fit [--perfect|--runnable|--all] [--source all|rad|local|installed] [--sort score|tps|mem|params] [--search Q] [--ctx 65536] [--json]
+                                  llmfit-style hardware scoring for 35+ official Radiance HF repos + local drives
   radtui search <query> [--limit N]  Search Hugging Face repos ([RAD] vs [AUTO-CONVERT])
   radtui download <org/repo>      Download via hf CLI; auto-converts non-.rad weights to .rad
     --file FILE                   Pick a specific .gguf or .rad file inside the repo
@@ -178,11 +189,12 @@ export function formatGuideText(): string {
    radtui service install              Install optional user systemd unit (radtui-radiance.service)
    radtui doctor                       Diagnose drives, competing ports (8097/8099), UFW, OMH
 
-6. Download & Native Auto-Tuning (Live HF Explorer + PC/SSD Scan)
+6. Download, Hardware Fit & Native Auto-Tuning (llmfit + PC/SSD Scan)
+   radtui fit                          Score 35+ official Radiance HF repos + local models for your RX 9060 XT
    radtui models                       Scan PC & mounted SSDs for all .rad & convertible models
    radtui autotune <model.rad> --apply Generate optimal YAML, update fleet.yaml & hot-reload
    radtui search "qwen4"               Search Hugging Face dynamically ([RAD] vs [AUTO-CONVERT])
-   radtui download org/model           Pull via hf CLI -> auto-converts -> autotunes into Fleet`
+   radtui download org/model           Pull via hf CLI -> auto-converts -> autotunes cleanly`
 }
 
 function runScriptCommand(cmd: string, args: string[], envOverrides?: Record<string, string | undefined>): Promise<number> {
@@ -1199,6 +1211,94 @@ export async function cmdAutotune(cfg: RadTuiUserConfig, args: string[]): Promis
   })
 }
 
+export async function cmdFit(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
+  let fitFilter: FitFilterMode = "runnable"
+  let sortMode: FitSortMode = "score"
+  let categoryFilter: FitCategoryFilter = "all"
+  let targetCtx = cfg.ctxOverride ?? 65536
+  let searchQuery = ""
+  let asJson = false
+  let showIncompat = false
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (a === "--perfect") fitFilter = "perfect"
+    else if (a === "--good") fitFilter = "good+"
+    else if (a === "--runnable") fitFilter = "runnable"
+    else if (a === "--all") {
+      fitFilter = "all"
+      showIncompat = true
+    } else if (a === "--json") asJson = true
+    else if (a === "--sort" && args[i + 1]) {
+      const s = args[++i]! as FitSortMode
+      if (["score", "tps", "mem", "params", "name"].includes(s)) sortMode = s
+    } else if (a === "--source" && args[i + 1]) {
+      const c = args[++i]!
+      if (c === "rad" || c === "hf") categoryFilter = "rad-hf"
+      else if (c === "local" || c === "convert") categoryFilter = "local-convert"
+      else if (c === "installed") categoryFilter = "installed"
+      else if (["all", "rad-hf", "local-convert", "coding", "moe", "multimodal"].includes(c)) {
+        categoryFilter = c as FitCategoryFilter
+      }
+    } else if (a === "--search" && args[i + 1]) {
+      searchQuery = args[++i]!
+    } else if (a === "--ctx" && args[i + 1]) {
+      targetCtx = Math.max(4096, Number(args[++i]) || 65536)
+    } else if (!a.startsWith("-") && !searchQuery) {
+      searchQuery = a
+    }
+  }
+
+  const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
+  const hw = detectHardwareProfile(tel)
+  const presets = discoverPresets()
+  const recipes = discoverRecipes()
+  const convertSources = discoverConvertSources(recipes)
+  const scorecard = loadBenchScorecard()
+
+  const catalog = buildUnifiedFitCatalog({
+    hw,
+    presets,
+    convertSources,
+    recipes,
+    scorecard,
+    targetCtx,
+  })
+  const rows = filterAndSortFitRows(catalog, {
+    fitFilter,
+    sortMode,
+    categoryFilter,
+    showIncompatible: showIncompat,
+    query: searchQuery,
+  })
+
+  if (asJson) {
+    console.log(JSON.stringify({ hardware: hw, targetCtx, count: rows.length, models: rows }, null, 2))
+    return 0
+  }
+
+  console.log(
+    `Hardware: ${hw.gpuName} (${hw.vramTotalGiB.toFixed(1)} GB VRAM @ ${hw.gpuBwGBs} GB/s · ${hw.ramTotalGiB.toFixed(1)} GB RAM · ${hw.cpuCores} threads)`,
+  )
+  console.log(
+    `Showing ${rows.length} model(s) [fit=${fitFilter}, source=${categoryFilter}, sort=${sortMode}, ctx=${Math.round(targetCtx / 1024)}K]\n`,
+  )
+  console.log(
+    `${"✓".padEnd(2)} ${"Model".padEnd(36)} ${"Params".padStart(9)} ${"Format".padEnd(11)} ${"Score".padStart(5)} ${"Fit".padEnd(9)} ${"Mode".padEnd(6)} ${"Mem".padStart(6)} ${"tok/s".padStart(6)}  Source`,
+  )
+  console.log("-".repeat(114))
+  for (const r of rows) {
+    const chk = r.installed ? "✓" : r.compatible ? " " : "✗"
+    const scoreStr = r.compatible ? r.score.toFixed(1).padStart(5) : "  —  "
+    const tpsStr = r.estTps > 0 ? `${r.estTps.toFixed(0)}/s`.padStart(6) : "—".padStart(6)
+    const memStr = `${r.estMemGiB.toFixed(1)}G`.padStart(6)
+    console.log(
+      `${chk.padEnd(2)} ${r.name.slice(0, 35).padEnd(36)} ${r.paramsLabel.padStart(9)} ${r.format.slice(0, 10).padEnd(11)} ${scoreStr} ${r.fitLevel.padEnd(9)} ${r.runMode.slice(0, 6).padEnd(6)} ${memStr} ${tpsStr}  ${r.sourceLabel}`,
+    )
+  }
+  return 0
+}
+
 export async function cmdTunnel(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
   const radcoreBin = findRadcoreBin()
   const sub = args[0] && !args[0].startsWith("-") ? args[0] : "status"
@@ -1290,6 +1390,10 @@ export async function dispatchCliSubcommand(
   }
   if (cmd === "url") {
     const code = await cmdUrl(cfg)
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "fit") {
+    const code = await cmdFit(cfg, args.slice(1))
     return { handled: true, exitCode: code }
   }
   if (cmd === "tunnel") {

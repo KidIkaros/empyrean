@@ -19,7 +19,8 @@ import {
 import { agentServer } from "tui/agent"
 import { dispatchCliSubcommand, formatHelpText } from "./cli.ts"
 import { type BindMode, loadUserConfig, PATHS, type RadTuiUserConfig, saveUserConfig } from "./config.ts"
-import { findRadcoreBin, startRadcoreWatch } from "./radcore.ts"
+import { searchHfModels } from "./hf.ts"
+import { findRadcoreBin, runRadcorePreflight, startRadcoreWatch } from "./radcore.ts"
 import {
   discoverConvertSources,
   discoverPresets,
@@ -32,6 +33,7 @@ import {
   radcorePayloadToTelemetry,
   resolveBindHost,
   runRadAutotune,
+  runRadConvertPlanCheck,
   startRadianceServer,
   stopRadianceServer,
   testRadianceApi,
@@ -40,6 +42,7 @@ import {
 import { createInitialChatState, renderChatView } from "./views/chat.ts"
 import {
   createInitialConvertState,
+  getEffectiveQuantFlags,
   runConvertPreflight,
   startConversion,
   syncSelectedConvertSource,
@@ -53,7 +56,15 @@ import {
   startHfDownload,
 } from "./views/download.ts"
 import { type HomeState } from "./views/home.ts"
-import { createInitialHubState, type HubState, renderHubView } from "./views/hub.ts"
+import {
+  createInitialHubState,
+  cycleCategoryFilter,
+  cycleFitFilter,
+  cycleSortMode,
+  getHubFitRows,
+  type HubState,
+  renderHubView,
+} from "./views/hub.ts"
 import { type LogsBenchState, refreshLogsState, renderLogsBenchView } from "./views/logs.ts"
 import { matchFleetEntry, type ModelsState, renderModelsView } from "./views/models.ts"
 import {
@@ -202,7 +213,7 @@ export function createAppContext(): RadTuiAppContext {
     chat: createInitialChatState(),
     download: createInitialDownloadState(recipes, userConfig.autoConvertDownloads),
     convert: createInitialConvertState(convertSources, recipes),
-    hub: createInitialHubState("convert"),
+    hub: createInitialHubState("fit"),
     palette: createInitialPaletteState(),
     network: createInitialNetworkState(userConfig.bindMode),
     logs: logsState,
@@ -591,6 +602,7 @@ export function createRadTuiApp(
     if (tab === "chat") return true
     if (tab === "models" && ctx.models.filterActive) return true
     if (tab === "network" && (ctx.network.vallumPeerInputOpen || ctx.network.editingField !== "none")) return true
+    if (tab === "hub" && ctx.hub.mode === "fit" && ctx.hub.searchActive) return true
     if (tab === "hub" && ctx.hub.mode === "convert" && (ctx.convert.filterActive || ctx.convert.editingOutput)) return true
     if (tab === "hub" && ctx.hub.mode === "hf" && ctx.download.inputActive) return true
     return false
@@ -618,9 +630,12 @@ export function createRadTuiApp(
     { keys: "p", action: "network:peer", description: "peer pin", scope: "network", when: () => ctx.network.subview === "vallum" },
     { keys: "ctrl+g", action: "chat:cards", description: "visual cards", scope: "chat" },
     { keys: "ctrl+x", action: "chat:abort", description: "abort", scope: "chat" },
-    { keys: "m", action: "hub:mode", description: "convert/HF", scope: "hub" },
+    { keys: "f", action: "hub:fit", description: "fit", scope: "hub", when: () => ctx.hub.mode === "fit" },
+    { keys: "s", action: "hub:sort", description: "sort", scope: "hub", when: () => ctx.hub.mode === "fit" },
+    { keys: "c", action: "hub:src", description: "source", scope: "hub", when: () => ctx.hub.mode === "fit" },
     { keys: "/", action: "hub:search", description: "search", scope: "hub" },
-    { keys: "u", action: "hub:incompat", description: "unsupported", scope: "hub", when: () => ctx.hub.mode === "convert" },
+    { keys: "m", action: "hub:mode", description: "wizard", scope: "hub" },
+    { keys: "u", action: "hub:incompat", description: "unsupported", scope: "hub", when: () => ctx.hub.mode === "convert" || ctx.hub.mode === "fit" },
     { keys: "f", action: "logs:filter", description: "filter logs", scope: "logs" },
     { keys: "r", action: "logs:refresh", description: "refresh", scope: "logs" },
   ])
@@ -749,22 +764,80 @@ export function createRadTuiApp(
           renderChatView(frame, bodyRect, ctx.chat, ctx.telemetry, ctx.userConfig, () => hooks?.redraw?.())
           break
         case "hub":
-          renderHubView(frame, bodyRect, ctx.hub, ctx.convert, ctx.download, ctx.userConfig, {
-            onSelectConvertSource: (srcId) => syncSelectedConvertSource(ctx.convert, srcId),
-            onSelectConvertRecipe: (recName) => {
-              ctx.convert.selectedRecipeName = recName
-              ctx.convert.planResult = null
+          renderHubView(
+            frame,
+            bodyRect,
+            ctx.hub,
+            ctx.convert,
+            ctx.download,
+            ctx.userConfig,
+            ctx.telemetry,
+            ctx.models.presets,
+            ctx.logs.scorecard,
+            {
+              onSelectConvertSource: (srcId) => syncSelectedConvertSource(ctx.convert, srcId),
+              onSelectConvertRecipe: (recName) => {
+                ctx.convert.selectedRecipeName = recName
+                ctx.convert.planResult = null
+              },
+              onEnterConvertStep3: () => {
+                if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
+              },
+              onIncompatibleBlocked: (reason) => notify(`Cannot convert: ${reason}`),
+              onInspectHfRepo: (repoId) => {
+                void inspectSelectedRepo(ctx.download, repoId, ctx.userConfig, () => hooks?.redraw?.())
+              },
+              onStartHfDownload: startDownloadAndRefresh,
+              onTriggerFitEntry: (entry) => {
+                if (entry.installed && entry.presetId) {
+                  ctx.models.selectedId = entry.presetId
+                  ctx.screen = "models"
+                  notify(`${entry.name} ready on Models tab — press Enter to start`)
+                  return
+                }
+                if ((entry.sourceKind === "rad-hf" || entry.sourceKind === "hf-live") && entry.repoId) {
+                  ctx.hub.mode = "hf"
+                  ctx.download.step = 2
+                  if (!hooks?.headless) {
+                    void inspectSelectedRepo(ctx.download, entry.repoId, ctx.userConfig, () => hooks?.redraw?.())
+                  }
+                  notify(`Inspecting ${entry.repoId}...`)
+                  return
+                }
+                if (entry.convertSource && entry.compatible) {
+                  syncSelectedConvertSource(ctx.convert, entry.convertSource.id)
+                  if (ctx.hub.recipeOverrideIndex > 0 && ctx.convert.recipes.length > 0) {
+                    ctx.convert.selectedRecipeName =
+                      ctx.convert.recipes[ctx.hub.recipeOverrideIndex % ctx.convert.recipes.length]?.name ??
+                      ctx.convert.selectedRecipeName
+                  }
+                  ctx.convert.ctxIndex = ctx.hub.ctxIndex % ctx.convert.ctxOptions.length
+                  ctx.convert.step = 3
+                  ctx.hub.mode = "convert"
+                  if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
+                  notify(`Review rad-convert plan for ${entry.name} -> Enter starts conversion`)
+                  return
+                }
+                notify(entry.incompatibleReason || "Unsupported model format")
+              },
+              onSearchHfQuery: (query) => {
+                if (hooks?.headless) return
+                ctx.hub.searchingHf = true
+                notify(`Searching Hugging Face for "${query}"...`)
+                void searchHfModels(query, 12)
+                  .then((hits) => {
+                    ctx.hub.liveHfHits = hits
+                    ctx.hub.searchingHf = false
+                    notify(`Scored ${hits.length} Hugging Face repo(s) for "${query}"`)
+                  })
+                  .catch(() => {
+                    ctx.hub.searchingHf = false
+                    notify("Hugging Face search failed — showing local/curated catalog")
+                  })
+              },
+              onRedraw: () => hooks?.redraw?.(),
             },
-            onEnterConvertStep3: () => {
-              if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
-            },
-            onIncompatibleBlocked: (reason) => notify(`Cannot convert: ${reason}`),
-            onInspectHfRepo: (repoId) => {
-              void inspectSelectedRepo(ctx.download, repoId, ctx.userConfig, () => hooks?.redraw?.())
-            },
-            onStartHfDownload: startDownloadAndRefresh,
-            onRedraw: () => hooks?.redraw?.(),
-          })
+          )
           break
         case "logs":
           renderLogsBenchView(frame, bodyRect, ctx.logs, ctx.telemetry)
@@ -903,6 +976,10 @@ export function createRadTuiApp(
         ctx.models.advancedOpen = false
         return true
       }
+      if (activeTab === "hub" && ctx.hub.mode === "fit" && ctx.hub.searchActive) {
+        ctx.hub.searchActive = false
+        return true
+      }
       if (activeTab === "hub" && ctx.hub.mode === "hf") {
         if (ctx.download.inputActive) {
           ctx.download.inputActive = false
@@ -1021,14 +1098,123 @@ export function createRadTuiApp(
     }
 
     if (activeTab === "hub") {
-      if (ch === "m" && !ctx.convert.filterActive && !ctx.convert.editingOutput && !ctx.download.inputActive) {
-        const nextMode = ctx.hub.mode === "convert" ? "hf" : "convert"
+      if (ch === "m" && !ctx.convert.filterActive && !ctx.convert.editingOutput && !ctx.download.inputActive && !ctx.hub.searchActive) {
+        const order = ["fit", "convert", "hf"] as const
+        const nextMode = order[(order.indexOf(ctx.hub.mode) + 1) % order.length]!
         ctx.hub.mode = nextMode
         if (nextMode === "hf" && !hooks?.headless && !ctx.download.feedLoaded && !ctx.download.searching) {
           void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
         }
-        notify(`Hub & Convert: ${nextMode === "convert" ? "Local Convert (.rad)" : "Hugging Face Hub"}`)
+        notify(
+          `Hub & Convert: ${
+            nextMode === "fit"
+              ? "Hardware Fit (llmfit)"
+              : nextMode === "convert"
+                ? "Local Convert (.rad)"
+                : "Hugging Face Hub"
+          }`,
+        )
         return true
+      }
+
+      if (ctx.hub.mode === "fit" && !ctx.hub.searchActive) {
+        if (ch === "/") {
+          ctx.hub.searchActive = true
+          return true
+        }
+        if (ch === "f") {
+          const nextFit = cycleFitFilter(ctx.hub)
+          notify(`Fit filter: ${nextFit}`)
+          return true
+        }
+        if (ch === "s") {
+          const nextSort = cycleSortMode(ctx.hub)
+          notify(`Sort by: ${nextSort}`)
+          return true
+        }
+        if (ch === "c") {
+          const nextCat = cycleCategoryFilter(ctx.hub)
+          notify(`Source filter: ${nextCat}`)
+          return true
+        }
+        if (ch === "u") {
+          ctx.hub.showIncompatible = !ctx.hub.showIncompatible
+          notify(ctx.hub.showIncompatible ? "Showing incompatible checkpoints" : "Hiding incompatible checkpoints")
+          return true
+        }
+        if (ch === "x") {
+          ctx.hub.ctxIndex = (ctx.hub.ctxIndex + 1) % ctx.hub.ctxOptions.length
+          const k = Math.round((ctx.hub.ctxOptions[ctx.hub.ctxIndex] ?? 65536) / 1024)
+          notify(`Target context for scoring: ${k}K`)
+          return true
+        }
+        if (ch === "r") {
+          const { rows } = getHubFitRows(ctx.hub, {
+            tel: ctx.telemetry,
+            presets: ctx.models.presets,
+            convertState: ctx.convert,
+            scorecard: ctx.logs.scorecard,
+          })
+          const sel = rows.find((r) => r.id === ctx.hub.selectedId)
+          if (sel?.sourceKind === "local-convert" && ctx.convert.recipes.length > 0) {
+            ctx.hub.recipeOverrideIndex = (ctx.hub.recipeOverrideIndex + 1) % ctx.convert.recipes.length
+            const recName = ctx.convert.recipes[ctx.hub.recipeOverrideIndex]?.name ?? "(auto)"
+            notify(`Recipe preview: ${recName}`)
+          } else {
+            refreshLibrary()
+            notify(`Rescanned local drives (${ctx.convert.sources.length} convertible sources)`)
+          }
+          return true
+        }
+        if (ch === "p") {
+          const { rows, targetCtx } = getHubFitRows(ctx.hub, {
+            tel: ctx.telemetry,
+            presets: ctx.models.presets,
+            convertState: ctx.convert,
+            scorecard: ctx.logs.scorecard,
+          })
+          const sel = rows.find((r) => r.id === ctx.hub.selectedId)
+          if (sel?.convertSource && sel.compatible) {
+            const recName =
+              ctx.hub.recipeOverrideIndex > 0 && ctx.convert.recipes.length > 0
+                ? ctx.convert.recipes[ctx.hub.recipeOverrideIndex % ctx.convert.recipes.length]?.name ?? sel.suggestedRecipe
+                : sel.suggestedRecipe
+            const rec = ctx.convert.recipes.find((r) => r.name === recName)
+            ctx.hub.preflightStatus[sel.id] = { checking: true }
+            notify(`Running preflight check for ${sel.name}...`)
+            const prePromise =
+              !process.env.RADTUI_NO_RADCORE && findRadcoreBin()
+                ? runRadcorePreflight({
+                    sourcePath: sel.convertSource.path,
+                    recipePath: rec?.path ?? "",
+                    maxCtx: targetCtx,
+                    setFlags: rec?.requiredSetFlags,
+                    quantFlags: getEffectiveQuantFlags(sel.convertSource, rec?.name ?? "(pack-as-is)"),
+                  }).then((r) => r || runRadConvertPlanCheck({
+                    sourcePath: sel.convertSource!.path,
+                    outputPath: "/tmp/preflight.rad",
+                    recipePath: rec?.path ?? "",
+                    maxCtx: targetCtx,
+                    setFlags: rec?.requiredSetFlags,
+                    quantFlags: getEffectiveQuantFlags(sel.convertSource!, rec?.name ?? "(pack-as-is)"),
+                  }))
+                : runRadConvertPlanCheck({
+                    sourcePath: sel.convertSource.path,
+                    outputPath: "/tmp/preflight.rad",
+                    recipePath: rec?.path ?? "",
+                    maxCtx: targetCtx,
+                    setFlags: rec?.requiredSetFlags,
+                    quantFlags: getEffectiveQuantFlags(sel.convertSource, rec?.name ?? "(pack-as-is)"),
+                  })
+            void prePromise.then((res) => {
+              ctx.hub.preflightStatus[sel.id] = { checking: false, ok: res.ok, summary: res.summary, error: res.error }
+              hooks?.redraw?.()
+            })
+            return true
+          }
+          notify("Preflight runs on local convertible HF/GGUF models.")
+          return true
+        }
       }
 
       if (ctx.hub.mode === "hf") {

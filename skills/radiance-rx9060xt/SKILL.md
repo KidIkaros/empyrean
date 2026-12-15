@@ -57,11 +57,12 @@ radtui tunnel serve --listen 0.0.0.0:9443 --target 127.0.0.1:8098 --daemon
 radtui tunnel connect <HOST_IP>:9443 --peer "<HOST_PUBLIC_PIN>" --listen 127.0.0.1:8098
 ```
 
-## Hugging Face Hub & `.rad` Conversion
+## Hardware Fit, Hugging Face Hub & `.rad` Conversion
 
+- `radtui fit` (`radtui fit --source rad --perfect` / `--json`) — score 35+ official Radiance HF repos + local drive scans against your GPU VRAM & RAM (`llmfit`-style 4D Fit/Speed/Quality/Context ranking + exact `rad-convert` commands).
 - `radtui search "qwen4"` — inspect Hugging Face repos tagged `[RAD]` vs `[AUTO-CONVERT]`.
 - `radtui download org/repo --dry-run` — preview format detection, recipe selection, and `rad-convert --plan-only` output.
-- Press `[m]` in Tab `[4] Hub & Convert` to switch between Local Convert and Hugging Face Hub; press `[u]` to reveal incompatible sources and exact `rad-convert` reasons.
+- In Tab `[4] Hub & Convert`, use `[f]` Fit, `[s]` Sort, `[c]` Source, `[x]` Context, `[/]` HF Search, `[p]` Preflight, and `[m]` to enter the step-by-step Local Convert or HF wizards.
 
 ## `oh-my-hermes` (`omh`) Integration
 

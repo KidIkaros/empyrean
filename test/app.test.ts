@@ -8,6 +8,14 @@ process.env.RADTUI_NO_RADCORE = "1"
 
 import { dispatchCliSubcommand, formatGuideText, formatHelpText } from "../src/cli.ts"
 import { DEFAULT_USER_CONFIG, PATHS } from "../src/config.ts"
+import {
+  buildRadConvertCommandPreview,
+  buildUnifiedFitCatalog,
+  detectHardwareProfile,
+  filterAndSortFitRows,
+  OFFICIAL_RADIANCE_HF_CATALOG,
+  scoreModelFit,
+} from "../src/fit.ts"
 import { buildDownloadPlan, buildHfDownloadArgs, classifyRepoFiles } from "../src/hf.ts"
 import { createAppContext, createRadTuiApp } from "../src/index.ts"
 import { applyInspectionResult } from "../src/views/download.ts"
@@ -140,10 +148,26 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   app.settle()
   assert.equal(ctx.models.advancedOpen, false)
 
-  // 2. Press '4' -> Hub & Convert tab -> 3-step Convert Wizard -> [m] toggle to HF Hub
+  // 2. Press '4' -> Hub & Convert (llmfit explorer by default) -> [f]/[s]/[c] -> [m] cycles convert -> hf -> fit
   app.press("4")
   app.settle()
   assert.equal(ctx.screen, "hub")
+  assert.equal(ctx.hub.mode, "fit")
+  const fitScreen = app.screen().join("\n")
+  assert.ok(fitScreen.includes("Hardware Fit (llmfit)"), `Expected llmfit badge in:\n${fitScreen}`)
+  assert.ok(fitScreen.includes("Score"), `Expected Score column in:\n${fitScreen}`)
+  assert.ok(fitScreen.includes("tok/s"), `Expected tok/s column in:\n${fitScreen}`)
+  app.press("f")
+  app.settle()
+  assert.equal(ctx.hub.fitFilter, "perfect")
+  app.press("f")
+  app.press("f")
+  app.press("f") // back to "runnable"
+  app.press("s")
+  app.settle()
+  assert.equal(ctx.hub.sortMode, "tps")
+  app.press("m")
+  app.settle()
   assert.equal(ctx.hub.mode, "convert")
   assert.ok(app.screen().join("\n").includes("Step 1 of 3"))
   app.press("enter")
@@ -166,7 +190,7 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   assert.ok(app.screen().join("\n").includes("Hugging Face Hub"))
   app.press("m")
   app.settle()
-  assert.equal(ctx.hub.mode, "convert")
+  assert.equal(ctx.hub.mode, "fit")
 
   // 3. Press '2' -> Share & Tunnel tab (stopped state-aware flow + Vallum PQC)
   app.press("2")
@@ -505,7 +529,8 @@ test("HF repo classification, download args, auto-convert planning, and Download
   app.settle()
   app.press("4")
   app.settle()
-  app.press("m")
+  app.press("m") // fit -> convert
+  app.press("m") // convert -> hf
   app.settle()
   assert.equal(ctx.screen, "hub")
   assert.equal(ctx.hub.mode, "hf")
@@ -707,7 +732,7 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   app.settle()
   assert.equal(ctx.screen, "chat")
 
-  // Live HF feed rendering & help text parity (Alt+4 Hub -> m switches to HF)
+  // Live HF feed rendering & help text parity (Alt+4 Hub -> m x2 switches fit -> convert -> HF)
   ctx.download.feedLoaded = true
   ctx.download.feedTab = "gguf"
   ctx.download.feedItems = [
@@ -715,6 +740,7 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   ]
   app.press("alt+4")
   app.settle()
+  app.press("m")
   app.press("m")
   app.settle()
   assert.equal(ctx.screen, "hub")
@@ -819,8 +845,10 @@ test("LAN mode is not hijacked by Tailscale HTTPS, recipes parse $CALIB/--set fl
     ...createRadTuiApp(cCtx, { headless: true }),
   })
   app.settle()
-  // Go to Hub -> Convert Step 1: default hides incompatible source, [u] shows it
+  // Go to Hub -> [m] Convert Step 1: default hides incompatible source, [u] shows it
   app.press("4")
+  app.settle()
+  app.press("m")
   app.settle()
   assert.equal(cCtx.screen, "hub")
   assert.equal(cCtx.hub.mode, "convert")
@@ -833,12 +861,115 @@ test("LAN mode is not hijacked by Tailscale HTTPS, recipes parse $CALIB/--set fl
   assert.ok(convScreen.includes("bad-unsupported.gguf"))
 })
 
-test("CLI help & subcommand dispatch support radtui tunnel", async () => {
+test("CLI help & subcommand dispatch support radtui tunnel and radtui fit", async () => {
   const help = formatHelpText()
   assert.ok(help.includes("radtui tunnel status"))
   assert.ok(help.includes("radtui tunnel serve"))
   assert.ok(help.includes("radtui tunnel connect"))
+  assert.ok(help.includes("radtui fit"))
   const helpRes = await dispatchCliSubcommand(["--help"], DEFAULT_USER_CONFIG)
   assert.equal(helpRes.handled, true)
   assert.equal(helpRes.exitCode, 0)
+  const fitRes = await dispatchCliSubcommand(["fit", "--perfect", "--json"], DEFAULT_USER_CONFIG)
+  assert.equal(fitRes.handled, true)
+  assert.equal(fitRes.exitCode, 0)
+})
+
+test("llmfit scoring engine scores 35+ official Radiance repos + local convert recipes cleanly", () => {
+  assert.ok(OFFICIAL_RADIANCE_HF_CATALOG.length >= 25, `expected >= 25 repos, got ${OFFICIAL_RADIANCE_HF_CATALOG.length}`)
+  const hw = detectHardwareProfile()
+  assert.ok(hw.vramTotalGiB > 8)
+
+  const denseFit = scoreModelFit(
+    {
+      sizeGiB: 12.1,
+      totalParamsB: 27,
+      activeParamsB: 27,
+      isMoe: false,
+      format: "IQR-V4",
+      drafter: "DFlash2",
+      modelMaxCtx: 131072,
+      targetCtx: 65536,
+      compatible: true,
+    },
+    { ...hw, vramTotalGiB: 15.92, ramTotalGiB: 31.3, ramFreeGiB: 24.0 },
+  )
+  assert.equal(denseFit.runMode, "GPU")
+  assert.equal(denseFit.fitLevel, "Perfect")
+  assert.ok(denseFit.score > 75)
+
+  const moeFit = scoreModelFit(
+    {
+      sizeGiB: 25.0,
+      totalParamsB: 35,
+      activeParamsB: 3.1,
+      isMoe: true,
+      format: "IQ6R",
+      drafter: "DFlash2",
+      modelMaxCtx: 131072,
+      targetCtx: 65536,
+      compatible: true,
+    },
+    { ...hw, vramTotalGiB: 15.92, ramTotalGiB: 31.3, ramFreeGiB: 24.0 },
+  )
+  assert.equal(moeFit.runMode, "MoE")
+  assert.equal(moeFit.fitLevel, "Good")
+
+  const giantFit = scoreModelFit(
+    {
+      sizeGiB: 63.0,
+      totalParamsB: 120,
+      activeParamsB: 5.1,
+      isMoe: true,
+      format: "IQ4R-V4",
+      drafter: "none",
+      modelMaxCtx: 131072,
+      targetCtx: 65536,
+      compatible: true,
+    },
+    { ...hw, vramTotalGiB: 15.92, ramTotalGiB: 31.3, ramFreeGiB: 24.0 },
+  )
+  assert.equal(giantFit.fitLevel, "Too Tight")
+
+  const recipes = discoverRecipes()
+  const catalog = buildUnifiedFitCatalog({
+    hw,
+    presets: discoverPresets(),
+    convertSources: [
+      {
+        id: "/mock/gemma-4-31B-it",
+        name: "gemma-4-31B-it",
+        kind: "hf",
+        path: "/mock/gemma-4-31B-it",
+        sizeBytes: 62 * 1024 ** 3,
+        modelType: "gemma4",
+        suggestedRecipe: "gemma4-31b-dense-bf16-q8-df.recipe",
+        compatNote: "Ready",
+        compatible: true,
+      },
+    ],
+    recipes,
+    scorecard: [],
+    targetCtx: 65536,
+  })
+  const localConv = catalog.find((e) => e.sourceKind === "local-convert")
+  assert.ok(localConv)
+  const preview = buildRadConvertCommandPreview(localConv, {
+    recipeName: "gemma4-31b-dense-bf16-q8-df.recipe",
+    maxCtx: 65536,
+    draftModel: "/srv/models/hf/z-lab/gemma-4-31B-it-DFlash",
+  })
+  assert.ok(preview.includes("rad-convert /mock/gemma-4-31B-it"))
+  assert.ok(preview.includes("--recipe data/recipes/gemma4-31b-dense-bf16-q8-df.recipe"))
+  assert.ok(preview.includes("--draft-model /srv/models/hf/z-lab/gemma-4-31B-it-DFlash"))
+
+  const hfSorted = filterAndSortFitRows(catalog, {
+    fitFilter: "perfect",
+    sortMode: "tps",
+    categoryFilter: "rad-hf",
+    showIncompatible: false,
+    query: "",
+  })
+  assert.ok(hfSorted.length >= 5)
+  assert.ok(hfSorted[0]!.estTps >= hfSorted[1]!.estTps)
 })
