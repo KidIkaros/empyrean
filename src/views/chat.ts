@@ -145,7 +145,7 @@ export function sendChatMessage(
          * budget thinking and produce an empty reply. An empty bubble reads as a broken
          * server — the truth is a budget/effort interaction the user can act on */
         if (!assistantMsg.content.trim() && stats.reasoningTokens > 0) {
-          assistantMsg.content = `(the model spent all ${stats.reasoningTokens} tokens reasoning and produced no reply — press e to lower reasoning effort, or ask again with a tighter question)`
+          assistantMsg.content = `(the model spent all ${stats.reasoningTokens} tokens reasoning and produced no reply — press ctrl+r to lower reasoning effort, or ask again with a tighter question)`
         }
         const reasonPart = stats.reasoningTokens > 0 ? ` · ${stats.reasoningTokens} reasoning` : ""
         const summary = `${Math.round(stats.ttftMs)}ms first token · ${stats.tokPerSec.toFixed(1)} tok/s${reasonPart}`

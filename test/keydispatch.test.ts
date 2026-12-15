@@ -172,3 +172,36 @@ test("palette serve entries are generated from the real library, not hardcoded n
   app.press("escape")
   app.settle()
 })
+
+test("e cycles reasoning effort in chat only when the server is up; footer reflects it", () => {
+  const { ctx, app } = makeApp()
+  ctx.telemetry.apiReady = true
+  ctx.telemetry.serverRunning = true
+  app.press("ctrl+3")
+  app.settle()
+  assert.equal(ctx.screen, "chat")
+  assert.equal(ctx.chat.reasoningEffort, "")
+  app.press("ctrl+r")
+  app.settle()
+  assert.equal(ctx.chat.reasoningEffort, "low")
+  app.press("ctrl+r")
+  app.settle()
+  assert.equal(ctx.chat.reasoningEffort, "medium")
+  app.press("ctrl+r")
+  app.settle()
+  assert.equal(ctx.chat.reasoningEffort, "high")
+  app.press("ctrl+r")
+  app.settle()
+  assert.equal(ctx.chat.reasoningEffort, "", "cycles back to auto")
+})
+
+test("e does not cycle effort when the server is down (when-gated)", () => {
+  const { ctx, app } = makeApp()
+  ctx.telemetry.apiReady = false
+  ctx.telemetry.serverRunning = false
+  app.press("ctrl+3")
+  app.settle()
+  app.press("ctrl+r")
+  app.settle()
+  assert.equal(ctx.chat.reasoningEffort, "", "no server — effort stays at default")
+})

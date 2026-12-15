@@ -779,7 +779,10 @@ export function createRadTuiApp(
     { id: "chat-start", keys: ["s"], scope: "chat", label: "start qwen38",
       when: () => !ctx.telemetry.apiReady && ctx.chat.messages.length === 0,
       run: () => startModelById("qwen38") },
-    { id: "chat-effort", keys: ["e"], scope: "chat", label: (c) => `effort: ${c.chat.reasoningEffort || "auto"}`,
+    /* ctrl+r, not e: in the chat tab the input is nearly always focused, so a bare
+     * letter is text — it can never fire. ctrl+letter falls through the input's
+     * readline editing (ctrl+a/e/u/k/w/d are editing; r is free) into the registry */
+    { id: "chat-effort", keys: ["ctrl+r"], scope: "chat", label: (c) => `effort: ${c.chat.reasoningEffort || "auto"}`,
       when: () => ctx.telemetry.apiReady,
       footerPriority: 25,
       run: () => {
