@@ -2,7 +2,6 @@
 import { existsSync } from "node:fs"
 import {
   type AppOptions,
-  createKeymap,
   defaultTheme,
   Dialog,
   drawHelp,
@@ -18,6 +17,7 @@ import {
 } from "tui"
 import { agentServer } from "tui/agent"
 import { dispatchCliSubcommand, formatHelpText } from "./cli.ts"
+import { ActionRegistry } from "./keys.ts"
 import { type BindMode, loadUserConfig, PATHS, type RadTuiUserConfig, saveUserConfig } from "./config.ts"
 import { searchHfModels } from "./hf.ts"
 import { findRadcoreBin, runRadcorePreflight, startRadcoreWatch } from "./radcore.ts"
@@ -449,7 +449,12 @@ export function createRadTuiApp(
           ctx.telemetry.loadedModelId === preset.modelId ||
           ctx.telemetry.serverTarget === preset.radPath)
       if (same) {
-        stopActiveServer(false)
+        /* Enter is never destructive: activating the already-running model opens chat.
+         * Stopping the server lives behind the x two-step confirm, not the universal
+         * activate key. */
+        ctx.screen = "chat"
+        notify(`Chatting with ${friendly} (already running)`)
+        hooks?.redraw?.()
         return
       }
       ctx.models.busyMessage = `Stopping current model before starting ${friendly}...`
@@ -607,7 +612,9 @@ export function createRadTuiApp(
 
   const isTypingInInput = (): boolean => {
     const tab = getActiveWorkspaceTab(ctx.screen)
-    if (ctx.palette.open || ctx.helpOpen || ctx.models.advancedOpen) return true
+    /* note: models.advancedOpen is deliberately absent — the launch-options dialog is a
+     * cheat-sheet, not an input; its letters must reach the registry actions it documents */
+    if (ctx.palette.open || ctx.helpOpen) return true
     if (tab === "chat" && (ctx.telemetry.apiReady || ctx.chat.messages.length > 0)) return true
     if (tab === "models" && ctx.models.filterActive) return true
     if (tab === "network" && (ctx.network.vallumPeerInputOpen || ctx.network.editingField !== "none")) return true
@@ -617,42 +624,369 @@ export function createRadTuiApp(
     return false
   }
 
-  const keymap = createKeymap([
-    { keys: "ctrl+k", action: "palette", description: "commands" },
-    { keys: "1", action: "tab:models", description: "1-5 tabs", when: () => !isTypingInInput() },
-    { keys: "2", action: "tab:network", when: () => !isTypingInInput() },
-    { keys: "3", action: "tab:chat", when: () => !isTypingInInput() },
-    { keys: "4", action: "tab:hub", when: () => !isTypingInInput() },
-    { keys: "5", action: "tab:logs", when: () => !isTypingInInput() },
-    { keys: "?", action: "help", description: "help", when: () => !isTypingInInput() },
-    { keys: "q", action: "quit", description: "quit", when: () => !isTypingInInput() },
-    { keys: "/", action: "models:filter", description: "filter", scope: "models", when: () => !ctx.models.filterActive },
-    { keys: "r", action: "models:rescan", description: "rescan", scope: "models", when: () => !ctx.models.filterActive },
-    { keys: "u", action: "models:unload", description: "unload", scope: "models", when: () => !ctx.models.filterActive },
-    { keys: "t", action: "models:autotune", description: "autotune", scope: "models", when: () => !ctx.models.filterActive },
-    { keys: "a", action: "models:adv", description: "options", scope: "models", when: () => !ctx.models.filterActive },
-    { keys: "x", action: "models:stop", description: "stop", scope: "models", when: () => !ctx.models.filterActive },
-    { keys: "v", action: "network:vallum", description: "vallum PQC", scope: "network", when: () => ctx.network.subview === "access" },
-    { keys: "t", action: "network:test", description: "test API", scope: "network", when: () => ctx.network.subview === "access" },
-    { keys: "y", action: "network:copy", description: "copy OMH", scope: "network", when: () => ctx.network.subview === "access" },
-    { keys: "k", action: "network:key", description: "API password", scope: "network", when: () => ctx.network.subview === "access" },
-    { keys: "s", action: "network:vallum-serve", description: "start/stop PQC", scope: "network", when: () => ctx.network.subview === "vallum" },
-    { keys: "p", action: "network:peer", description: "peer pin", scope: "network", when: () => ctx.network.subview === "vallum" },
-    { keys: "y", action: "network:vallum-copy", description: "copy cmd", scope: "network", when: () => ctx.network.subview === "vallum" },
-    { keys: "v", action: "network:back", description: "back", scope: "network", when: () => ctx.network.subview === "vallum" },
-    { keys: "s", action: "chat:start", description: "start qwen38", scope: "chat", when: () => !ctx.telemetry.apiReady && ctx.chat.messages.length === 0 },
-    { keys: "ctrl+g", action: "chat:cards", description: "visual cards", scope: "chat" },
-    { keys: "ctrl+x", action: "chat:abort", description: "abort", scope: "chat", when: () => ctx.chat.streaming },
-    { keys: "f", action: "hub:fit", description: "fit", scope: "hub", when: () => ctx.hub.mode === "fit" },
-    { keys: "s", action: "hub:sort", description: "sort", scope: "hub", when: () => ctx.hub.mode === "fit" },
-    { keys: "c", action: "hub:src", description: "source", scope: "hub", when: () => ctx.hub.mode === "fit" },
-    { keys: "a", action: "hub:tune-mode", description: "tune/raw", scope: "hub", when: () => ctx.hub.mode === "fit" },
-    { keys: "t", action: "hub:autotune", description: "autotune", scope: "hub", when: () => ctx.hub.mode === "fit" },
-    { keys: "/", action: "hub:search", description: "search", scope: "hub" },
-    { keys: "m", action: "hub:mode", description: "wizard", scope: "hub" },
-    { keys: "u", action: "hub:incompat", description: "unsupported", scope: "hub", when: () => ctx.hub.mode === "convert" || ctx.hub.mode === "fit" },
-    { keys: "f", action: "logs:filter", description: "filter logs", scope: "logs" },
-    { keys: "r", action: "logs:refresh", description: "refresh", scope: "logs" },
+  const runFitPreflight = () => {
+    const { rows, targetCtx } = getHubFitRows(ctx.hub, {
+      tel: ctx.telemetry,
+      presets: ctx.models.presets,
+      convertState: ctx.convert,
+      scorecard: ctx.logs.scorecard,
+    })
+    const sel = rows.find((r) => r.id === ctx.hub.selectedId)
+    if (sel?.convertSource && sel.compatible) {
+      const recName =
+        ctx.hub.recipeOverrideIndex > 0 && ctx.convert.recipes.length > 0
+          ? ctx.convert.recipes[ctx.hub.recipeOverrideIndex % ctx.convert.recipes.length]?.name ?? sel.suggestedRecipe
+          : sel.suggestedRecipe
+      const rec = ctx.convert.recipes.find((r) => r.name === recName)
+      ctx.hub.preflightStatus[sel.id] = { checking: true }
+      notify(`Running preflight check for ${sel.name}...`)
+      const prePromise =
+        !process.env.RADTUI_NO_RADCORE && findRadcoreBin()
+          ? runRadcorePreflight({
+              sourcePath: sel.convertSource.path,
+              recipePath: rec?.path ?? "",
+              maxCtx: targetCtx,
+              setFlags: rec?.requiredSetFlags,
+              quantFlags: getEffectiveQuantFlags(sel.convertSource, rec?.name ?? "(pack-as-is)"),
+            }).then((r) => r
+              ? { ok: r.ok, estimatedSize: r.estimated_size, summary: r.summary, error: r.error }
+              : runRadConvertPlanCheck({
+                  sourcePath: sel.convertSource!.path,
+                  outputPath: "/tmp/preflight.rad",
+                  recipePath: rec?.path ?? "",
+                  maxCtx: targetCtx,
+                  setFlags: rec?.requiredSetFlags,
+                  quantFlags: getEffectiveQuantFlags(sel.convertSource!, rec?.name ?? "(pack-as-is)"),
+                }))
+          : runRadConvertPlanCheck({
+              sourcePath: sel.convertSource.path,
+              outputPath: "/tmp/preflight.rad",
+              recipePath: rec?.path ?? "",
+              maxCtx: targetCtx,
+              setFlags: rec?.requiredSetFlags,
+              quantFlags: getEffectiveQuantFlags(sel.convertSource, rec?.name ?? "(pack-as-is)"),
+            })
+      void prePromise.then((res) => {
+        ctx.hub.preflightStatus[sel.id] = { checking: false, ok: res.ok, summary: res.summary, error: res.error }
+        hooks?.redraw?.()
+      })
+      return
+    }
+    notify("Preflight runs on local convertible HF/GGUF models.")
+  }
+
+  const currentScope = (): string => {
+    const tab = getActiveWorkspaceTab(ctx.screen)
+    if (tab === "hub") return `hub:${ctx.hub.mode}`
+    if (tab === "network") return ctx.network.subview === "vallum" ? "network:vallum" : "network"
+    return tab
+  }
+
+  /* Esc's layered close: innermost-first within the active tab. Returns true when something
+   * actually closed. Crucially it never jumps tabs — losing your place because you pressed
+   * Esc one time too many was one of the audited traps. */
+  const closeInnermost = (tab: string): boolean => {
+    if (tab === "models") {
+      if (ctx.models.filterActive) { ctx.models.filterActive = false; return true }
+      if (ctx.models.advancedOpen) { ctx.models.advancedOpen = false; return true }
+      return false
+    }
+    if (tab === "hub") {
+      if (ctx.hub.mode === "fit" && ctx.hub.searchActive) { ctx.hub.searchActive = false; return true }
+      if (ctx.hub.mode === "hf") {
+        if (ctx.download.inputActive) { ctx.download.inputActive = false; return true }
+        if (ctx.download.step === 3 && ctx.download.running) {
+          ctx.download.cancelFn?.()
+          ctx.download.running = false
+          ctx.download.statusLine = "Download cancelled"
+          return true
+        }
+        if (ctx.download.step > 1) { ctx.download.step = (ctx.download.step - 1) as 1 | 2; return true }
+      }
+      if (ctx.hub.mode === "convert") {
+        if (ctx.convert.filterActive) { ctx.convert.filterActive = false; return true }
+        if (ctx.convert.editingOutput) { ctx.convert.editingOutput = false; return true }
+        if (ctx.convert.step === 3 && ctx.convert.running) {
+          ctx.convert.child?.kill("SIGTERM")
+          ctx.convert.running = false
+          ctx.convert.statusLine = "Conversion cancelled"
+          return true
+        }
+        if (ctx.convert.step > 1) { ctx.convert.step = (ctx.convert.step - 1) as 1 | 2; return true }
+      }
+      return false
+    }
+    if (tab === "network") {
+      if (ctx.network.editingField !== "none") { ctx.network.editingField = "none"; return true }
+      if (ctx.network.subview === "vallum") { ctx.network.subview = "access"; return true }
+      return false
+    }
+    return false
+  }
+
+  /* The unified action registry: one table drives BOTH key dispatch and the footer help.
+   * The footer cannot lie because it is rendered from the same entries that execute.
+   * Letters are per-view slots documented truthfully; intent stays consistent app-wide:
+   *   s = start/serve the thing this view is about · x = stop (two-step) · r = refresh
+   *   f// = filter/search · Enter = activate/inspect only, never destructive · q/?/ctrl+k global */
+  const registry = new ActionRegistry<RadTuiAppContext>().registerAll([
+    /* global */
+    { id: "help", keys: ["?"], scope: "global", label: "help", run: () => { ctx.helpOpen = true } },
+    { id: "quit", keys: ["q"], scope: "global", label: "quit", run: () => hooks?.stop?.() },
+    { id: "tab-models", keys: ["1", "ctrl+1"], scope: "global", label: "Models", run: () => switchWorkspaceTab("models") },
+    { id: "tab-network", keys: ["2", "ctrl+2"], scope: "global", label: "Share", run: () => switchWorkspaceTab("network") },
+    { id: "tab-chat", keys: ["3", "ctrl+3"], scope: "global", label: "Chat", run: () => switchWorkspaceTab("chat") },
+    { id: "tab-hub", keys: ["4", "ctrl+4"], scope: "global", label: "Hub", run: () => switchWorkspaceTab("hub") },
+    { id: "tab-logs", keys: ["5", "ctrl+5"], scope: "global", label: "Logs", run: () => switchWorkspaceTab("logs") },
+
+    /* models */
+    { id: "models-filter", keys: ["/"], scope: "models", label: "filter", footerPriority: 50, when: () => !ctx.models.filterActive, run: () => { ctx.models.filterActive = true } },
+    { id: "models-rescan", keys: ["r"], scope: "models", label: "rescan", footerPriority: 20, run: () => {
+      refreshLibrary()
+      void triggerTelemetryRefresh()
+      notify(`Rescanned PC & SSDs (${ctx.models.presets.length} entries)`)
+    } },
+    { id: "models-start", keys: ["s"], scope: "models", label: "start", footerPriority: 80, run: () => startModelById(ctx.models.selectedId) },
+    { id: "models-autotune", keys: ["t"], scope: "models", label: "autotune", footerPriority: 30, run: () => autotuneModelById(ctx.models.selectedId) },
+    { id: "models-adv", keys: ["a"], scope: "models", label: "options", footerPriority: 40, run: () => { ctx.models.advancedOpen = !ctx.models.advancedOpen } },
+    { id: "models-bind", keys: ["b"], scope: "models", label: "bind", footerPriority: 10, run: () => cycleBind() },
+    { id: "models-ctx", keys: ["c"], scope: "models", label: "ctx", footerPriority: 10, run: () => {
+      cycleCtx()
+      notify(`Context window: ${ctx.userConfig.ctxOverride ?? "Preset default"}`)
+    } },
+    { id: "models-kv", keys: ["k"], scope: "models", label: "kv", footerPriority: 10, run: () => {
+      cycleKv()
+      notify(`KV cache mode: ${ctx.userConfig.kvOverride || "Preset default"}`)
+    } },
+    { id: "models-unload", keys: ["u"], scope: "models", label: "unload", footerPriority: 15,
+      when: () => Boolean(ctx.telemetry.fleet),
+      run: () => unloadResidentFleetModel() },
+    { id: "models-stop", keys: ["x"], scope: "models", label: "stop", footerPriority: 90,
+      when: () => ctx.telemetry.serverRunning,
+      danger: { confirm: "server stop: press x again to confirm (any other key cancels)" },
+      run: () => stopActiveServer(false) },
+
+    /* chat */
+    { id: "chat-start", keys: ["s"], scope: "chat", label: "start qwen38",
+      when: () => !ctx.telemetry.apiReady && ctx.chat.messages.length === 0,
+      run: () => startModelById("qwen38") },
+    { id: "chat-cards", keys: ["ctrl+g"], scope: "chat", label: "visual cards", run: () => {
+      ctx.userConfig.genUiEnabled = !ctx.userConfig.genUiEnabled
+      persistConfig()
+      notify(`Visual UI Cards: ${ctx.userConfig.genUiEnabled ? "ON" : "OFF"}`)
+    } },
+    { id: "chat-abort", keys: ["ctrl+x"], scope: "chat", label: "abort stream",
+      when: () => ctx.chat.streaming,
+      run: () => ctx.chat.abortCtrl?.abort() },
+
+    /* network: access subview */
+    { id: "net-key", keys: ["k"], scope: "network", label: "API password", run: () => {
+      const newKey = toggleRandomApiKey(ctx.userConfig)
+      persistConfig()
+      notify(newKey ? "Generated API password" : "Cleared API password")
+    } },
+    { id: "net-copy", keys: ["y"], scope: "network", label: "copy OMH cmd", run: () => copyRemoteOmh() },
+    { id: "net-vallum", keys: ["v"], scope: "network", label: "vallum PQC", run: () => { ctx.network.subview = "vallum" } },
+    { id: "net-test", keys: ["t"], scope: "network", label: "test API", run: () => runLiveApiTest() },
+
+    /* network: vallum subview */
+    { id: "vallum-back", keys: ["v"], scope: "network:vallum", label: "back", run: () => { ctx.network.subview = "access" } },
+    { id: "vallum-serve", keys: ["s"], scope: "network:vallum", label: "start/stop PQC",
+      when: () => ctx.network.editingField === "none",
+      run: () => {
+        void toggleVallumTunnelServer(ctx.network, ctx.userConfig, ctx.telemetry).then(() => {
+          void triggerTelemetryRefresh()
+          hooks?.redraw?.()
+        })
+      } },
+    { id: "vallum-copy", keys: ["y"], scope: "network:vallum", label: "copy cmd", run: () => {
+      const { fullText } = getVallumCopyCommand(ctx.userConfig, ctx.telemetry)
+      latestFrame?.copy(fullText)
+      notify("Copied Vallum connect & OMH command (full pin) to clipboard")
+    } },
+    { id: "vallum-peer", keys: ["p"], scope: "network:vallum", label: "peer pin",
+      when: () => ctx.network.editingField === "none",
+      run: () => {
+        ctx.network.vallumPeerInputOpen = true
+        ctx.network.vallumPeerInput = ""
+      } },
+    { id: "vallum-mode", keys: ["m"], scope: "network:vallum", label: "mode",
+      when: () => ctx.network.editingField === "none",
+      run: () => {
+        const vm = cycleVallumMode(ctx.userConfig)
+        persistConfig()
+        notify(`Vallum mode: ${vm}`)
+      } },
+    { id: "vallum-edit-rendezvous", keys: ["e"], scope: "network:vallum", label: "rendezvous",
+      when: () => ctx.network.editingField === "none",
+      run: () => { ctx.network.editingField = "rendezvous" } },
+    { id: "vallum-edit-phrase", keys: ["w"], scope: "network:vallum", label: "phrase",
+      when: () => ctx.network.editingField === "none",
+      run: () => { ctx.network.editingField = "phrase" } },
+    { id: "vallum-pair", keys: ["r"], scope: "network:vallum", label: "pair device",
+      when: () => ctx.network.editingField === "none",
+      run: () => launchVallumPairing(ctx.network, ctx.userConfig, ctx.telemetry, () => hooks?.redraw?.()) },
+
+    /* hub: mode cycle (all hub modes) */
+    { id: "hub-mode", keys: ["m"], scope: ["hub:fit", "hub:convert", "hub:hf"], label: "wizard mode", run: () => {
+      const order = ["fit", "convert", "hf"] as const
+      const nextMode = order[(order.indexOf(ctx.hub.mode) + 1) % order.length]!
+      ctx.hub.mode = nextMode
+      if (nextMode === "hf" && !hooks?.headless && !ctx.download.feedLoaded && !ctx.download.searching) {
+        void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
+      }
+      notify(`Hub & Convert: ${nextMode === "fit" ? "Hardware Fit (llmfit)" : nextMode === "convert" ? "Local Convert (.rad)" : "Hugging Face Hub"}`)
+    } },
+
+    /* hub:fit */
+    { id: "fit-search", keys: ["/"], scope: "hub:fit", label: "search",
+      when: () => !ctx.hub.searchActive, run: () => { ctx.hub.searchActive = true } },
+    { id: "fit-filter", keys: ["f"], scope: "hub:fit", label: "fit filter",
+      when: () => !ctx.hub.searchActive,
+      run: () => notify(`Fit filter: ${cycleFitFilter(ctx.hub)}`) },
+    { id: "fit-sort", keys: ["o"], scope: "hub:fit", label: "sort order",
+      when: () => !ctx.hub.searchActive,
+      run: () => notify(`Sort by: ${cycleSortMode(ctx.hub)}`) },
+    { id: "fit-source", keys: ["c"], scope: "hub:fit", label: "source filter",
+      when: () => !ctx.hub.searchActive,
+      run: () => notify(`Source filter: ${cycleCategoryFilter(ctx.hub)}`) },
+    { id: "fit-incompat", keys: ["u"], scope: "hub:fit", label: "unsupported",
+      when: () => !ctx.hub.searchActive,
+      run: () => {
+        ctx.hub.showIncompatible = !ctx.hub.showIncompatible
+        notify(ctx.hub.showIncompatible ? "Showing incompatible checkpoints" : "Hiding incompatible checkpoints")
+      } },
+    { id: "fit-ctx", keys: ["x"], scope: "hub:fit", label: "target ctx",
+      when: () => !ctx.hub.searchActive,
+      run: () => {
+        ctx.hub.ctxIndex = (ctx.hub.ctxIndex + 1) % ctx.hub.ctxOptions.length
+        notify(`Target context for scoring: ${Math.round((ctx.hub.ctxOptions[ctx.hub.ctxIndex] ?? 65536) / 1024)}K`)
+      } },
+    { id: "fit-tunemode", keys: ["a"], scope: "hub:fit", label: "tuned/raw",
+      when: () => !ctx.hub.searchActive,
+      run: () => {
+        ctx.hub.tunedMode = !ctx.hub.tunedMode
+        notify(ctx.hub.tunedMode ? "Scoring: Auto-Tuned (rad-autotune + kernels)" : "Scoring: Untuned Raw")
+      } },
+    { id: "fit-autotune", keys: ["t"], scope: "hub:fit", label: "autotune",
+      when: () => !ctx.hub.searchActive,
+      run: () => {
+        const { rows } = getHubFitRows(ctx.hub, {
+          tel: ctx.telemetry, presets: ctx.models.presets, convertState: ctx.convert, scorecard: ctx.logs.scorecard,
+        })
+        const sel = rows.find((r) => r.id === ctx.hub.selectedId)
+        if (sel?.installed && sel.presetId) {
+          autotuneModelById(sel.presetId)
+        } else {
+          notify("Download or install the .rad first, or run Step 3 convert -> autotune")
+        }
+      } },
+    { id: "fit-rescan", keys: ["r"], scope: "hub:fit", label: "rescan",
+      when: () => !ctx.hub.searchActive,
+      run: () => {
+        refreshLibrary()
+        notify(`Rescanned local drives (${ctx.convert.sources.length} convertible sources)`)
+      } },
+    { id: "fit-recipe", keys: ["e"], scope: "hub:fit", label: "recipe preview",
+      when: () => !ctx.hub.searchActive && ctx.convert.recipes.length > 0,
+      run: () => {
+        ctx.hub.recipeOverrideIndex = (ctx.hub.recipeOverrideIndex + 1) % ctx.convert.recipes.length
+        notify(`Recipe preview: ${ctx.convert.recipes[ctx.hub.recipeOverrideIndex]?.name ?? "(auto)"}`)
+      } },
+    { id: "fit-preflight", keys: ["p"], scope: "hub:fit", label: "preflight",
+      when: () => !ctx.hub.searchActive,
+      run: () => runFitPreflight() },
+
+    /* hub:convert */
+    { id: "convert-filter", keys: ["/"], scope: "hub:convert", label: "filter",
+      when: () => ctx.convert.step === 1 && !ctx.convert.filterActive,
+      run: () => { ctx.convert.filterActive = true } },
+    { id: "convert-incompat", keys: ["u"], scope: "hub:convert", label: "unsupported",
+      when: () => ctx.convert.step === 1,
+      run: () => {
+        ctx.convert.showIncompatible = !ctx.convert.showIncompatible
+        notify(ctx.convert.showIncompatible ? "Showing incompatible sources too" : "Hiding incompatible sources")
+      } },
+    { id: "convert-allrecipes", keys: ["a"], scope: "hub:convert", label: "all recipes",
+      when: () => ctx.convert.step === 2,
+      run: () => {
+        ctx.convert.showAllRecipes = !ctx.convert.showAllRecipes
+        notify(ctx.convert.showAllRecipes ? "Showing all recipes" : "Showing compatible recipes only")
+      } },
+    { id: "convert-ctx", keys: ["c"], scope: "hub:convert", label: "context",
+      when: () => ctx.convert.step === 3 && !ctx.convert.editingOutput,
+      run: () => {
+        ctx.convert.ctxIndex = (ctx.convert.ctxIndex + 1) % ctx.convert.ctxOptions.length
+        if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
+        notify(`Target context: ${Math.round((ctx.convert.ctxOptions[ctx.convert.ctxIndex] ?? 65536) / 1024)}K`)
+      } },
+    { id: "convert-output", keys: ["o"], scope: "hub:convert", label: "output path",
+      when: () => ctx.convert.step === 3 && !ctx.convert.editingOutput,
+      run: () => { ctx.convert.editingOutput = true } },
+    { id: "convert-start", keys: ["enter"], scope: "hub:convert", label: "start conversion",
+      when: () => ctx.convert.step === 3 && !ctx.convert.running && !ctx.convert.editingOutput,
+      run: () => {
+        startConversion(
+          ctx.convert,
+          () => hooks?.redraw?.(),
+          (outRad) => {
+            refreshLibrary()
+            void triggerTelemetryRefresh()
+            notify(`Converted & added: ${outRad}`)
+          },
+        )
+      } },
+
+    /* hub:hf */
+    { id: "hf-search", keys: ["/", "i"], scope: "hub:hf", label: "search input",
+      when: () => ctx.download.step === 1 && !ctx.download.inputActive,
+      run: () => { ctx.download.inputActive = true } },
+    { id: "hf-feed", keys: ["f"], scope: "hub:hf", label: "feed tab",
+      when: () => ctx.download.step === 1 && !ctx.download.inputActive,
+      run: () => {
+        const order = ["radiance", "gguf", "trending"] as const
+        const nextFeed = order[(order.indexOf(ctx.download.feedTab) + 1) % order.length]!
+        void loadDynamicFeed(ctx.download, nextFeed, () => hooks?.redraw?.())
+      } },
+    { id: "hf-refresh", keys: ["r"], scope: "hub:hf", label: "refresh feed",
+      when: () => ctx.download.step === 1 && !ctx.download.inputActive,
+      run: () => void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.()) },
+    { id: "hf-autoconvert", keys: ["a"], scope: "hub:hf", label: "auto-convert",
+      when: () => ctx.download.step === 2 && !ctx.download.running && Boolean(ctx.download.inspection?.needsConvert),
+      run: () => {
+        ctx.download.autoConvert = !ctx.download.autoConvert
+        rebuildDownloadPlan(ctx.download, ctx.userConfig)
+        notify(`Auto-convert to .rad: ${ctx.download.autoConvert ? "ON" : "OFF"}`)
+      } },
+    { id: "hf-recipe", keys: ["e"], scope: "hub:hf", label: "recipe",
+      when: () => ctx.download.step === 2 && !ctx.download.running && ctx.download.recipeChoices.length > 0,
+      run: () => {
+        ctx.download.recipeIndex = (ctx.download.recipeIndex + 1) % ctx.download.recipeChoices.length
+        rebuildDownloadPlan(ctx.download, ctx.userConfig)
+        notify(`Recipe: ${ctx.download.plan?.recipeName}`)
+      } },
+    { id: "hf-ctx", keys: ["c"], scope: "hub:hf", label: "context",
+      when: () => ctx.download.step === 2 && !ctx.download.running,
+      run: () => {
+        ctx.download.ctxIndex = (ctx.download.ctxIndex + 1) % ctx.download.ctxOptions.length
+        rebuildDownloadPlan(ctx.download, ctx.userConfig)
+        notify(`Context: ${Math.round((ctx.download.plan?.maxCtx ?? 65536) / 1024)}K`)
+      } },
+    { id: "hf-download", keys: ["d", "enter"], scope: "hub:hf", label: "download",
+      when: () => ctx.download.step === 2 && !ctx.download.running && Boolean(ctx.download.plan),
+      run: () => startDownloadAndRefresh() },
+
+    /* logs */
+    { id: "logs-refresh", keys: ["r"], scope: "logs", label: "refresh", run: () => {
+      refreshLogsState(ctx.logs)
+      ctx.logs.scorecard = loadBenchScorecard()
+      notify("Refreshed scorecard and logs")
+    } },
+    { id: "logs-filter", keys: ["f"], scope: "logs", label: "filter logs", run: () => {
+      const order = ["all", "errors", "requests"] as const
+      ctx.logs.logFilter = order[(order.indexOf(ctx.logs.logFilter) + 1) % order.length]!
+      notify(`Log filter: ${ctx.logs.logFilter}`)
+    } },
   ])
 
   const buildPaletteActions = (): PaletteAction[] => [
@@ -778,6 +1112,11 @@ export function createRadTuiApp(
               },
               onUnload: unloadResidentFleetModel,
               onStop: () => stopActiveServer(false),
+              onDialogKey: (key) => {
+                const r = registry.dispatch(key as never, currentScope(), ctx)
+                if (r.confirmPrompt) notify(r.confirmPrompt)
+                return r.handled
+              },
             },
           )
           break
@@ -909,10 +1248,52 @@ export function createRadTuiApp(
       if (activeToast) {
         text(frame, footerRect.x + 2, footerRect.y, truncate(activeToast, footerRect.columns - 4), frame.theme.warning)
       } else {
+        const confirmNow = registry.pendingConfirm(ctx)
+        /* composition: the scope's own actions come from the registry (the truthful part),
+         * the framework globals compress to fixed short hints. Truth costs width: when the
+         * line would overflow, low-priority entries (secondary cyclers already documented
+         * inside the advanced dialog) drop out first, and a +N marker says how many more
+         * keys the command palette lists — truncation never silently hides the primaries. */
+        const scopedItems = registry
+          .footer(currentScope(), ctx)
+          .filter((f) => !f.id.startsWith("tab-") && f.id !== "help" && f.id !== "quit")
+        const footerWidth = Math.max(8, footerRect.columns - 4)
+        type FooterEntry = { action: string; keys: [string]; description: string; priority: number }
+        const fixedHead: FooterEntry = { action: "commands", keys: ["ctrl+k"], description: "commands", priority: 100 }
+        const fixedTail: FooterEntry[] = [
+          { action: "tabs", keys: ["1-5"], description: "tabs", priority: 45 },
+          { action: "help", keys: ["?"], description: "help", priority: 45 },
+          { action: "quit", keys: ["q"], description: "quit", priority: 45 },
+        ]
+        const measure = (e: FooterEntry) => e.keys[0]!.length + 1 + e.description.length
+        const composeFooter = (): FooterEntry[] => {
+          if (confirmNow) return [{ action: "confirm", keys: ["x"], description: confirmNow, priority: 100 }]
+          const scoped: FooterEntry[] = scopedItems
+            .map((f) => ({ action: f.label, keys: [f.key] as [string], description: f.label, priority: f.priority }))
+            .sort((a, b) => b.priority - a.priority)
+          const tailWidth = fixedTail.reduce((n, e) => n + measure(e) + 3, 0)
+          const headWidth = measure(fixedHead) + 3
+          const budget = footerWidth - headWidth - tailWidth
+          const kept: FooterEntry[] = []
+          let used = 0
+          let dropped = 0
+          for (const e of scoped) {
+            const w = measure(e) + 3
+            if (used + w <= budget) {
+              kept.push(e)
+              used += w
+            } else {
+              dropped++
+            }
+          }
+          const entries = [fixedHead, ...kept, ...fixedTail]
+          if (dropped > 0) entries.push({ action: "more", keys: [`+${dropped}`], description: "more", priority: 0 })
+          return entries
+        }
         drawHelp(
           frame,
-          { x: footerRect.x + 2, y: footerRect.y, columns: Math.max(8, footerRect.columns - 4), rows: 1 },
-          keymap.help(activeTab),
+          { x: footerRect.x + 2, y: footerRect.y, columns: footerWidth, rows: 1 },
+          composeFooter(),
         )
       }
     }
@@ -970,7 +1351,7 @@ export function createRadTuiApp(
                 drawHelp(
                   frame,
                   { x: r.x + 1, y: r.y + 6, columns: Math.max(10, r.columns - 2), rows: 1 },
-                  keymap.help(activeTab),
+                  registry.footer(currentScope(), ctx).map((f) => ({ action: f.label, keys: [f.key], description: f.label })),
                   { style: frame.theme.info },
                 )
               }
@@ -1017,435 +1398,28 @@ export function createRadTuiApp(
 
     const activeTab = getActiveWorkspaceTab(ctx.screen)
 
+    /* Esc: close the innermost open thing only — never switch tabs, never destroy state.
+     * An armed danger confirm is the innermost thing of all. At top level, a small blip:
+     * silence reads as a hang. */
     if (key.name === "escape") {
-      if (activeTab === "models" && ctx.models.filterActive) {
-        ctx.models.filterActive = false
+      if (registry.pendingConfirm(ctx) !== null) {
+        registry.cancelPending()
+        notify("cancelled")
         return true
       }
-      if (activeTab === "models" && ctx.models.advancedOpen) {
-        ctx.models.advancedOpen = false
-        return true
-      }
-      if (activeTab === "hub" && ctx.hub.mode === "fit" && ctx.hub.searchActive) {
-        ctx.hub.searchActive = false
-        return true
-      }
-      if (activeTab === "hub" && ctx.hub.mode === "hf") {
-        if (ctx.download.inputActive) {
-          ctx.download.inputActive = false
-          return true
-        }
-        if (ctx.download.step === 3 && ctx.download.running) {
-          ctx.download.cancelFn?.()
-          ctx.download.running = false
-          ctx.download.statusLine = "Download cancelled"
-          return true
-        }
-        if (ctx.download.step > 1) {
-          ctx.download.step = (ctx.download.step - 1) as 1 | 2
-          return true
-        }
-      }
-      if (activeTab === "hub" && ctx.hub.mode === "convert") {
-        if (ctx.convert.filterActive) {
-          ctx.convert.filterActive = false
-          return true
-        }
-        if (ctx.convert.editingOutput) {
-          ctx.convert.editingOutput = false
-          return true
-        }
-        if (ctx.convert.step === 3 && ctx.convert.running) {
-          ctx.convert.child?.kill("SIGTERM")
-          ctx.convert.running = false
-          ctx.convert.statusLine = "Conversion cancelled"
-          return true
-        }
-        if (ctx.convert.step > 1) {
-          ctx.convert.step = (ctx.convert.step - 1) as 1 | 2
-          return true
-        }
-      }
-      if (activeTab === "network") {
-        if (ctx.network.editingField !== "none") {
-          ctx.network.editingField = "none"
-          return true
-        }
-        if (ctx.network.subview === "vallum") {
-          ctx.network.subview = "access"
-          return true
-        }
-      }
-      if (activeTab !== "models") {
-        switchWorkspaceTab("models")
-        return true
-      }
-      return false
-    }
-
-    if (matchesShortcut(key, "alt+1")) { switchWorkspaceTab("models"); return true }
-    if (matchesShortcut(key, "alt+2")) { switchWorkspaceTab("network"); return true }
-    if (matchesShortcut(key, "alt+3")) { switchWorkspaceTab("chat"); return true }
-    if (matchesShortcut(key, "alt+4")) { switchWorkspaceTab("hub"); return true }
-    if (matchesShortcut(key, "alt+5")) { switchWorkspaceTab("logs"); return true }
-
-    const mappedAction = keymap.handle(key, activeTab)
-    switch (mappedAction) {
-      case "tab:models": switchWorkspaceTab("models"); return true
-      case "tab:network": switchWorkspaceTab("network"); return true
-      case "tab:chat": switchWorkspaceTab("chat"); return true
-      case "tab:hub": switchWorkspaceTab("hub"); return true
-      case "tab:logs": switchWorkspaceTab("logs"); return true
-      case "help": ctx.helpOpen = true; return true
-      case "quit": hooks?.stop?.(); return true
-      case "chat:cards":
-        ctx.userConfig.genUiEnabled = !ctx.userConfig.genUiEnabled
-        persistConfig()
-        notify(`Visual UI Cards: ${ctx.userConfig.genUiEnabled ? "ON" : "OFF"}`)
-        return true
-      case "chat:abort":
-        if (ctx.chat.streaming) {
-          ctx.chat.abortCtrl?.abort()
-          return true
-        }
-        break
-    }
-
-    const ch = key.name === "char" && key.alone ? key.text : ""
-
-    if (activeTab === "models" && !ctx.models.filterActive) {
-      if (ch === "/") { ctx.models.filterActive = true; return true }
-      if (ch === "r") {
-        refreshLibrary()
-        void triggerTelemetryRefresh()
-        notify(`Rescanned PC & SSDs (${ctx.models.presets.length} entries)`)
-        return true
-      }
-      if (ch === "u") { unloadResidentFleetModel(); return true }
-      if (ch === "t") { autotuneModelById(ctx.models.selectedId); return true }
-      if (ch === "a") { ctx.models.advancedOpen = !ctx.models.advancedOpen; return true }
-      if (ch === "s") { startModelById(ctx.models.selectedId); return true }
-      if (ch === "x") { stopActiveServer(false); return true }
-      if (ch === "X") { stopActiveServer(true); return true }
-      if (ch === "b") { cycleBind(); return true }
-      if (ch === "c") {
-        cycleCtx()
-        notify(`Context window: ${ctx.userConfig.ctxOverride ?? "Preset default"}`)
-        return true
-      }
-      if (ch === "k") {
-        cycleKv()
-        notify(`KV cache mode: ${ctx.userConfig.kvOverride || "Preset default"}`)
-        return true
-      }
-    }
-
-    if (activeTab === "chat") {
-      if (!ctx.telemetry.apiReady && ctx.chat.messages.length === 0 && ch === "s") {
-        startModelById("qwen38")
-        return true
-      }
-    }
-
-    if (activeTab === "hub") {
-      if (ch === "m" && !ctx.convert.filterActive && !ctx.convert.editingOutput && !ctx.download.inputActive && !ctx.hub.searchActive) {
-        const order = ["fit", "convert", "hf"] as const
-        const nextMode = order[(order.indexOf(ctx.hub.mode) + 1) % order.length]!
-        ctx.hub.mode = nextMode
-        if (nextMode === "hf" && !hooks?.headless && !ctx.download.feedLoaded && !ctx.download.searching) {
-          void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
-        }
-        notify(
-          `Hub & Convert: ${
-            nextMode === "fit"
-              ? "Hardware Fit (llmfit)"
-              : nextMode === "convert"
-                ? "Local Convert (.rad)"
-                : "Hugging Face Hub"
-          }`,
-        )
-        return true
-      }
-
-      if (ctx.hub.mode === "fit" && !ctx.hub.searchActive) {
-        if (ch === "/") {
-          ctx.hub.searchActive = true
-          return true
-        }
-        if (ch === "f") {
-          const nextFit = cycleFitFilter(ctx.hub)
-          notify(`Fit filter: ${nextFit}`)
-          return true
-        }
-        if (ch === "s") {
-          const nextSort = cycleSortMode(ctx.hub)
-          notify(`Sort by: ${nextSort}`)
-          return true
-        }
-        if (ch === "c") {
-          const nextCat = cycleCategoryFilter(ctx.hub)
-          notify(`Source filter: ${nextCat}`)
-          return true
-        }
-        if (ch === "u") {
-          ctx.hub.showIncompatible = !ctx.hub.showIncompatible
-          notify(ctx.hub.showIncompatible ? "Showing incompatible checkpoints" : "Hiding incompatible checkpoints")
-          return true
-        }
-        if (ch === "x") {
-          ctx.hub.ctxIndex = (ctx.hub.ctxIndex + 1) % ctx.hub.ctxOptions.length
-          const k = Math.round((ctx.hub.ctxOptions[ctx.hub.ctxIndex] ?? 65536) / 1024)
-          notify(`Target context for scoring: ${k}K`)
-          return true
-        }
-        if (ch === "a") {
-          ctx.hub.tunedMode = !ctx.hub.tunedMode
-          notify(ctx.hub.tunedMode ? "Scoring: Auto-Tuned (rad-autotune + kernels)" : "Scoring: Untuned Raw")
-          return true
-        }
-        if (ch === "t") {
-          const { rows } = getHubFitRows(ctx.hub, {
-            tel: ctx.telemetry,
-            presets: ctx.models.presets,
-            convertState: ctx.convert,
-            scorecard: ctx.logs.scorecard,
-          })
-          const sel = rows.find((r) => r.id === ctx.hub.selectedId)
-          if (sel?.installed && sel.presetId) {
-            autotuneModelById(sel.presetId)
-          } else {
-            notify("Download or install the .rad first, or run Step 3 convert -> autotune")
-          }
-          return true
-        }
-        if (ch === "r") {
-          const { rows } = getHubFitRows(ctx.hub, {
-            tel: ctx.telemetry,
-            presets: ctx.models.presets,
-            convertState: ctx.convert,
-            scorecard: ctx.logs.scorecard,
-          })
-          const sel = rows.find((r) => r.id === ctx.hub.selectedId)
-          if (sel?.sourceKind === "local-convert" && ctx.convert.recipes.length > 0) {
-            ctx.hub.recipeOverrideIndex = (ctx.hub.recipeOverrideIndex + 1) % ctx.convert.recipes.length
-            const recName = ctx.convert.recipes[ctx.hub.recipeOverrideIndex]?.name ?? "(auto)"
-            notify(`Recipe preview: ${recName}`)
-          } else {
-            refreshLibrary()
-            notify(`Rescanned local drives (${ctx.convert.sources.length} convertible sources)`)
-          }
-          return true
-        }
-        if (ch === "p") {
-          const { rows, targetCtx } = getHubFitRows(ctx.hub, {
-            tel: ctx.telemetry,
-            presets: ctx.models.presets,
-            convertState: ctx.convert,
-            scorecard: ctx.logs.scorecard,
-          })
-          const sel = rows.find((r) => r.id === ctx.hub.selectedId)
-          if (sel?.convertSource && sel.compatible) {
-            const recName =
-              ctx.hub.recipeOverrideIndex > 0 && ctx.convert.recipes.length > 0
-                ? ctx.convert.recipes[ctx.hub.recipeOverrideIndex % ctx.convert.recipes.length]?.name ?? sel.suggestedRecipe
-                : sel.suggestedRecipe
-            const rec = ctx.convert.recipes.find((r) => r.name === recName)
-            ctx.hub.preflightStatus[sel.id] = { checking: true }
-            notify(`Running preflight check for ${sel.name}...`)
-            const prePromise =
-              !process.env.RADTUI_NO_RADCORE && findRadcoreBin()
-                ? runRadcorePreflight({
-                    sourcePath: sel.convertSource.path,
-                    recipePath: rec?.path ?? "",
-                    maxCtx: targetCtx,
-                    setFlags: rec?.requiredSetFlags,
-                    quantFlags: getEffectiveQuantFlags(sel.convertSource, rec?.name ?? "(pack-as-is)"),
-                  }).then((r) => r
-                    ? { ok: r.ok, estimatedSize: r.estimated_size, summary: r.summary, error: r.error }
-                    : runRadConvertPlanCheck({
-                    sourcePath: sel.convertSource!.path,
-                    outputPath: "/tmp/preflight.rad",
-                    recipePath: rec?.path ?? "",
-                    maxCtx: targetCtx,
-                    setFlags: rec?.requiredSetFlags,
-                    quantFlags: getEffectiveQuantFlags(sel.convertSource!, rec?.name ?? "(pack-as-is)"),
-                  }))
-                : runRadConvertPlanCheck({
-                    sourcePath: sel.convertSource.path,
-                    outputPath: "/tmp/preflight.rad",
-                    recipePath: rec?.path ?? "",
-                    maxCtx: targetCtx,
-                    setFlags: rec?.requiredSetFlags,
-                    quantFlags: getEffectiveQuantFlags(sel.convertSource, rec?.name ?? "(pack-as-is)"),
-                  })
-            void prePromise.then((res) => {
-              ctx.hub.preflightStatus[sel.id] = { checking: false, ok: res.ok, summary: res.summary, error: res.error }
-              hooks?.redraw?.()
-            })
-            return true
-          }
-          notify("Preflight runs on local convertible HF/GGUF models.")
-          return true
-        }
-      }
-
-      if (ctx.hub.mode === "hf") {
-        if (ctx.download.step === 1 && !ctx.download.inputActive) {
-          if (ch === "/" || ch === "i") { ctx.download.inputActive = true; return true }
-          if (ch === "f") {
-            const order = ["radiance", "gguf", "trending"] as const
-            const nextFeed = order[(order.indexOf(ctx.download.feedTab) + 1) % order.length]!
-            void loadDynamicFeed(ctx.download, nextFeed, () => hooks?.redraw?.())
-            return true
-          }
-          if (ch === "r") {
-            void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
-            return true
-          }
-        }
-        if (ctx.download.step === 2 && !ctx.download.running) {
-          if (ch === "a" && ctx.download.inspection?.needsConvert) {
-            ctx.download.autoConvert = !ctx.download.autoConvert
-            rebuildDownloadPlan(ctx.download, ctx.userConfig)
-            notify(`Auto-convert to .rad: ${ctx.download.autoConvert ? "ON" : "OFF"}`)
-            return true
-          }
-          if (ch === "r" && ctx.download.recipeChoices.length > 0) {
-            ctx.download.recipeIndex = (ctx.download.recipeIndex + 1) % ctx.download.recipeChoices.length
-            rebuildDownloadPlan(ctx.download, ctx.userConfig)
-            notify(`Recipe: ${ctx.download.plan?.recipeName}`)
-            return true
-          }
-          if (ch === "c") {
-            ctx.download.ctxIndex = (ctx.download.ctxIndex + 1) % ctx.download.ctxOptions.length
-            rebuildDownloadPlan(ctx.download, ctx.userConfig)
-            notify(`Context: ${Math.round((ctx.download.plan?.maxCtx ?? 65536) / 1024)}K`)
-            return true
-          }
-          if ((ch === "d" || key.name === "enter") && ctx.download.plan) {
-            startDownloadAndRefresh()
-            return true
-          }
-        }
-      }
-
-      if (ctx.hub.mode === "convert") {
-        if (ctx.convert.step === 1 && !ctx.convert.filterActive) {
-          if (ch === "/") { ctx.convert.filterActive = true; return true }
-          if (ch === "u") {
-            ctx.convert.showIncompatible = !ctx.convert.showIncompatible
-            notify(ctx.convert.showIncompatible ? "Showing incompatible sources too" : "Hiding incompatible sources")
-            return true
-          }
-        }
-        if (ctx.convert.step === 2 && ch === "a") {
-          ctx.convert.showAllRecipes = !ctx.convert.showAllRecipes
-          return true
-        }
-        if (ctx.convert.step === 3 && !ctx.convert.editingOutput) {
-          if (ch === "c") {
-            ctx.convert.ctxIndex = (ctx.convert.ctxIndex + 1) % ctx.convert.ctxOptions.length
-            if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
-            return true
-          }
-          if (ch === "o") {
-            ctx.convert.editingOutput = true
-            return true
-          }
-          if (key.name === "enter" && !ctx.convert.running) {
-            startConversion(
-              ctx.convert,
-              () => hooks?.redraw?.(),
-              (outRad) => {
-                refreshLibrary()
-                void triggerTelemetryRefresh()
-                notify(`Converted & added: ${outRad}`)
-              },
-            )
-            return true
-          }
-        }
-      }
-    }
-
-    if (activeTab === "network") {
-      if (ctx.network.subview === "access") {
-        if (ch === "k") {
-          const newKey = toggleRandomApiKey(ctx.userConfig)
-          persistConfig()
-          notify(newKey ? "Generated API password" : "Cleared API password")
-          return true
-        }
-        if (ch === "y") {
-          copyRemoteOmh()
-          return true
-        }
-        if (ch === "v") {
-          ctx.network.subview = "vallum"
-          return true
-        }
-        if (ch === "t") {
-          runLiveApiTest()
-          return true
-        }
-      } else if (ctx.network.subview === "vallum" && ctx.network.editingField === "none") {
-        if (ch === "v") {
-          ctx.network.subview = "access"
-          return true
-        }
-        if (ch === "s") {
-          void toggleVallumTunnelServer(ctx.network, ctx.userConfig, ctx.telemetry).then(() => {
-            void triggerTelemetryRefresh()
-            hooks?.redraw?.()
-          })
-          return true
-        }
-        if (ch === "y") {
-          const { fullText } = getVallumCopyCommand(ctx.userConfig, ctx.telemetry)
-          latestFrame?.copy(fullText)
-          notify("Copied Vallum connect & OMH command (full pin) to clipboard")
-          return true
-        }
-        if (ch === "p") {
-          ctx.network.vallumPeerInputOpen = true
-          ctx.network.vallumPeerInput = ""
-          return true
-        }
-        if (ch === "m") {
-          const vm = cycleVallumMode(ctx.userConfig)
-          persistConfig()
-          notify(`Vallum mode: ${vm}`)
-          return true
-        }
-        if (ch === "e") {
-          ctx.network.editingField = "rendezvous"
-          return true
-        }
-        if (ch === "w") {
-          ctx.network.editingField = "phrase"
-          return true
-        }
-        if (ch === "r") {
-          launchVallumPairing(ctx.network, ctx.userConfig, ctx.telemetry, () => hooks?.redraw?.())
-          return true
-        }
-      }
-    }
-
-    if (activeTab === "logs" && ch === "r") {
-      refreshLogsState(ctx.logs)
-      ctx.logs.scorecard = loadBenchScorecard()
-      notify("Refreshed scorecard and logs")
-      return true
-    }
-    if (activeTab === "logs" && ch === "f") {
-      const order = ["all", "errors", "requests"] as const
-      ctx.logs.logFilter = order[(order.indexOf(ctx.logs.logFilter) + 1) % order.length]!
-      notify(`Log filter: ${ctx.logs.logFilter}`)
+      if (closeInnermost(activeTab)) return true
+      notify("nothing to close")
       return true
     }
 
-    return false
+    /* bare letters/digits typed into an input must never fire actions — they are text.
+     * ctrl/alt-modified keys and non-character keys (enter, esc) are not text and pass. */
+    const bareChar = key.name === "char" && !key.ctrl && !key.alt
+    if (bareChar && isTypingInInput()) return false
+
+    const result = registry.dispatch(key, currentScope(), ctx)
+    if (result.confirmPrompt) notify(result.confirmPrompt)
+    return result.handled
   }
 
   return {
@@ -1523,6 +1497,12 @@ async function runCli(): Promise<void> {
   await appRef.done()
   clearInterval(timer)
   watcher?.stop()
+  /* tui 0.5's agentServer.listen() discards the stop function of its unix-socket server
+   * (framework bug), so the listener plus the raw-mode stdin reader outlive the TUI and
+   * the event loop never drains: q appeared to "hang" on a shell prompt that never came.
+   * The app is done by definition here — exit explicitly instead of waiting on handles
+   * whose owners are already gone. */
+  process.exit(process.exitCode ?? 0)
 }
 
 const isMain = process.argv[1] && import.meta.url === `file://${process.argv[1]}`

@@ -78,6 +78,9 @@ export interface AdvancedDialogActions {
   onRescan: () => void
   onUnload: () => void
   onStop: () => void
+  /** forward a key into the app's action registry — the dialog traps keys while open,
+   * so without this the cheat-sheet keys it documents would be dead inside it */
+  onDialogKey?: (key: Key) => boolean
 }
 
 export function renderModelsView(
@@ -229,7 +232,7 @@ export function renderModelsView(
                 ? `◐ Loading into VRAM (${fleetEntry.loadPhase || "preparing"})...`
                 : `○ Standby · Enter = Load & Hot-Swap · [t] = Auto-Tune`
         : isThisRunning
-          ? `● LIVE now · Enter = Stop & free GPU memory · [x] = Stop server`
+          ? `● LIVE now · Enter = Open Chat · [x] = Stop server (press twice)`
           : tel.serverRunning
             ? `Another model is running · Enter = Switch to ${preset?.friendlyName ?? "this model"}`
             : `Ready · Enter = Start ${preset?.friendlyName ?? "this model"} on ${describeBindMode(cfg.bindMode, tel, cfg.port)} (auto-switch enabled)`
@@ -391,18 +394,14 @@ export function renderModelsView(
         dismissible: true,
         onOpenChange: (open) => (st.advancedOpen = open),
         keys: (key: Key) => {
-          const ch = key.name === "char" && key.alone ? key.text : ""
-          if (key.name === "escape" || ch === "a") {
+          if (key.name === "escape") {
             st.advancedOpen = false
             return true
           }
-          if (ch === "b") { advancedActions?.onCycleBind(); return true }
-          if (ch === "c") { advancedActions?.onCycleCtx(); return true }
-          if (ch === "k") { advancedActions?.onCycleKv(); return true }
-          if (ch === "t") { st.advancedOpen = false; advancedActions?.onAutotune(); return true }
-          if (ch === "r") { st.advancedOpen = false; advancedActions?.onRescan(); return true }
-          if (ch === "u") { st.advancedOpen = false; advancedActions?.onUnload(); return true }
-          if (ch === "x") { st.advancedOpen = false; advancedActions?.onStop(); return true }
+          /* forward into the app's action registry: the keys this cheat-sheet documents
+           * are the same actions, with the same two-step confirm for destructive ones.
+           * A parallel key table here would be the split-brain key system all over again. */
+          if (advancedActions?.onDialogKey?.(key)) return true
           return false
         },
       },
@@ -424,7 +423,7 @@ export function renderModelsView(
               `[t] Auto-Tune Model: Run native rad-autotune & register for switching`,
               `[r] Rescan Drives  : Scan PC & SSDs for new .rad containers`,
               `[u] Unload VRAM    : Unload active model to 0 GB standby`,
-              `[x] Stop Server    : Cleanly shut down running server`,
+              `[x] Stop Server    : Press twice to cleanly shut down server`,
               "",
               `API Host Now: ${buildEndpointInfo(cfg, tel).openAiBaseUrl}`,
               "",

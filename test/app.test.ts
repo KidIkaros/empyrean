@@ -166,7 +166,7 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   app.press("f")
   app.press("f")
   app.press("f") // back to "runnable"
-  app.press("s")
+  app.press("o")
   app.settle()
   assert.equal(ctx.hub.sortMode, "tps")
   app.press("m")
@@ -235,7 +235,7 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   app.settle()
   assert.equal(ctx.screen, "chat")
   assert.ok(app.screen().join("\n").includes("No AI Model Running Yet"))
-  app.press("alt+1")
+  app.press("ctrl+1")
   app.settle()
   assert.equal(ctx.screen, "models")
 
@@ -741,7 +741,7 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   ctx.download.feedItems = [
     { id: "org/example-gguf-model", likes: 42, downloads: 1200, isRadiance: false, tags: ["gguf"], formatHint: "gguf" },
   ]
-  app.press("alt+4")
+  app.press("ctrl+4")
   app.settle()
   app.press("m")
   app.press("m")
