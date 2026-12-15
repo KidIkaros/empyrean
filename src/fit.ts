@@ -55,6 +55,8 @@ export interface CuratedRadianceModelSpec {
   notes: string
   benchKey?: string
   localAliasId?: string
+  hasVision?: boolean
+  supportsKvStreaming?: boolean
 }
 
 export interface UnifiedFitEntry {
@@ -85,6 +87,13 @@ export interface UnifiedFitEntry {
   estRamGiB: number
   memPctOfVram: number
   estTps: number
+  untunedScore: number
+  untunedFitLevel: FitLevel
+  untunedRunMode: RunMode
+  untunedMemGiB: number
+  scoreDelta: number
+  vramSavedGiB: number
+  appliedTechniques: string[]
   targetCtx: number
   notes: string
   repoId?: string
@@ -116,6 +125,7 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     notes: "Official Radiance Qwen 3.8 27B (vision in RAM, DFlash2, 64K i4r KV in VRAM).",
     benchKey: "radiance-qwen38-tuned",
     localAliasId: "qwen38",
+    hasVision: true,
   },
   {
     id: "hf:StillDeadcode/qwen3.8-27b-iq8r-dflash",
@@ -132,6 +142,7 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     repoId: "StillDeadcode/qwen3.8-27b-iq8r-dflash",
     maxCtx: 131072,
     kvRecommended: "i8",
+    hasVision: true,
     notes: "Near-lossless IQ8R container; needs host RAM spill on 16 GB card.",
   },
   {
@@ -203,6 +214,7 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     notes: "High-precision 6-bit Qwen 4 MoE + DFlash2 (benchmarked with expert_tiered).",
     benchKey: "radiance-qwen4-iq6r-df2",
     localAliasId: "qwen4-df2",
+    hasVision: true,
   },
   {
     id: "hf:StillDeadcode/qwen4-35b-a3b-iq8r-rtn",
@@ -253,7 +265,9 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     repoId: "StillDeadcode/qwen3.8-next-flash-iqr-v4",
     maxCtx: 131072,
     kvRecommended: "i8",
-    notes: "Official Flash-Next IQR-V4 MoE with vision & MTP.",
+    hasVision: true,
+    supportsKvStreaming: true,
+    notes: "Official Flash-Next IQR-V4 MoE with vision, QSA sparse attention & MTP.",
   },
   {
     id: "hf:gostar77/qwen3.8-flash-next-iq5r-v4-u5-w5-bf16ple",
@@ -270,7 +284,9 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     repoId: "gostar77/qwen3.8-flash-next-iq5r-v4-u5-w5-bf16ple",
     maxCtx: 131072,
     kvRecommended: "i8",
-    notes: "5-bit Flash-Next MoE with full BF16 per-layer embeddings.",
+    hasVision: true,
+    supportsKvStreaming: true,
+    notes: "5-bit Flash-Next MoE with QSA KV streaming + full BF16 per-layer embeddings.",
   },
 
   // Gemma 3 & 4
@@ -359,7 +375,9 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     repoId: "animusnull/glm-5.3-flash-iqr-v4",
     maxCtx: 131072,
     kvRecommended: "i8",
-    notes: "GLM-5.3-Flash multimodal IQR-V4 (plugin/glm RDNA4 accelerated).",
+    hasVision: true,
+    supportsKvStreaming: true,
+    notes: "GLM-5.3-Flash multimodal IQR-V4 (plugin/glm RDNA4 + MLA KV streaming).",
   },
   {
     id: "hf:AustinM731/glm-5.3-flash-iqr-v4-mtp",
@@ -376,6 +394,8 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     repoId: "AustinM731/glm-5.3-flash-iqr-v4-mtp",
     maxCtx: 131072,
     kvRecommended: "i8",
+    hasVision: true,
+    supportsKvStreaming: true,
     notes: "GLM-5.3-Flash IQR-V4 with MTP drafter — fits 100% GPU with huge context.",
   },
   {
@@ -393,7 +413,9 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     repoId: "bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad",
     maxCtx: 131072,
     kvRecommended: "i8",
-    notes: "DeepSeek-V4.1-Flash vision + DSpark pre-built .rad.",
+    hasVision: true,
+    supportsKvStreaming: true,
+    notes: "DeepSeek-V4.1-Flash vision + MLA KV streaming + DSpark pre-built .rad.",
   },
   {
     id: "hf:gostar77/ERNIE-5.5-Flash-Preview-radiance",
@@ -792,21 +814,23 @@ function estimateTargetFormatFromRecipe(recipeName: string | undefined, srcForma
   return recipeName.replace(/\.recipe$/, "")
 }
 
-export function scoreModelFit(
-  input: {
-    sizeGiB: number
-    totalParamsB: number
-    activeParamsB: number
-    isMoe: boolean
-    format: string
-    drafter: string
-    modelMaxCtx: number
-    targetCtx: number
-    compatible: boolean
-    measuredDecodeMid?: number | null
-  },
-  hw: HardwareProfile,
-): {
+export interface FitScoreInput {
+  sizeGiB: number
+  totalParamsB: number
+  activeParamsB: number
+  isMoe: boolean
+  format: string
+  drafter: string
+  modelMaxCtx: number
+  targetCtx: number
+  compatible: boolean
+  measuredDecodeMid?: number | null
+  tuned?: boolean
+  hasVision?: boolean
+  supportsKvStreaming?: boolean
+}
+
+export interface FitScoreOutput {
   score: number
   qualityScore: number
   speedScore: number
@@ -819,7 +843,14 @@ export function scoreModelFit(
   estRamGiB: number
   memPctOfVram: number
   estTps: number
-} {
+  appliedTechniques: string[]
+}
+
+export function scoreModelFit(
+  input: FitScoreInput,
+  hw: HardwareProfile,
+): FitScoreOutput {
+  const tuned = input.tuned !== false
   if (!input.compatible) {
     return {
       score: 0,
@@ -834,12 +865,15 @@ export function scoreModelFit(
       estRamGiB: 0,
       memPctOfVram: 0,
       estTps: 0,
+      appliedTechniques: [],
     }
   }
 
+  const appliedTechniques: string[] = []
   const effCtx = Math.min(input.targetCtx, Math.max(4096, input.modelMaxCtx || 65536))
   const fmtLower = input.format.toLowerCase()
-  const kvPer64KGiB =
+  const rawKvPer64K = input.totalParamsB <= 6 ? 1.45 : 3.1
+  const tunedKvPer64K =
     input.totalParamsB <= 6
       ? 0.65
       : fmtLower.includes("i4") || fmtLower.includes("iqr-v4")
@@ -847,12 +881,36 @@ export function scoreModelFit(
         : fmtLower.includes("bf16")
           ? 2.8
           : 1.55
-  const kvGiB = Number((kvPer64KGiB * (effCtx / 65536)).toFixed(2))
-  const weightGiB = Math.max(0.4, input.sizeGiB)
-  const totalNeededGiB = weightGiB + kvGiB
+
+  const rawKvGiB = rawKvPer64K * (effCtx / 65536)
+  let kvGiB = Number(((tuned ? tunedKvPer64K : rawKvPer64K) * (effCtx / 65536)).toFixed(2))
+  if (tuned && rawKvGiB - kvGiB >= 0.4) {
+    appliedTechniques.push(fmtLower.includes("i4") || fmtLower.includes("iqr-v4") ? "KV-i4r" : "KV-i8")
+  }
+
+  // Untuned runs leave multimodal vision encoders resident in GPU VRAM instead of RAM
+  const hasVis = Boolean(input.hasVision)
+  const visionVramPenalty = hasVis && !tuned ? 1.15 : 0
+  if (hasVis && tuned) {
+    appliedTechniques.push("Vision→RAM")
+  }
+
+  const weightGiB = Math.max(0.4, input.sizeGiB) + visionVramPenalty
   const gpuBudgetGiB = Math.max(4.0, hw.vramTotalGiB - 0.35)
   const hostBudgetGiB = hw.ramTotalGiB * 0.88
 
+  // QSA / MLA host-streamed KV frees VRAM for experts on dense-pressure/MoE runs
+  if (
+    tuned &&
+    input.supportsKvStreaming &&
+    effCtx > 8192 &&
+    (input.isMoe || weightGiB + kvGiB > gpuBudgetGiB * 0.72)
+  ) {
+    kvGiB = Number((tunedKvPer64K * (8192 / 65536)).toFixed(2))
+    appliedTechniques.push("QSA kv-resident:8192")
+  }
+
+  const totalNeededGiB = weightGiB + kvGiB
   let runMode: RunMode = "Too Tight"
   let estVramGiB = totalNeededGiB
   let estRamGiB = 0
@@ -862,13 +920,17 @@ export function scoreModelFit(
     estVramGiB = totalNeededGiB
     estRamGiB = 0
   } else if (input.isMoe) {
-    // Active + shared + pinned top experts live on GPU; remaining cold experts stream from host pool
-    const gpuShare = Math.min(gpuBudgetGiB - 0.2, Math.max(weightGiB * 0.48 + kvGiB, input.activeParamsB * 1.1 + kvGiB))
+    const pinFraction = tuned ? 0.48 : 0.78
+    const gpuShare = Math.min(
+      gpuBudgetGiB - 0.2,
+      Math.max(weightGiB * pinFraction + kvGiB, input.activeParamsB * 1.1 + kvGiB),
+    )
     const ramShare = Math.max(0, totalNeededGiB - gpuShare)
     if (gpuShare <= gpuBudgetGiB && gpuShare + ramShare <= gpuBudgetGiB + hostBudgetGiB) {
       runMode = "MoE"
       estVramGiB = gpuShare
       estRamGiB = ramShare
+      if (tuned) appliedTechniques.push("expert_tiered")
     }
   } else if (totalNeededGiB <= gpuBudgetGiB + hostBudgetGiB) {
     runMode = "Hybrid"
@@ -902,13 +964,8 @@ export function scoreModelFit(
       fitScore = 15
     }
   } else if (runMode === "Hybrid") {
-    if (estRamGiB <= Math.min(14, hostBudgetGiB * 0.55)) {
-      fitLevel = "Marginal"
-      fitScore = 44
-    } else {
-      fitLevel = "Marginal"
-      fitScore = 28
-    }
+    fitLevel = "Marginal"
+    fitScore = estRamGiB <= Math.min(14, hostBudgetGiB * 0.55) ? 44 : 28
   }
 
   const drafterBoost =
@@ -923,19 +980,33 @@ export function scoreModelFit(
     input.isMoe ? weightGiB * (input.activeParamsB / Math.max(1, input.totalParamsB)) : weightGiB,
   )
 
+  const cpuTailBoost =
+    tuned && runMode === "MoE" && (fmtLower.includes("iq8") || fmtLower.includes("i8")) ? 1.22 : 1.0
+  if (cpuTailBoost > 1.0) appliedTechniques.push("CPU-tail")
+
+  const kernelTuneFactor = tuned ? 1.0 : 0.84
+  if (tuned && runMode !== "Too Tight") appliedTechniques.push("rad-tune gfx1200")
+
   let estTps = 0
   if (input.measuredDecodeMid && input.measuredDecodeMid > 0) {
-    estTps = input.measuredDecodeMid
+    estTps = tuned ? input.measuredDecodeMid : Number((input.measuredDecodeMid * 0.80).toFixed(1))
   } else if (runMode === "GPU") {
-    estTps = Number(Math.min(260, (hw.gpuBwGBs / activeWeightGiB) * 0.74 * drafterBoost).toFixed(1))
+    estTps = Number(
+      Math.min(260, (hw.gpuBwGBs / activeWeightGiB) * 0.74 * drafterBoost * kernelTuneFactor).toFixed(1),
+    )
   } else if (runMode === "MoE") {
+    const moeEff = tuned ? 0.24 : 0.16
     const spillPenalty = Math.max(0.18, 1 - estRamGiB / Math.max(12, weightGiB * 1.4))
-    estTps = Number(Math.max(8, Math.min(85, (hw.gpuBwGBs / activeWeightGiB) * 0.24 * spillPenalty * drafterBoost)).toFixed(1))
+    estTps = Number(
+      Math.max(
+        6,
+        Math.min(95, (hw.gpuBwGBs / activeWeightGiB) * moeEff * spillPenalty * drafterBoost * cpuTailBoost),
+      ).toFixed(1),
+    )
   } else if (runMode === "Hybrid") {
-    estTps = Number(Math.max(4, Math.min(34, (hw.gpuBwGBs / weightGiB) * 0.14)).toFixed(1))
+    estTps = Number(Math.max(4, Math.min(34, (hw.gpuBwGBs / weightGiB) * (tuned ? 0.14 : 0.10))).toFixed(1))
   }
 
-  // Quality score balances parameter scale + quantization retention
   const scaleBase = Math.min(72, 34 + Math.log2(Math.max(1.5, input.totalParamsB)) * 8.2)
   const quantBonus =
     fmtLower.includes("bf16") || fmtLower.includes("iq8") || fmtLower.includes("native")
@@ -975,6 +1046,23 @@ export function scoreModelFit(
     estRamGiB: Number(estRamGiB.toFixed(1)),
     memPctOfVram: Math.min(999, Math.round((estVramGiB / hw.vramTotalGiB) * 100)),
     estTps,
+    appliedTechniques,
+  }
+}
+
+export function computeDualFit(input: FitScoreInput, hw: HardwareProfile, tunedMode: boolean) {
+  const rawScored = scoreModelFit({ ...input, tuned: false }, hw)
+  const tunedScored = scoreModelFit({ ...input, tuned: true }, hw)
+  const active = tunedMode ? tunedScored : rawScored
+  return {
+    ...active,
+    untunedScore: rawScored.score,
+    untunedFitLevel: rawScored.fitLevel,
+    untunedRunMode: rawScored.runMode,
+    untunedMemGiB: rawScored.estMemGiB,
+    scoreDelta: Number((tunedScored.score - rawScored.score).toFixed(1)),
+    vramSavedGiB: Number(Math.max(0, rawScored.estMemGiB - tunedScored.estMemGiB).toFixed(1)),
+    appliedTechniques: tunedMode ? tunedScored.appliedTechniques : [],
   }
 }
 
@@ -986,8 +1074,9 @@ export function buildUnifiedFitCatalog(opts: {
   scorecard: BenchContender[]
   hfHits?: HfSearchHit[]
   targetCtx: number
+  tunedMode?: boolean
 }): UnifiedFitEntry[] {
-  const { hw, presets, convertSources, recipes, scorecard, hfHits = [], targetCtx } = opts
+  const { hw, presets, convertSources, recipes, scorecard, hfHits = [], targetCtx, tunedMode = true } = opts
   const benchByKey = new Map(scorecard.map((s) => [s.label, s]))
   const recipesByName = new Map(recipes.map((r) => [r.name, r]))
   const entries: UnifiedFitEntry[] = []
@@ -1009,7 +1098,7 @@ export function buildUnifiedFitCatalog(opts: {
     const measuredMid = parseBenchDecodeRangeMid(bench?.decodeRange ?? localPreset?.benchDecode)
     const sizeGiB = localPreset?.sizeGiB ?? spec.sizeGiB
 
-    const scored = scoreModelFit(
+    const scored = computeDualFit(
       {
         sizeGiB,
         totalParamsB: spec.totalParamsB,
@@ -1021,8 +1110,11 @@ export function buildUnifiedFitCatalog(opts: {
         targetCtx,
         compatible: true,
         measuredDecodeMid: measuredMid,
+        hasVision: spec.hasVision || spec.category === "vision",
+        supportsKvStreaming: spec.supportsKvStreaming,
       },
       hw,
+      tunedMode,
     )
 
     entries.push({
@@ -1054,7 +1146,7 @@ export function buildUnifiedFitCatalog(opts: {
     if (matchedLocalPresetIds.has(p.id) || !p.radPath) continue
     const sizeGiB = p.sizeGiB ?? 8.0
     const parsedParams = estimateParamsFromName(p.friendlyName, sizeGiB, p.kv || "iq8r")
-    const scored = scoreModelFit(
+    const scored = computeDualFit(
       {
         sizeGiB,
         totalParamsB: parsedParams.totalB,
@@ -1066,8 +1158,10 @@ export function buildUnifiedFitCatalog(opts: {
         targetCtx,
         compatible: true,
         measuredDecodeMid: parseBenchDecodeRangeMid(p.benchDecode),
+        hasVision: p.id === "gemma4" || /vl|vision|omni|e4b/i.test(p.friendlyName),
       },
       hw,
+      tunedMode,
     )
     entries.push({
       id: `local-rad:${p.id}`,
@@ -1099,13 +1193,12 @@ export function buildUnifiedFitCatalog(opts: {
     const rec = recipesByName.get(src.suggestedRecipe)
     const targetFmt = estimateTargetFormatFromRecipe(src.suggestedRecipe, src.kind.toUpperCase())
     const inferred = estimateParamsFromName(src.name, rawGiB, src.kind)
-    // Converting BF16 HF weights with a 4-bit/8-bit recipe shrinks output .rad proportionally
     const estRadGiB =
       src.kind === "hf" && src.suggestedRecipe && src.suggestedRecipe !== "(pack-as-is)"
         ? Math.max(1.2, inferred.totalB * estimateBytesPerParam(targetFmt) * 1.05)
         : rawGiB
 
-    const scored = scoreModelFit(
+    const scored = computeDualFit(
       {
         sizeGiB: estRadGiB,
         totalParamsB: inferred.totalB,
@@ -1116,8 +1209,10 @@ export function buildUnifiedFitCatalog(opts: {
         modelMaxCtx: 65536,
         targetCtx,
         compatible,
+        hasVision: /e4b|vl|vision/i.test(src.name),
       },
       hw,
+      tunedMode,
     )
 
     entries.push({
@@ -1154,7 +1249,7 @@ export function buildUnifiedFitCatalog(opts: {
     const inferred = estimateParamsFromName(hit.id, 10, fmt)
     const estGiB = Math.max(1.8, inferred.totalB * estimateBytesPerParam(hit.id))
     const compatible = fmt !== "GGUF" || /hy-memory|ling-3\.0/i.test(hit.id)
-    const scored = scoreModelFit(
+    const scored = computeDualFit(
       {
         sizeGiB: estGiB,
         totalParamsB: inferred.totalB,
@@ -1165,8 +1260,10 @@ export function buildUnifiedFitCatalog(opts: {
         modelMaxCtx: 65536,
         targetCtx,
         compatible,
+        supportsKvStreaming: /flash-next|glm-5|deepseek-v4/i.test(hit.id),
       },
       hw,
+      tunedMode,
     )
     entries.push({
       id: `hf-live:${hit.id}`,

@@ -633,6 +633,8 @@ export function createRadTuiApp(
     { keys: "f", action: "hub:fit", description: "fit", scope: "hub", when: () => ctx.hub.mode === "fit" },
     { keys: "s", action: "hub:sort", description: "sort", scope: "hub", when: () => ctx.hub.mode === "fit" },
     { keys: "c", action: "hub:src", description: "source", scope: "hub", when: () => ctx.hub.mode === "fit" },
+    { keys: "a", action: "hub:tune-mode", description: "tune/raw", scope: "hub", when: () => ctx.hub.mode === "fit" },
+    { keys: "t", action: "hub:autotune", description: "autotune", scope: "hub", when: () => ctx.hub.mode === "fit" },
     { keys: "/", action: "hub:search", description: "search", scope: "hub" },
     { keys: "m", action: "hub:mode", description: "wizard", scope: "hub" },
     { keys: "u", action: "hub:incompat", description: "unsupported", scope: "hub", when: () => ctx.hub.mode === "convert" || ctx.hub.mode === "fit" },
@@ -1146,6 +1148,26 @@ export function createRadTuiApp(
           ctx.hub.ctxIndex = (ctx.hub.ctxIndex + 1) % ctx.hub.ctxOptions.length
           const k = Math.round((ctx.hub.ctxOptions[ctx.hub.ctxIndex] ?? 65536) / 1024)
           notify(`Target context for scoring: ${k}K`)
+          return true
+        }
+        if (ch === "a") {
+          ctx.hub.tunedMode = !ctx.hub.tunedMode
+          notify(ctx.hub.tunedMode ? "Scoring: Auto-Tuned (rad-autotune + kernels)" : "Scoring: Untuned Raw")
+          return true
+        }
+        if (ch === "t") {
+          const { rows } = getHubFitRows(ctx.hub, {
+            tel: ctx.telemetry,
+            presets: ctx.models.presets,
+            convertState: ctx.convert,
+            scorecard: ctx.logs.scorecard,
+          })
+          const sel = rows.find((r) => r.id === ctx.hub.selectedId)
+          if (sel?.installed && sel.presetId) {
+            autotuneModelById(sel.presetId)
+          } else {
+            notify("Download or install the .rad first, or run Step 3 convert -> autotune")
+          }
           return true
         }
         if (ch === "r") {

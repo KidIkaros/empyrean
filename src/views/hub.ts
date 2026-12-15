@@ -34,6 +34,7 @@ export type HubMode = "fit" | "convert" | "hf"
 
 export interface HubState {
   mode: HubMode
+  tunedMode: boolean
   fitFilter: FitFilterMode
   sortMode: FitSortMode
   categoryFilter: FitCategoryFilter
@@ -52,6 +53,7 @@ export interface HubState {
 export function createInitialHubState(defaultMode: HubMode = "fit"): HubState {
   return {
     mode: defaultMode,
+    tunedMode: true,
     fitFilter: "runnable",
     sortMode: "score",
     categoryFilter: "all",
@@ -108,6 +110,7 @@ export function getHubFitRows(
     scorecard: opts.scorecard,
     hfHits: hub.liveHfHits,
     targetCtx,
+    tunedMode: hub.tunedMode,
   })
   const rows = filterAndSortFitRows(all, {
     fitFilter: hub.fitFilter,
@@ -216,7 +219,8 @@ export function renderHubView(
   if (hwStripRect) {
     const ctxK = `${Math.round(targetCtx / 1024)}K`
     const incompatTag = hub.showIncompatible ? " [u]:+Incompat" : ""
-    const strip = `RX 9060 XT (${hw.vramTotalGiB.toFixed(1)}GB VRAM · ${hw.gpuBwGBs}GB/s · ${hw.ramTotalGiB}GB RAM) · [f] Fit:${hub.fitFilter} · [s] Sort:${hub.sortMode} · [c] Src:${hub.categoryFilter} · [x] Ctx:${ctxK}${incompatTag} · (${rows.length})`
+    const tuneTag = hub.tunedMode ? "AUTO" : "RAW"
+    const strip = `RX 9060 XT (${hw.vramTotalGiB.toFixed(1)}GB · ${hw.gpuBwGBs}GB/s · ${hw.ramTotalGiB}GB RAM) · [a] Tune:${tuneTag} · [f] Fit:${hub.fitFilter} · [s] Sort:${hub.sortMode} · [c] Src:${hub.categoryFilter} · [x] Ctx:${ctxK}${incompatTag} · (${rows.length})`
     text(frame, hwStripRect.x + 1, hwStripRect.y, truncate(strip, hwStripRect.columns - 2), frame.theme.muted)
   }
 
@@ -370,7 +374,27 @@ export function renderHubView(
         text(frame, leftInfo.x, leftInfo.y + 2, truncate(memLine, lw), frame.theme.selected)
       }
       if (leftInfo.rows >= 4) {
-        text(frame, leftInfo.x, leftInfo.y + 3, truncate(sel.notes, lw), frame.theme.muted)
+        if (sel.compatible) {
+          const deltaStr = `${sel.scoreDelta >= 0 ? "+" : ""}${sel.scoreDelta.toFixed(1)}, -${sel.vramSavedGiB.toFixed(1)}G`
+          const liftLine = `Raw: ${sel.untunedRunMode} (${sel.untunedScore.toFixed(1)}) -> Tuned: ${sel.runMode} ${sel.fitLevel} (${deltaStr})`
+          text(
+            frame,
+            leftInfo.x,
+            leftInfo.y + 3,
+            truncate(liftLine, lw),
+            sel.scoreDelta > 0 ? frame.theme.success : frame.theme.info,
+          )
+        } else {
+          text(frame, leftInfo.x, leftInfo.y + 3, truncate(sel.notes, lw), frame.theme.muted)
+        }
+      }
+      if (leftInfo.rows >= 5) {
+        const leverLine =
+          sel.appliedTechniques.length > 0 ? `Levers: ${sel.appliedTechniques.join(", ")}` : sel.notes
+        text(frame, leftInfo.x, leftInfo.y + 4, truncate(leverLine, lw), frame.theme.muted)
+      }
+      if (leftInfo.rows >= 6 && sel.appliedTechniques.length > 0) {
+        text(frame, leftInfo.x, leftInfo.y + 5, truncate(sel.notes, lw), frame.theme.muted)
       }
     }
 
@@ -387,7 +411,9 @@ export function renderHubView(
       })
 
       const actionHead = sel.installed
-        ? "Action: Installed (.rad) — Enter = Open on Models tab to serve"
+        ? sel.presetId
+          ? "Action: [t] Auto-Tune (rad-autotune --apply) · Enter Serve"
+          : "Action: Installed (.rad) — Enter = Open on Models tab to serve"
         : sel.sourceKind === "rad-hf" || sel.sourceKind === "hf-live"
           ? `Action: Enter = Inspect & Download ${sel.repoId}`
           : sel.compatible
@@ -417,7 +443,7 @@ export function renderHubView(
           frame,
           rightPlan.x,
           rightPlan.y + rightPlan.rows - 1,
-          truncate("[m] Wizard  [/] Search HF  [f] Fit  [s] Sort  [c] Source  [x] Ctx", rw),
+          truncate("[m] Wizard  [/] Search HF  [a] Tune/Raw  [t] Auto-Tune  [f] Fit  [s] Sort  [c] Source  [x] Ctx", rw),
           frame.theme.muted,
         )
       }

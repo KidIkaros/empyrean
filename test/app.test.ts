@@ -11,6 +11,7 @@ import { DEFAULT_USER_CONFIG, PATHS } from "../src/config.ts"
 import {
   buildRadConvertCommandPreview,
   buildUnifiedFitCatalog,
+  computeDualFit,
   detectHardwareProfile,
   filterAndSortFitRows,
   OFFICIAL_RADIANCE_HF_CATALOG,
@@ -867,12 +868,16 @@ test("CLI help & subcommand dispatch support radtui tunnel and radtui fit", asyn
   assert.ok(help.includes("radtui tunnel serve"))
   assert.ok(help.includes("radtui tunnel connect"))
   assert.ok(help.includes("radtui fit"))
+  assert.ok(help.includes("--raw"))
   const helpRes = await dispatchCliSubcommand(["--help"], DEFAULT_USER_CONFIG)
   assert.equal(helpRes.handled, true)
   assert.equal(helpRes.exitCode, 0)
   const fitRes = await dispatchCliSubcommand(["fit", "--perfect", "--json"], DEFAULT_USER_CONFIG)
   assert.equal(fitRes.handled, true)
   assert.equal(fitRes.exitCode, 0)
+  const rawFitRes = await dispatchCliSubcommand(["fit", "--raw", "--json"], DEFAULT_USER_CONFIG)
+  assert.equal(rawFitRes.handled, true)
+  assert.equal(rawFitRes.exitCode, 0)
 })
 
 test("llmfit scoring engine scores 35+ official Radiance repos + local convert recipes cleanly", () => {
@@ -972,4 +977,77 @@ test("llmfit scoring engine scores 35+ official Radiance repos + local convert r
   })
   assert.ok(hfSorted.length >= 5)
   assert.ok(hfSorted[0]!.estTps >= hfSorted[1]!.estTps)
+})
+
+test("auto-tuning lifts fit score, cuts VRAM via QSA/KV/vision offload, and toggles via [a] in Tab 4", () => {
+  const hw = { ...detectHardwareProfile(), vramTotalGiB: 15.92, ramTotalGiB: 31.3, ramFreeGiB: 24.0 }
+  const dualQwen4 = computeDualFit(
+    {
+      sizeGiB: 17.5,
+      totalParamsB: 35,
+      activeParamsB: 3.1,
+      isMoe: true,
+      format: "IQ6R",
+      drafter: "DFlash2",
+      modelMaxCtx: 131072,
+      targetCtx: 65536,
+      compatible: true,
+      hasVision: true,
+      supportsKvStreaming: true,
+    },
+    hw,
+    true,
+  )
+  assert.ok(dualQwen4.scoreDelta > 0, `expected positive scoreDelta, got ${dualQwen4.scoreDelta}`)
+  assert.ok(dualQwen4.vramSavedGiB > 0, `expected positive vramSavedGiB, got ${dualQwen4.vramSavedGiB}`)
+  assert.ok(dualQwen4.appliedTechniques.includes("QSA kv-resident:8192"))
+  assert.ok(dualQwen4.appliedTechniques.includes("Vision→RAM"))
+
+  const tunedCat = buildUnifiedFitCatalog({
+    hw,
+    presets: [],
+    convertSources: [],
+    recipes: [],
+    scorecard: [],
+    targetCtx: 65536,
+    tunedMode: true,
+  })
+  const rawCat = buildUnifiedFitCatalog({
+    hw,
+    presets: [],
+    convertSources: [],
+    recipes: [],
+    scorecard: [],
+    targetCtx: 65536,
+    tunedMode: false,
+  })
+  const tunedEntry = tunedCat.find((e) => e.id === "hf:gostar77/qwen4-35b-a3b-iq6r-df2")
+  const rawEntry = rawCat.find((e) => e.id === "hf:gostar77/qwen4-35b-a3b-iq6r-df2")
+  assert.ok(tunedEntry && rawEntry)
+  assert.ok(tunedEntry.score > rawEntry.score)
+  assert.equal(rawEntry.appliedTechniques.length, 0)
+
+  const ctx = createAppContext(DEFAULT_USER_CONFIG)
+  ctx.telemetry = {
+    ...ctx.telemetry,
+    vramTotalBytes: 15.92 * 1024 ** 3,
+    ramTotalBytes: 31.3 * 1024 ** 3,
+    ramFreeBytes: 24 * 1024 ** 3,
+  }
+  const app = createTestApp({
+    columns: 120,
+    rows: 34,
+    ...createRadTuiApp(ctx, { headless: true }),
+  })
+  app.settle()
+  app.press("4")
+  app.settle()
+  assert.equal(ctx.hub.mode, "fit")
+  assert.equal(ctx.hub.tunedMode, true)
+  assert.ok(app.screen().join("\n").includes("Tune:AUTO"))
+
+  app.press("a")
+  app.settle()
+  assert.equal(ctx.hub.tunedMode, false)
+  assert.ok(app.screen().join("\n").includes("Tune:RAW"))
 })

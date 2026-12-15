@@ -36,7 +36,7 @@ radtui doctor                 # Diagnostics: radcore, drives, VRAM/ports, UFW, T
 1. **`[1] Models`**: Auto-discovered `.rad` models across PC & attached drives, live `@json-render/tui` VRAM `Meter` + `Sparkline` telemetry, native hot-swap / idle VRAM unload (`[u]`, `[t]`, `[a]`), `/` filter, and `[r]` rescan.
 2. **`[2] Share & Tunnel`**: Clear 4-mode access picker (`Home LAN`, `Vallum PQC Tunnel 0x0007`, `Tailscale Tailnet`, `This Computer Only`), exact UFW rule for LAN/Tailscale, interactive `[v]` PQC Server start/stop & `[p]` Peer Pin allowlist, `[t]` API self-test, `[y]` copy OMH command, and `[k]` API password toggle.
 3. **`[3] Chat`**: Streaming chat playground with optional `@json-render/core` visual UI cards (`Ctrl+G`).
-4. **`[4] Hub & Convert`**: Opens directly into an **`AlexsJones/llmfit`-style hardware-scored Explorer** (`Score`, `Fit`, `Mode` `GPU`/`MoE`/`Hybrid`, `VRAM+RAM`, `est tok/s`, `[f]` Fit filter, `[s]` Sort, `[c]` Source filter, `[x]` Context sweep, `[/]` Search HF, `[p]` `radcore` conversion preflight, and live `rad-convert` command preview for 35+ official `StillDeadcode/radiance` Hugging Face repos + all local `.hf`/`.gguf` drive scans). Press `[m]` to step into the classic 3-step Local Convert or HF Hub download wizards.
+4. **`[4] Hub & Convert`**: Opens directly into an **`AlexsJones/llmfit`-style hardware-scored Explorer** (`Score`, `Fit`, `Mode` `GPU`/`MoE`/`Hybrid`, `VRAM+RAM`, `est tok/s`, `[a]` Auto-Tuned vs Untuned Raw lift, `[t]` run `rad-autotune --apply`, `[f]` Fit filter, `[s]` Sort, `[c]` Source filter, `[x]` Context sweep, `[/]` Search HF, `[p]` `radcore` conversion preflight, and live `rad-convert` command preview for 35+ official `StillDeadcode/radiance` Hugging Face repos + all local `.hf`/`.gguf` drive scans). Press `[m]` to step into the classic 3-step Local Convert or HF Hub download wizards.
 5. **`[5] Monitor & Logs`**: Live GPU `drawMeter` + `drawSparkline`, Queue & Cache Health / Stall Alert box, native `Table` RX 9060 XT benchmark scorecard, and `[f]` filtered server log viewer.
 
 ## CLI Commands
@@ -45,7 +45,7 @@ radtui doctor                 # Diagnostics: radcore, drives, VRAM/ports, UFW, T
 |---|---|
 | `radtui` | Launch 5-Tab Workspace TUI |
 | `radtui start [preset]` | Start Radiance (`--tailnet`, `--lan`, `--localhost`, or interactive picker) |
-| `radtui fit [--perfect\|--source rad\|--json]` | Hardware-score 35+ official Radiance HF repos & local checkpoints (`llmfit`-style) |
+| `radtui fit [--perfect\|--source rad\|--raw\|--json]` | Hardware-score 35+ official Radiance HF repos & local checkpoints (`llmfit`-style) |
 | `radtui tunnel status\|allow\|serve\|connect\|stop` | Manage native `radcore` Vallum `0x0007` post-quantum tunnel |
 | `radtui search <query>` | Search Hugging Face models tagged `[RAD]` vs `[AUTO-CONVERT]` |
 | `radtui download <repo>` | Pull via `hf` CLI and auto-convert non-`.rad` weights to `.rad` (`--dry-run` supported) |

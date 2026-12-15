@@ -118,8 +118,8 @@ Multi-Model Auto-Switch & Native Tuning:
                                   Run native rad-autotune on a .rad (and register for auto-switch)
 
 Hugging Face Download, Hardware Fit & Conversion:
-  radtui fit [--perfect|--runnable|--all] [--source all|rad|local|installed] [--sort score|tps|mem|params] [--search Q] [--ctx 65536] [--json]
-                                  llmfit-style hardware scoring for 35+ official Radiance HF repos + local drives
+  radtui fit [--perfect|--runnable|--all] [--source all|rad|local|installed] [--sort score|tps|mem|params] [--search Q] [--ctx 65536] [--raw] [--json]
+                                  llmfit-style hardware scoring (Auto-Tuned vs --raw) for 35+ Radiance HF repos + local drives
   radtui search <query> [--limit N]  Search Hugging Face repos ([RAD] vs [AUTO-CONVERT])
   radtui download <org/repo>      Download via hf CLI; auto-converts non-.rad weights to .rad
     --file FILE                   Pick a specific .gguf or .rad file inside the repo
@@ -1219,12 +1219,14 @@ export async function cmdFit(cfg: RadTuiUserConfig, args: string[]): Promise<num
   let searchQuery = ""
   let asJson = false
   let showIncompat = false
+  let tunedMode = true
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!
     if (a === "--perfect") fitFilter = "perfect"
     else if (a === "--good") fitFilter = "good+"
     else if (a === "--runnable") fitFilter = "runnable"
+    else if (a === "--raw" || a === "--untuned") tunedMode = false
     else if (a === "--all") {
       fitFilter = "all"
       showIncompat = true
@@ -1263,6 +1265,7 @@ export async function cmdFit(cfg: RadTuiUserConfig, args: string[]): Promise<num
     recipes,
     scorecard,
     targetCtx,
+    tunedMode,
   })
   const rows = filterAndSortFitRows(catalog, {
     fitFilter,
@@ -1273,7 +1276,7 @@ export async function cmdFit(cfg: RadTuiUserConfig, args: string[]): Promise<num
   })
 
   if (asJson) {
-    console.log(JSON.stringify({ hardware: hw, targetCtx, count: rows.length, models: rows }, null, 2))
+    console.log(JSON.stringify({ hardware: hw, targetCtx, tunedMode, count: rows.length, models: rows }, null, 2))
     return 0
   }
 
@@ -1281,20 +1284,27 @@ export async function cmdFit(cfg: RadTuiUserConfig, args: string[]): Promise<num
     `Hardware: ${hw.gpuName} (${hw.vramTotalGiB.toFixed(1)} GB VRAM @ ${hw.gpuBwGBs} GB/s · ${hw.ramTotalGiB.toFixed(1)} GB RAM · ${hw.cpuCores} threads)`,
   )
   console.log(
-    `Showing ${rows.length} model(s) [fit=${fitFilter}, source=${categoryFilter}, sort=${sortMode}, ctx=${Math.round(targetCtx / 1024)}K]\n`,
+    `Showing ${rows.length} model(s) [fit=${fitFilter}, source=${categoryFilter}, sort=${sortMode}, ctx=${Math.round(targetCtx / 1024)}K, mode=${tunedMode ? "auto-tuned" : "untuned-raw"}]\n`,
   )
   console.log(
-    `${"✓".padEnd(2)} ${"Model".padEnd(36)} ${"Params".padStart(9)} ${"Format".padEnd(11)} ${"Score".padStart(5)} ${"Fit".padEnd(9)} ${"Mode".padEnd(6)} ${"Mem".padStart(6)} ${"tok/s".padStart(6)}  Source`,
+    `${"✓".padEnd(2)} ${"Model".padEnd(36)} ${"Params".padStart(9)} ${"Format".padEnd(11)} ${"Score".padStart(5)} ${"Fit".padEnd(9)} ${"Mode".padEnd(6)} ${"Mem".padStart(6)} ${"tok/s".padStart(6)} ${"Lift".padStart(12)}  Source`,
   )
-  console.log("-".repeat(114))
+  console.log("-".repeat(127))
   for (const r of rows) {
     const chk = r.installed ? "✓" : r.compatible ? " " : "✗"
     const scoreStr = r.compatible ? r.score.toFixed(1).padStart(5) : "  —  "
     const tpsStr = r.estTps > 0 ? `${r.estTps.toFixed(0)}/s`.padStart(6) : "—".padStart(6)
     const memStr = `${r.estMemGiB.toFixed(1)}G`.padStart(6)
+    const liftStr = r.compatible
+      ? `${r.scoreDelta >= 0 ? "+" : ""}${r.scoreDelta.toFixed(1)}/-${r.vramSavedGiB.toFixed(1)}G`.padStart(12)
+      : "—".padStart(12)
     console.log(
-      `${chk.padEnd(2)} ${r.name.slice(0, 35).padEnd(36)} ${r.paramsLabel.padStart(9)} ${r.format.slice(0, 10).padEnd(11)} ${scoreStr} ${r.fitLevel.padEnd(9)} ${r.runMode.slice(0, 6).padEnd(6)} ${memStr} ${tpsStr}  ${r.sourceLabel}`,
+      `${chk.padEnd(2)} ${r.name.slice(0, 35).padEnd(36)} ${r.paramsLabel.padStart(9)} ${r.format.slice(0, 10).padEnd(11)} ${scoreStr} ${r.fitLevel.padEnd(9)} ${r.runMode.slice(0, 6).padEnd(6)} ${memStr} ${tpsStr} ${liftStr}  ${r.sourceLabel}`,
     )
+  }
+  const topTuned = rows.find((r) => r.compatible && r.appliedTechniques.length > 0)
+  if (topTuned) {
+    console.log(`\nTop levers (${topTuned.name}): ${topTuned.appliedTechniques.join(", ")}`)
   }
   return 0
 }
