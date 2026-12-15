@@ -9,6 +9,13 @@ import {
   searchHfModels,
 } from "./hf.ts"
 import {
+  allowVallumPeerPin,
+  fetchVallumTunnelStatus,
+  findRadcoreBin,
+  startVallumTunnelServer,
+  stopVallumTunnelDaemon,
+} from "./radcore.ts"
+import {
   existsSync as fsExists,
   mkdirSync as fsMkdir,
   rmSync as fsRm,
@@ -51,10 +58,10 @@ function colorize(enable: boolean, code: string, s: string): string {
 }
 
 export function formatHelpText(): string {
-  return `radtui — Friendly Radiance CLI & Terminal UI (RX 9060 XT)
+  return `radtui — Radiance Control Center & Post-Quantum Tunnel (RX 9060 XT)
 
 Usage:
-  radtui                          Open the interactive Terminal UI (↑/↓, Enter, Esc)
+  radtui                          Open the 5-Tab Workspace TUI (1-5 Tabs, Ctrl+K Palette, ? Help)
 
 Server & Model Lifecycle:
   radtui start [preset]           Start Radiance (interactive picker if preset omitted)
@@ -67,7 +74,7 @@ Server & Model Lifecycle:
     --kv i8|i4r|bf16              KV cache quantization override
     --api-key KEY                 Require Bearer password (passed via RADIANCE_API_KEY env)
   radtui stop [--force]           Cleanly stop Radiance and free GPU VRAM
-  radtui status [--json]          Show running state, VRAM, live /stats, Tailscale, and URLs
+  radtui status [--json]          Show running state, VRAM, live /stats, Tailscale, Tunnel & URLs
   radtui test                     Run live /health, /v1/models, /stats, and 1-shot reply test
 
 OMH (oh-my-hermes) Synergy:
@@ -78,8 +85,15 @@ OMH (oh-my-hermes) Synergy:
   radtui hermes ...               Alias for 'radtui omh'
   radtui omh-snippet              Print YAML snippets for local & second-workstation OMH config.yaml
 
-Endpoints, Named Local URL & Agent Tools:
+Endpoints, Vallum PQC Tunnel & Agent Tools:
   radtui url                      Print OpenAI /v1, Anthropic /v1/messages, Dashboard /, and OMH cmds
+  radtui tunnel status [--json]   Show native radcore Vallum 0x0007 identity pin, peers & tunnel status
+  radtui tunnel allow <pin>       Authorize a remote workstation's vallum1:0007:... identity pin
+  radtui tunnel serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon]
+                                  Start post-quantum encrypted reverse proxy (decaf448+sntrup761+HQC)
+  radtui tunnel connect <host:port> --peer <pin> [--listen 127.0.0.1:8098]
+                                  Connect a workstation to a remote Radiance server via Vallum 0x0007
+  radtui tunnel stop              Stop background Vallum PQC tunnel daemon
   radtui https enable|disable|status [--https-port 8443]
                                   Expose local :8098 over Tailscale TLS without changing port 443
   radtui proxy start|stop|status  Manage named local URL (http://radiance.localhost:1355 via portless)
@@ -114,7 +128,7 @@ Monitoring & Systemd Service:
     --port N                      Listen port (default: 8098)
 
 Diagnostics & Guides:
-  radtui doctor [--json]          Check drives, VRAM/ports, memlock, Tailscale/UFW, OMH, portless, clang
+  radtui doctor [--json]          Check radcore, drives, VRAM/ports, Tailscale/UFW, Vallum PQC, OMH
   radtui --doctor                 Same as 'radtui doctor'
   radtui guide                    Print plain-English daily cheat sheet
   radtui --check                  Print compact JSON environment summary
@@ -154,11 +168,10 @@ export function formatGuideText(): string {
    radtui test                         Verify /health, /v1/models, and measure TTFT + tok/s
    radtui url                          Print OpenAI /v1, Anthropic /v1/messages & Dashboard / URLs
 
-4. Second Workstation OMH Setup (Tailscale / Vallum)
-   a) Generate a password or switch access in TUI ("Share with Another Computer")
-   b) Export RADIANCE_API_KEY="your-secret" (never stored in YAML!)
-   c) Check firewall if remote timed out:
-      sudo ufw allow in on tailscale0 to any port 8098 proto tcp
+4. Second Workstation OMH Setup (Home LAN / Vallum PQC 0x0007 / Tailscale)
+   a) Open Tab [2] Share & Tunnel (or press Ctrl+K) -> pick Home LAN or Vallum PQC
+   b) For post-quantum tunnel: radtui tunnel serve --daemon  (client: radtui tunnel connect <ip>:9443 --peer <pin>)
+   c) Export RADIANCE_API_KEY="your-secret" (never stored in YAML!)
    d) Print exact remote commands & YAML config:
       radtui url
       radtui omh-snippet
@@ -303,6 +316,11 @@ export async function cmdStatus(cfg: RadTuiUserConfig, asJson: boolean): Promise
     console.log(`Portless    : ${info.portlessBaseUrl}`)
   }
   console.log(`Tailscale   : ${tel.tailscaleOnline ? `${tel.tailscaleHost} (${tel.tailscaleIp})` : "offline"}`)
+  if (tel.tunnelPublicLine || findRadcoreBin()) {
+    console.log(
+      `Vallum PQC  : ${tel.tunnelRunning ? `RUNNING (${tel.tunnelListenAddr} -> ${tel.tunnelTargetAddr})` : "standby"} · ${tel.tunnelSuite || "0x0007"} · ${tel.tunnelAuthorizedPeers ?? 0} peer(s)`,
+    )
+  }
   if (info.bindWarning) {
     console.log(`Note        : ${info.bindWarning}`)
   }
@@ -1142,6 +1160,68 @@ export async function cmdAutotune(cfg: RadTuiUserConfig, args: string[]): Promis
   })
 }
 
+export async function cmdTunnel(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
+  const radcoreBin = findRadcoreBin()
+  const sub = args[0] && !args[0].startsWith("-") ? args[0] : "status"
+
+  if (sub === "status") {
+    const st = await fetchVallumTunnelStatus()
+    if (!st) {
+      console.error("Native radcore binary not found. Build with: cargo build --release --manifest-path radcore/Cargo.toml")
+      return 1
+    }
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(st, null, 2))
+      return 0
+    }
+    console.log(`Suite            : ${st.suite}`)
+    console.log(`Identity File    : ${st.identity_path}`)
+    console.log(`Public Pin       : ${st.public_line}`)
+    console.log(`Peers File       : ${st.peers_file} (${st.authorized_peer_count} authorized)`)
+    console.log(`Tunnel Daemon    : ${st.running ? `RUNNING (${st.active_mode} ${st.listen_addr} -> ${st.target_addr})` : "standby"}`)
+    return 0
+  }
+
+  if (sub === "allow") {
+    const pin = args[1] ?? ""
+    if (!pin) {
+      console.error("Usage: radtui tunnel allow <vallum1:0007:...>")
+      return 1
+    }
+    const res = await allowVallumPeerPin(pin)
+    console.log(res.message)
+    return res.ok ? 0 : 1
+  }
+
+  if (sub === "stop") {
+    const res = await stopVallumTunnelDaemon()
+    console.log(res.message)
+    return res.ok ? 0 : 1
+  }
+
+  if (sub === "serve" && args.includes("--daemon")) {
+    const targetPort = cfg.port || 8098
+    let listenAddr = "0.0.0.0:9443"
+    let targetAddr = `127.0.0.1:${targetPort}`
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === "--listen" && args[i + 1]) listenAddr = args[++i]!
+      else if (args[i] === "--target" && args[i + 1]) targetAddr = args[++i]!
+    }
+    const res = startVallumTunnelServer({ listenAddr, targetAddr })
+    console.log(res.message)
+    return res.ok ? 0 : 1
+  }
+
+  if ((sub === "serve" || sub === "connect") && radcoreBin) {
+    return runScriptCommand(radcoreBin, ["tunnel", ...args])
+  }
+
+  console.error(
+    "Usage: radtui tunnel [status [--json] | allow <pin> | serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon] | connect <host:port> --peer <pin> [--listen 127.0.0.1:8098] | stop]",
+  )
+  return 1
+}
+
 export async function dispatchCliSubcommand(
   args: string[],
   cfg: RadTuiUserConfig,
@@ -1171,6 +1251,10 @@ export async function dispatchCliSubcommand(
   }
   if (cmd === "url") {
     const code = await cmdUrl(cfg)
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "tunnel") {
+    const code = await cmdTunnel(cfg, args.slice(1))
     return { handled: true, exitCode: code }
   }
   if (cmd === "test") {

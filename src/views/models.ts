@@ -1,7 +1,7 @@
 import { createStateStore, type Spec } from "@json-render/core"
 import { Dialog, drawBox, type Frame, Input, Listbox, type Rect, split, text, truncate } from "tui"
 import { type BindMode, type RadTuiUserConfig } from "../config.ts"
-import { renderGenUiSpec } from "../genui/renderer.ts"
+import { renderGenUiSpec, renderJsonRenderTuiSpec } from "../genui/renderer.ts"
 import { buildEndpointInfo, type FleetModelInfo, type PresetItem, type TelemetrySnapshot } from "../system.ts"
 
 export interface ModelsState {
@@ -48,13 +48,10 @@ export function getVisiblePresets(st: ModelsState, tel?: TelemetrySnapshot): Pre
 
 function describeBindMode(mode: BindMode, tel: TelemetrySnapshot, port: number): string {
   if (mode === "lan") {
-    return `Home LAN (${tel.lanIp}:${port})`
+    return `Home LAN (http://${tel.lanIp}:${port}/v1)`
   }
   if (mode === "tailnet") {
-    return tel.tailscaleIp ? `Tailscale (${tel.tailscaleIp}:${port})` : "Tailscale (waiting for IP)"
-  }
-  if (tel.tailscaleHttpsUrl) {
-    return `${tel.tailscaleHttpsUrl} (HTTPS)`
+    return tel.tailscaleIp ? `Tailscale (http://${tel.tailscaleIp}:${port}/v1)` : "Tailscale (waiting for IP)"
   }
   return `This computer only (127.0.0.1:${port})`
 }
@@ -292,7 +289,64 @@ export function renderModelsView(
       },
     },
   }
-  renderGenUiSpec({ spec: detailSpec, store: createStateStore({}), frame, rect: rightRect })
+  const [telStripRect, detailRect] =
+    rightRect.rows >= 14 ? split(rightRect, "rows", [6, -1], 0) : [null, rightRect]
+
+  if (telStripRect) {
+    const tInner = drawBox(frame.cells, telStripRect, {
+      border: "rounded",
+      title: " Live GPU Telemetry (@json-render/tui) ",
+      style: frame.styles.style(frame.theme.border),
+      titleStyle: frame.styles.style(frame.theme.info),
+    })
+    const busyStr = tel.gpuBusyPercent !== undefined && tel.gpuBusyPercent !== null ? `${tel.gpuBusyPercent}%` : "--"
+    const tempStr = tel.gpuTempC !== undefined && tel.gpuTempC !== null ? `${tel.gpuTempC.toFixed(0)}C` : "--"
+    const pwrStr = tel.gpuPowerWatts !== undefined && tel.gpuPowerWatts !== null ? `${tel.gpuPowerWatts.toFixed(0)}W` : "--"
+    const decodeNow = tel.liveStats?.decodeTps ? `${tel.liveStats.decodeTps.toFixed(1)} tok/s` : "idle"
+    const hasDecodeTrend = Boolean(tel.decodeTpsHistory?.some((v) => v > 0))
+    const sparkValues = hasDecodeTrend
+      ? tel.decodeTpsHistory!
+      : tel.vramGiBHistory && tel.vramGiBHistory.length > 0
+        ? tel.vramGiBHistory
+        : [Number(usedGB.toFixed(2)), Number(usedGB.toFixed(2))]
+
+    const telemetrySpec: Spec = {
+      root: "gpu-strip",
+      elements: {
+        "gpu-strip": {
+          type: "Stack",
+          props: { direction: "vertical", gap: 0 },
+          children: ["gpu-line", "gpu-bar", "gpu-trend"],
+        },
+        "gpu-line": {
+          type: "Text",
+          props: {
+            content: `VRAM ${usedGB.toFixed(1)}/${totalGB.toFixed(1)}GB · ${busyStr} ${tempStr} ${pwrStr} · Speed ${decodeNow}`,
+            tone: tel.vramRatio > 0.9 ? "destructive" : "primary",
+          },
+        },
+        "gpu-bar": {
+          type: "Meter",
+          props: {
+            value: Number.isFinite(tel.vramRatio) ? tel.vramRatio : 0,
+            label: "VRAM",
+            tone: tel.vramRatio > 0.9 ? "destructive" : "primary",
+          },
+        },
+        "gpu-trend": {
+          type: "Sparkline",
+          props: {
+            values: sparkValues,
+            label: hasDecodeTrend ? "Decode tok/s" : "VRAM GB",
+            tone: hasDecodeTrend ? "success" : "selected",
+          },
+        },
+      },
+    }
+    renderJsonRenderTuiSpec(frame, { ...tInner, x: tInner.x + 1, columns: Math.max(8, tInner.columns - 2) }, telemetrySpec)
+  }
+
+  renderGenUiSpec({ spec: detailSpec, store: createStateStore({}), frame, rect: detailRect ?? rightRect })
 
   if (st.advancedOpen) {
     Dialog.Root(

@@ -110,6 +110,11 @@ export interface RadTuiUserConfig {
 export const PATHS = {
   appRoot: APP_ROOT,
   radianceRoot: RADIANCE_ROOT,
+  radcoreBin: existsSync(join(APP_ROOT, "radcore", "target", "release", "radcore"))
+    ? join(APP_ROOT, "radcore", "target", "release", "radcore")
+    : existsSync(join(homedir(), ".local", "bin", "radcore"))
+      ? join(homedir(), ".local", "bin", "radcore")
+      : "radcore",
   serveScript: join(RADIANCE_ROOT, "scripts", "rx9060xt-serve.sh"),
   radianceBin: join(RADIANCE_ROOT, "build", "bin", "radiance"),
   radConvertBin: join(RADIANCE_ROOT, "build", "bin", "rad-convert"),

@@ -3,7 +3,7 @@ import test from "node:test"
 import { createStateStore, validateSpec } from "@json-render/core"
 import { createTestApp } from "tui"
 import { buildGenUiSystemPrompt, tuiCatalog } from "../src/genui/catalog.ts"
-import { createGenUiStreamState, renderGenUiSpec } from "../src/genui/renderer.ts"
+import { createGenUiStreamState, renderGenUiSpec, renderJsonRenderTuiSpec } from "../src/genui/renderer.ts"
 
 test("json-render catalog generates valid system prompt and action schemas", () => {
   const prompt = buildGenUiSystemPrompt("Model: qwen3.8-27b-iq3r-s-v4\nVRAM: 13.5 GiB / 15.9 GiB")
@@ -67,4 +67,39 @@ test("createGenUiStreamState separates prose and RFC6902 patches and renders in 
   assert.ok(lines.includes("94 tok/s"))
   assert.ok(lines.includes("Tailscale OK"))
   assert.ok(lines.includes("Launch Qwen3.8"))
+})
+
+test("renderJsonRenderTuiSpec renders @json-render/tui Stack + Text + Meter + Sparkline on tui@0.5.2", () => {
+  const spec = {
+    root: "gpu",
+    elements: {
+      gpu: {
+        type: "Stack",
+        props: { direction: "vertical", gap: 0 },
+        children: ["t", "m", "s"],
+      },
+      t: {
+        type: "Text",
+        props: { content: "VRAM 13.5/15.9 GB · GPU 72%", tone: "primary" },
+      },
+      m: {
+        type: "Meter",
+        props: { value: 0.85, label: "VRAM" },
+      },
+      s: {
+        type: "Sparkline",
+        props: { values: [50, 62, 74, 81], label: "Decode tok/s" },
+      },
+    },
+  }
+  const app = createTestApp({
+    columns: 60,
+    rows: 10,
+    view: (frame) => {
+      renderJsonRenderTuiSpec(frame, frame.rect, spec)
+    },
+  })
+  app.settle()
+  const out = app.screen().join("\n")
+  assert.ok(out.includes("VRAM 13.5/15.9 GB"), `Expected telemetry text in:\n${out}`)
 })

@@ -1,13 +1,16 @@
 #!/usr/bin/env -S node --no-warnings
 import {
   type AppOptions,
+  createKeymap,
   defaultTheme,
   Dialog,
+  drawHelp,
   type Frame,
   type Key,
   matchesShortcut,
   runApp,
   split,
+  Tabs,
   text,
   type Theme,
   truncate,
@@ -15,6 +18,7 @@ import {
 import { agentServer } from "tui/agent"
 import { dispatchCliSubcommand, formatHelpText } from "./cli.ts"
 import { type BindMode, loadUserConfig, PATHS, type RadTuiUserConfig, saveUserConfig } from "./config.ts"
+import { findRadcoreBin, startRadcoreWatch } from "./radcore.ts"
 import {
   discoverConvertSources,
   discoverPresets,
@@ -23,6 +27,8 @@ import {
   loadBenchScorecard,
   manageFleetModel,
   pollTelemetry,
+  probePortlessUrl,
+  radcorePayloadToTelemetry,
   resolveBindHost,
   runRadAutotune,
   startRadianceServer,
@@ -33,7 +39,6 @@ import {
 import { createInitialChatState, renderChatView } from "./views/chat.ts"
 import {
   createInitialConvertState,
-  renderConvertView,
   runConvertPreflight,
   startConversion,
   syncSelectedConvertSource,
@@ -44,10 +49,10 @@ import {
   inspectSelectedRepo,
   loadDynamicFeed,
   rebuildDownloadPlan,
-  renderDownloadView,
   startHfDownload,
 } from "./views/download.ts"
-import { type HomeState, renderHomeView } from "./views/home.ts"
+import { type HomeState } from "./views/home.ts"
+import { createInitialHubState, type HubState, renderHubView } from "./views/hub.ts"
 import { type LogsBenchState, refreshLogsState, renderLogsBenchView } from "./views/logs.ts"
 import { matchFleetEntry, type ModelsState, renderModelsView } from "./views/models.ts"
 import {
@@ -57,9 +62,25 @@ import {
   launchVallumPairing,
   renderNetworkView,
   toggleRandomApiKey,
+  toggleVallumTunnelServer,
 } from "./views/network.ts"
+import {
+  createInitialPaletteState,
+  type PaletteAction,
+  type PaletteState,
+  renderCommandPalette,
+} from "./views/palette.ts"
 
-export type ScreenId = "home" | "models" | "chat" | "download" | "convert" | "network" | "logs"
+export type WorkspaceTabId = "models" | "network" | "chat" | "hub" | "logs"
+export type ScreenId = WorkspaceTabId | "home" | "download" | "convert"
+
+const WORKSPACE_TABS: ReadonlyArray<{ value: WorkspaceTabId; label: string }> = [
+  { value: "models", label: " [1] Models & Fleet " },
+  { value: "network", label: " [2] Share & Tunnel " },
+  { value: "chat", label: " [3] Chat " },
+  { value: "hub", label: " [4] Hub & Convert " },
+  { value: "logs", label: " [5] Monitor & Logs " },
+]
 
 export const RADIANCE_THEME: Theme = {
   ...defaultTheme,
@@ -88,8 +109,18 @@ export interface RadTuiAppContext {
   chat: ReturnType<typeof createInitialChatState>
   download: DownloadState
   convert: ReturnType<typeof createInitialConvertState>
+  hub: HubState
+  palette: PaletteState
   network: ReturnType<typeof createInitialNetworkState>
   logs: LogsBenchState
+}
+
+export function getActiveWorkspaceTab(screen: ScreenId): WorkspaceTabId {
+  if (screen === "network") return "network"
+  if (screen === "chat") return "chat"
+  if (screen === "hub" || screen === "download" || screen === "convert") return "hub"
+  if (screen === "logs") return "logs"
+  return "models"
 }
 
 export function createAppContext(): RadTuiAppContext {
@@ -125,7 +156,20 @@ export function createAppContext(): RadTuiAppContext {
     tailscaleHttpsUrl: "",
     tailscalePeers: [],
     lanIp: "127.0.0.1",
-    vallumAvailable: false,
+    vallumAvailable: Boolean(findRadcoreBin()),
+    gpuBusyPercent: null,
+    gpuTempC: null,
+    gpuPowerWatts: null,
+    decodeTpsHistory: [],
+    vramGiBHistory: [],
+    ufwEnabled: false,
+    tunnelRunning: false,
+    tunnelMode: "standby",
+    tunnelSuite: "0x0007 (PostLatticeDecaf448Dual)",
+    tunnelPublicLine: "",
+    tunnelAuthorizedPeers: 0,
+    tunnelListenAddr: "",
+    tunnelTargetAddr: "",
   }
 
   const logsState: LogsBenchState = {
@@ -137,7 +181,7 @@ export function createAppContext(): RadTuiAppContext {
   refreshLogsState(logsState)
 
   return {
-    screen: "home",
+    screen: "models",
     helpOpen: false,
     toast: "",
     toastAt: 0,
@@ -157,6 +201,8 @@ export function createAppContext(): RadTuiAppContext {
     chat: createInitialChatState(),
     download: createInitialDownloadState(recipes, userConfig.autoConvertDownloads),
     convert: createInitialConvertState(convertSources, recipes),
+    hub: createInitialHubState("convert"),
+    palette: createInitialPaletteState(),
     network: createInitialNetworkState(userConfig.bindMode),
     logs: logsState,
   }
@@ -170,6 +216,8 @@ export function createRadTuiApp(
     headless?: boolean
   },
 ): AppOptions {
+  let latestFrame: Frame | null = null
+
   const refreshLibrary = () => {
     ctx.models.presets = discoverPresets()
     ctx.convert.sources = discoverConvertSources(ctx.convert.recipes)
@@ -181,14 +229,6 @@ export function createRadTuiApp(
     hooks?.redraw?.()
   }
 
-  const startDownloadAndRefresh = () => {
-    startHfDownload(ctx.download, ctx.userConfig, () => hooks?.redraw?.(), (radPath) => {
-      refreshLibrary()
-      void triggerTelemetryRefresh()
-      notify(`Ready to serve: ${radPath}`)
-    })
-  }
-
   const triggerTelemetryRefresh = async () => {
     const snap = await pollTelemetry(
       ctx.userConfig.port,
@@ -197,8 +237,35 @@ export function createRadTuiApp(
       ctx.userConfig.portlessName,
     )
     ctx.telemetry = snap
-    if (ctx.screen === "logs") refreshLogsState(ctx.logs)
+    if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
     hooks?.redraw?.()
+  }
+
+  const switchWorkspaceTab = (tab: WorkspaceTabId, subMode?: "convert" | "hf") => {
+    ctx.models.filterActive = false
+    ctx.models.advancedOpen = false
+    if (tab === "hub" && subMode) {
+      ctx.hub.mode = subMode
+    } else if (ctx.screen === "download") {
+      ctx.hub.mode = "hf"
+    } else if (ctx.screen === "convert") {
+      ctx.hub.mode = "convert"
+    }
+    ctx.screen = tab
+    if (tab === "logs") refreshLogsState(ctx.logs)
+    if ((tab === "models" || tab === "hub") && !hooks?.headless) refreshLibrary()
+    if (tab === "hub" && ctx.hub.mode === "hf" && !hooks?.headless && !ctx.download.feedLoaded && !ctx.download.searching) {
+      void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
+    }
+    hooks?.redraw?.()
+  }
+
+  const startDownloadAndRefresh = () => {
+    startHfDownload(ctx.download, ctx.userConfig, () => hooks?.redraw?.(), (radPath) => {
+      refreshLibrary()
+      void triggerTelemetryRefresh()
+      notify(`Ready to serve: ${radPath}`)
+    })
   }
 
   const autotuneModelById = (targetId: string) => {
@@ -258,8 +325,7 @@ export function createRadTuiApp(
 
   const launchTargetModel = (targetId: string, friendly: string) => {
     const displayHost = getDisplayHost(ctx.userConfig.bindMode, ctx.telemetry)
-    const cleanProgress = (line: string) =>
-      line.replace(/\b0\.0\.0\.0\b/g, displayHost)
+    const cleanProgress = (line: string) => line.replace(/\b0\.0\.0\.0\b/g, displayHost)
     ctx.models.busyMessage = `Starting ${friendly} on ${displayHost}:${ctx.userConfig.port} (~35–95s)...`
     notify(`Starting ${friendly}...`)
     startRadianceServer(
@@ -416,6 +482,32 @@ export function createRadTuiApp(
     }
   }
 
+  const applyBindModeChoice = (choice: BindMode) => {
+    ctx.userConfig.bindMode = choice
+    ctx.network.selectedChoice = choice
+    persistConfig()
+    const label =
+      choice === "localhost" ? "This computer only" : choice === "tailnet" ? "Tailscale tailnet" : "Home LAN"
+    if (!ctx.telemetry.serverRunning) {
+      if (!hooks?.headless) refreshLibrary()
+      ctx.models.filterActive = false
+      ctx.models.returnToNetworkAfterStart = choice !== "localhost"
+      ctx.screen = "models"
+      notify(`${label} saved — press Enter on a model to start serving!`)
+      return
+    }
+    const desiredHost = resolveBindHost(choice, ctx.telemetry)
+    const alreadyWildcard = ctx.telemetry.serverHost === "0.0.0.0" || ctx.telemetry.serverHost === "::"
+    const displayHost = getDisplayHost(choice, ctx.telemetry)
+    if (alreadyWildcard && (choice === "lan" || choice === "tailnet")) {
+      notify(`Serving live on http://${displayHost}:${ctx.telemetry.serverPort}/v1`)
+    } else if (desiredHost !== ctx.telemetry.serverHost) {
+      rebindRunningServer(choice)
+    } else {
+      notify(`Serving live on http://${displayHost}:${ctx.telemetry.serverPort}/v1`)
+    }
+  }
+
   const cycleCtx = () => {
     const opts = [65536, 32768, 16384, null] as const
     const idx = opts.indexOf(ctx.userConfig.ctxOverride as (typeof opts)[number])
@@ -439,44 +531,107 @@ export function createRadTuiApp(
     notify(`Network access: ${next}`)
   }
 
-  const activeFooterHint = (): string => {
-    if (ctx.helpOpen) return "Esc or ? Close guide"
-    switch (ctx.screen) {
-      case "home":
-        return "↑/↓ Move  ·  Enter Open  ·  ? Guide  ·  q Quit"
-      case "models":
-        if (ctx.models.filterActive) return "Type filter text  ·  Enter Apply  ·  Esc Done"
-        return ctx.models.advancedOpen
-          ? "b Network  ·  c Context  ·  k KV  ·  t AutoTune  ·  r Rescan  ·  u Unload  ·  x Stop  ·  Esc Close"
-          : ctx.telemetry.fleet
-            ? "↑/↓ Pick  ·  Enter Wake/Chat  ·  u Unload  ·  t AutoTune  ·  / Filter  ·  r Rescan  ·  a Adv  ·  Esc Home"
-            : "↑/↓ Pick  ·  Enter Start/Stop  ·  / Filter  ·  r Rescan  ·  a Advanced  ·  Esc Home"
-      case "chat":
-        return "Enter Send  ·  Ctrl+G Visual Cards  ·  Esc Home"
-      case "download":
-        if (ctx.download.step === 1) return "1-3 Feeds  ·  / Search HF or org/repo  ·  r Refresh  ·  Enter Inspect  ·  Esc Home"
-        if (ctx.download.step === 2) return "Enter Start  ·  a Auto-Convert  ·  r Recipe  ·  c Ctx  ·  Esc Back"
-        return ctx.download.running ? "Downloading / Converting...  ·  Esc Cancel" : "↑/↓ Scroll Log  ·  Esc Back"
-      case "convert":
-        if (ctx.convert.step === 1) return "↑/↓ Pick Model  ·  Enter Next  ·  u Toggle Unsupported  ·  / Search  ·  Esc Home"
-        if (ctx.convert.step === 2) return "↑/↓ Pick Format  ·  Enter Preflight  ·  a All Recipes  ·  Esc Back"
-        return ctx.convert.running
-          ? "Converting in progress...  ·  Esc Cancel"
-          : "Enter Start Convert  ·  c Context  ·  o Output Path  ·  Esc Back"
-      case "network":
-        if (ctx.network.subview === "vallum") {
-          return "m Mode  ·  r Launch vallum-demo  ·  e Server  ·  w Phrase  ·  Esc Back"
-        }
-        return ctx.telemetry.serverRunning
-          ? "↑/↓ Switch Access  ·  Enter Apply  ·  y Copy Cmd  ·  t Test API  ·  k Password  ·  v Vallum  ·  Esc Home"
-          : "↑/↓ Choose Access  ·  Enter Pick Model  ·  k Password  ·  v Vallum  ·  Esc Home"
-      case "logs":
-        return "↑/↓ Scroll Logs  ·  f Filter  ·  r Refresh  ·  Esc Home"
-    }
+  const runLiveApiTest = () => {
+    if (ctx.network.apiTestRunning) return
+    ctx.network.apiTestRunning = true
+    ctx.network.apiTestLine = "Testing /health, /v1/models & live reply..."
+    notify("Testing Radiance API...")
+    void testRadianceApi(ctx.userConfig, ctx.telemetry).then((res) => {
+      ctx.network.apiTestRunning = false
+      ctx.network.apiTestLine = res.ok
+        ? `PASS (${res.modelId}) · TTFT ${Math.round(res.ttftMs)}ms · ${res.tokPerSec.toFixed(1)} tok/s · "${res.replyPreview}"`
+        : `FAIL: ${res.error}`
+      notify(res.ok ? `API PASS · ${res.tokPerSec.toFixed(1)} tok/s` : `API FAIL: ${res.error}`)
+    })
   }
 
+  const copyRemoteOmh = () => {
+    const { hermesCmd } = getRemoteCopyCommand(ctx.userConfig, ctx.telemetry)
+    latestFrame?.copy(hermesCmd)
+    notify("Copied remote OMH command to clipboard")
+  }
+
+  const isTypingInInput = (): boolean => {
+    const tab = getActiveWorkspaceTab(ctx.screen)
+    if (ctx.palette.open || ctx.helpOpen) return true
+    if (tab === "chat") return true
+    if (tab === "models" && ctx.models.filterActive) return true
+    if (tab === "network" && (ctx.network.vallumPeerInputOpen || ctx.network.editingField !== "none")) return true
+    if (tab === "hub" && ctx.hub.mode === "convert" && (ctx.convert.filterActive || ctx.convert.editingOutput)) return true
+    if (tab === "hub" && ctx.hub.mode === "hf" && ctx.download.inputActive) return true
+    return false
+  }
+
+  const keymap = createKeymap([
+    { keys: "ctrl+k", action: "palette", description: "commands" },
+    { keys: "1", action: "tab:models", description: "1-5 tabs", when: () => !isTypingInInput() },
+    { keys: "2", action: "tab:network", when: () => !isTypingInInput() },
+    { keys: "3", action: "tab:chat", when: () => !isTypingInInput() },
+    { keys: "4", action: "tab:hub", when: () => !isTypingInInput() },
+    { keys: "5", action: "tab:logs", when: () => !isTypingInInput() },
+    { keys: "?", action: "help", description: "help", when: () => !isTypingInInput() },
+    { keys: "q", action: "quit", description: "quit", when: () => !isTypingInInput() },
+    { keys: "/", action: "models:filter", description: "filter", scope: "models", when: () => !ctx.models.filterActive },
+    { keys: "r", action: "models:rescan", description: "rescan", scope: "models", when: () => !ctx.models.filterActive },
+    { keys: "u", action: "models:unload", description: "unload", scope: "models", when: () => !ctx.models.filterActive },
+    { keys: "t", action: "models:autotune", description: "autotune", scope: "models", when: () => !ctx.models.filterActive },
+    { keys: "a", action: "models:adv", description: "options", scope: "models", when: () => !ctx.models.filterActive },
+    { keys: "x", action: "models:stop", description: "stop", scope: "models", when: () => !ctx.models.filterActive },
+    { keys: "v", action: "network:vallum", description: "vallum PQC", scope: "network" },
+    { keys: "t", action: "network:test", description: "test API", scope: "network" },
+    { keys: "y", action: "network:copy", description: "copy OMH", scope: "network" },
+    { keys: "k", action: "network:key", description: "API password", scope: "network" },
+    { keys: "p", action: "network:peer", description: "peer pin", scope: "network", when: () => ctx.network.subview === "vallum" },
+    { keys: "ctrl+g", action: "chat:cards", description: "visual cards", scope: "chat" },
+    { keys: "ctrl+x", action: "chat:abort", description: "abort", scope: "chat" },
+    { keys: "m", action: "hub:mode", description: "convert/HF", scope: "hub" },
+    { keys: "/", action: "hub:search", description: "search", scope: "hub" },
+    { keys: "u", action: "hub:incompat", description: "unsupported", scope: "hub", when: () => ctx.hub.mode === "convert" },
+    { keys: "f", action: "logs:filter", description: "filter logs", scope: "logs" },
+    { keys: "r", action: "logs:refresh", description: "refresh", scope: "logs" },
+  ])
+
+  const buildPaletteActions = (): PaletteAction[] => [
+    { id: "tab-models", category: "Tab", label: "Models & Fleet", shortcut: "1", run: () => switchWorkspaceTab("models") },
+    { id: "tab-network", category: "Tab", label: "Share & Tunnel", shortcut: "2", run: () => switchWorkspaceTab("network") },
+    { id: "tab-chat", category: "Tab", label: "Chat Playground", shortcut: "3", run: () => switchWorkspaceTab("chat") },
+    { id: "tab-hub", category: "Tab", label: "Hub & Convert (.rad / HF)", shortcut: "4", run: () => switchWorkspaceTab("hub") },
+    { id: "tab-logs", category: "Tab", label: "Monitor & Logs", shortcut: "5", run: () => switchWorkspaceTab("logs") },
+    { id: "start-qwen38", category: "Serve", label: "Start Qwen 3.8 27B (Recommended)", run: () => startModelById("qwen38") },
+    { id: "start-fleet", category: "Serve", label: "Start Fleet Mode (Multi-Model)", run: () => startModelById("fleet") },
+    { id: "stop-server", category: "Serve", label: "Stop Background Server (Free VRAM)", run: () => stopActiveServer(false) },
+    { id: "bind-lan", category: "Share", label: "Set Network Access: Home LAN", run: () => applyBindModeChoice("lan") },
+    { id: "bind-tailnet", category: "Share", label: "Set Network Access: Tailscale Tailnet", run: () => applyBindModeChoice("tailnet") },
+    { id: "bind-local", category: "Share", label: "Set Network Access: This Computer Only", run: () => applyBindModeChoice("localhost") },
+    {
+      id: "vallum-toggle",
+      category: "Vallum",
+      label: ctx.telemetry.tunnelRunning ? "Stop Vallum PQC Tunnel (0x0007)" : "Start Vallum PQC Tunnel Server (0x0007)",
+      run: () => {
+        ctx.screen = "network"
+        ctx.network.subview = "vallum"
+        void toggleVallumTunnelServer(ctx.network, ctx.userConfig, ctx.telemetry).then(() => hooks?.redraw?.())
+      },
+    },
+    { id: "copy-omh", category: "Action", label: "Copy Remote OMH Command", run: () => copyRemoteOmh() },
+    { id: "test-api", category: "Action", label: "Test Live Radiance API", run: () => { switchWorkspaceTab("network"); runLiveApiTest() } },
+    {
+      id: "rescan",
+      category: "Action",
+      label: "Rescan PC & Mounted SSDs",
+      run: () => {
+        refreshLibrary()
+        void triggerTelemetryRefresh()
+        notify(`Rescanned PC & SSDs (${ctx.models.presets.length} entries)`)
+      },
+    },
+    { id: "open-help", category: "Help", label: "Open Keymap & Quick Guide", shortcut: "?", run: () => { ctx.helpOpen = true } },
+  ]
+
   const view = (frame: Frame) => {
-    const [topRect, ruleRect, bodyRect, footerRect] = split(frame.rect, "rows", [1, 1, -1, 1])
+    latestFrame = frame
+    const activeTab = getActiveWorkspaceTab(ctx.screen)
+    const [topRect, tabsRect, ruleRect, bodyRect, footerRect] = split(frame.rect, "rows", [1, 1, 1, -1, 1])
 
     if (topRect) {
       const leftBrand = "  Radiance"
@@ -503,9 +658,18 @@ export function createRadTuiApp(
 
       const usedGB = (ctx.telemetry.vramUsedBytes / 1024 ** 3).toFixed(1)
       const totalGB = (ctx.telemetry.vramTotalBytes / 1024 ** 3).toFixed(1)
-      const gpuRight = `GPU ${usedGB} / ${totalGB} GB  `
-      if (topRect.columns > gpuRight.length + 28) {
-        text(frame, topRect.x + topRect.columns - gpuRight.length, topRect.y, gpuRight, frame.theme.muted)
+      const pqcBadge = ctx.telemetry.tunnelRunning ? "PQC:ON · " : ""
+      const busyBadge =
+        ctx.telemetry.gpuBusyPercent !== undefined && ctx.telemetry.gpuBusyPercent !== null
+          ? `GPU ${ctx.telemetry.gpuBusyPercent}% · `
+          : ""
+      const tempBadge =
+        ctx.telemetry.gpuTempC !== undefined && ctx.telemetry.gpuTempC !== null
+          ? `${ctx.telemetry.gpuTempC.toFixed(0)}C · `
+          : ""
+      const rightSummary = `${pqcBadge}LAN ${ctx.telemetry.lanIp}:${ctx.userConfig.port} · ${busyBadge}${tempBadge}VRAM ${usedGB}/${totalGB} GB  `
+      if (topRect.columns > rightSummary.length + 28) {
+        text(frame, topRect.x + topRect.columns - rightSummary.length, topRect.y, rightSummary, frame.theme.muted)
       }
     }
 
@@ -513,47 +677,9 @@ export function createRadTuiApp(
       text(frame, ruleRect.x + 1, ruleRect.y, "─".repeat(Math.max(1, ruleRect.columns - 2)), frame.theme.muted)
     }
 
+    // Draw body before Tabs.List so primary tab content (Listbox/Textarea/Table) holds initial keyboard focus.
     if (bodyRect) {
-      switch (ctx.screen) {
-        case "home":
-          renderHomeView(frame, bodyRect, ctx.home, ctx.telemetry, ctx.userConfig, ctx.models.presets, (action) => {
-            if (action === "stop") {
-              stopActiveServer(false)
-              return
-            }
-            if (action === "logs") refreshLogsState(ctx.logs)
-            if (action === "models" || action === "convert") {
-              if (!hooks?.headless) refreshLibrary()
-              ctx.models.filterActive = false
-            }
-            if (action === "download" && !hooks?.headless && !ctx.download.feedLoaded && !ctx.download.searching) {
-              void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
-            }
-            if (
-              action === "models" ||
-              action === "chat" ||
-              action === "download" ||
-              action === "convert" ||
-              action === "network" ||
-              action === "logs"
-            ) {
-              ctx.screen = action
-            }
-          })
-          break
-        case "download":
-          renderDownloadView(
-            frame,
-            bodyRect,
-            ctx.download,
-            ctx.userConfig,
-            (repoId) => {
-              void inspectSelectedRepo(ctx.download, repoId, ctx.userConfig, () => hooks?.redraw?.())
-            },
-            () => hooks?.redraw?.(),
-            startDownloadAndRefresh,
-          )
-          break
+      switch (activeTab) {
         case "models":
           renderModelsView(
             frame,
@@ -563,28 +689,6 @@ export function createRadTuiApp(
             ctx.userConfig,
             (id) => (ctx.models.selectedId = id),
             (id) => startModelById(id),
-          )
-          break
-        case "chat":
-          renderChatView(frame, bodyRect, ctx.chat, ctx.telemetry, ctx.userConfig, () => hooks?.redraw?.())
-          break
-        case "convert":
-          renderConvertView(
-            frame,
-            bodyRect,
-            ctx.convert,
-            (srcId) => syncSelectedConvertSource(ctx.convert, srcId),
-            (recName) => {
-              ctx.convert.selectedRecipeName = recName
-              ctx.convert.planResult = null
-            },
-            () => hooks?.redraw?.(),
-            {
-              onEnterStep3: () => {
-                if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
-              },
-              onIncompatibleBlocked: (reason) => notify(`Cannot convert: ${reason}`),
-            },
           )
           break
         case "network":
@@ -600,32 +704,32 @@ export function createRadTuiApp(
                 return
               }
               if (choice === "localhost" || choice === "tailnet" || choice === "lan") {
-                ctx.userConfig.bindMode = choice
-                persistConfig()
-                const label =
-                  choice === "localhost" ? "This computer only" : choice === "tailnet" ? "Tailscale tailnet" : "Home LAN"
-                if (!ctx.telemetry.serverRunning) {
-                  if (!hooks?.headless) refreshLibrary()
-                  ctx.models.filterActive = false
-                  ctx.models.returnToNetworkAfterStart = choice !== "localhost"
-                  ctx.screen = "models"
-                  notify(`${label} saved — press Enter on a model to start serving!`)
-                } else {
-                  const desiredHost = resolveBindHost(choice, ctx.telemetry)
-                  const alreadyWildcard = ctx.telemetry.serverHost === "0.0.0.0" || ctx.telemetry.serverHost === "::"
-                  const displayHost = getDisplayHost(choice, ctx.telemetry)
-                  if (alreadyWildcard && (choice === "lan" || choice === "tailnet")) {
-                    notify(`Serving live on http://${displayHost}:${ctx.telemetry.serverPort}/v1`)
-                  } else if (desiredHost !== ctx.telemetry.serverHost) {
-                    rebindRunningServer(choice)
-                  } else {
-                    notify(`Serving live on http://${displayHost}:${ctx.telemetry.serverPort}/v1`)
-                  }
-                }
+                applyBindModeChoice(choice)
               }
             },
             () => persistConfig(),
           )
+          break
+        case "chat":
+          renderChatView(frame, bodyRect, ctx.chat, ctx.telemetry, ctx.userConfig, () => hooks?.redraw?.())
+          break
+        case "hub":
+          renderHubView(frame, bodyRect, ctx.hub, ctx.convert, ctx.download, ctx.userConfig, {
+            onSelectConvertSource: (srcId) => syncSelectedConvertSource(ctx.convert, srcId),
+            onSelectConvertRecipe: (recName) => {
+              ctx.convert.selectedRecipeName = recName
+              ctx.convert.planResult = null
+            },
+            onEnterConvertStep3: () => {
+              if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
+            },
+            onIncompatibleBlocked: (reason) => notify(`Cannot convert: ${reason}`),
+            onInspectHfRepo: (repoId) => {
+              void inspectSelectedRepo(ctx.download, repoId, ctx.userConfig, () => hooks?.redraw?.())
+            },
+            onStartHfDownload: startDownloadAndRefresh,
+            onRedraw: () => hooks?.redraw?.(),
+          })
           break
         case "logs":
           renderLogsBenchView(frame, bodyRect, ctx.logs, ctx.telemetry)
@@ -633,15 +737,42 @@ export function createRadTuiApp(
       }
     }
 
+    if (tabsRect) {
+      Tabs.Root(
+        frame,
+        {
+          id: "workspace-tabs",
+          label: "Workspace",
+          focusable: false,
+          items: WORKSPACE_TABS,
+          value: activeTab,
+          onValueChange: (val) => {
+            if (val === "models" || val === "network" || val === "chat" || val === "hub" || val === "logs") {
+              switchWorkspaceTab(val)
+            }
+          },
+        },
+        (root) => Tabs.List(root, { ...tabsRect, x: tabsRect.x + 1, columns: Math.max(10, tabsRect.columns - 2) }),
+      )
+    }
+
     if (footerRect) {
       const activeToast = ctx.toast && Date.now() - ctx.toastAt < 6500 ? ctx.toast : ""
-      text(
-        frame,
-        footerRect.x + 2,
-        footerRect.y,
-        truncate(activeToast || activeFooterHint(), footerRect.columns - 4),
-        activeToast ? frame.theme.warning : frame.theme.muted,
-      )
+      if (activeToast) {
+        text(frame, footerRect.x + 2, footerRect.y, truncate(activeToast, footerRect.columns - 4), frame.theme.warning)
+      } else {
+        drawHelp(
+          frame,
+          { x: footerRect.x + 2, y: footerRect.y, columns: Math.max(8, footerRect.columns - 4), rows: 1 },
+          keymap.help(activeTab),
+        )
+      }
+    }
+
+    if (ctx.palette.open) {
+      renderCommandPalette(frame, ctx.palette, buildPaletteActions(), () => {
+        ctx.palette.open = false
+      })
     }
 
     if (ctx.helpOpen) {
@@ -649,7 +780,7 @@ export function createRadTuiApp(
         frame,
         {
           id: "help-dialog",
-          title: " Radiance Quick Guide ",
+          title: " Radiance Keymap & Quick Guide ",
           open: ctx.helpOpen,
           onOpenChange: (open) => (ctx.helpOpen = open),
         },
@@ -657,40 +788,65 @@ export function createRadTuiApp(
           Dialog.Content(
             d,
             {
-              x: Math.max(2, Math.floor((frame.rect.columns - 66) / 2)),
-              y: Math.max(2, Math.floor((frame.rect.rows - 14) / 2)),
-              columns: Math.min(66, frame.rect.columns - 4),
-              rows: Math.min(14, frame.rect.rows - 4),
+              x: Math.max(2, Math.floor((frame.rect.columns - 72) / 2)),
+              y: Math.max(2, Math.floor((frame.rect.rows - 16) / 2)),
+              columns: Math.min(72, frame.rect.columns - 4),
+              rows: Math.min(16, frame.rect.rows - 4),
             },
             (part) => {
               const r = part.rect
               const lines = [
-                "You only need three keys anywhere in Radiance:",
-                "  ↑ / ↓   Move up and down",
-                "  Enter   Pick, start, or advance to the next step",
-                "  Esc     Go back (or return Home)",
+                "5-Tab Workspace:  [1] Models   [2] Share/PQC   [3] Chat   [4] Hub   [5] Monitor",
+                "Global Keys    :  Ctrl+K Command Palette   ·   ↑/↓ Navigate   ·   Enter Run   ·   Esc Back",
+                "Recommended    :  Qwen 3.8 27B (64K context, 100% VRAM) or Fleet Mode",
+                "Vallum PQC     :  Suite 0x0007 (decaf448 + sntrup761 + HQC-128) via native radcore",
                 "",
-                "Recommended daily model: Qwen 3.8 27B (best for Hermes).",
-                "Fast lightweight option: Gemma 4 E4B (~7 GB VRAM).",
-                "Sharing with another PC: Home -> Share with Another Computer.",
-                "",
-                "Press Esc or ? to close.",
+                "Active Tab Shortcuts:",
               ]
               lines.forEach((line, i) => {
                 if (i < r.rows) {
-                  text(frame, r.x + 1, r.y + i, truncate(line, r.columns - 2), i === 0 ? frame.theme.primary : undefined)
+                  text(frame, r.x + 1, r.y + i, truncate(line, r.columns - 2), i < 2 ? frame.theme.primary : undefined)
                 }
               })
+              if (r.rows > 7) {
+                drawHelp(
+                  frame,
+                  { x: r.x + 1, y: r.y + 6, columns: Math.max(10, r.columns - 2), rows: 1 },
+                  keymap.help(activeTab),
+                  { style: frame.theme.info },
+                )
+              }
+              if (r.rows > 9) {
+                text(frame, r.x + 1, r.y + r.rows - 1, "Press Esc or ? to close.", frame.theme.muted)
+              }
             },
           ),
       )
     }
   }
 
-  const keys = (key: Key, frame: Frame): boolean => {
+  const keys = (key: Key): boolean => {
     if (matchesShortcut(key, "ctrl+c")) {
       hooks?.stop?.()
       return true
+    }
+
+    if (matchesShortcut(key, "ctrl+k")) {
+      ctx.helpOpen = false
+      ctx.palette.open = !ctx.palette.open
+      if (ctx.palette.open) {
+        ctx.palette.query = ""
+        ctx.palette.selectedIndex = 0
+      }
+      return true
+    }
+
+    if (ctx.palette.open) {
+      return false
+    }
+
+    if (ctx.network.vallumPeerInputOpen) {
+      return false
     }
 
     if (ctx.helpOpen) {
@@ -701,16 +857,18 @@ export function createRadTuiApp(
       return false
     }
 
+    const activeTab = getActiveWorkspaceTab(ctx.screen)
+
     if (key.name === "escape") {
-      if (ctx.screen === "models" && ctx.models.filterActive) {
+      if (activeTab === "models" && ctx.models.filterActive) {
         ctx.models.filterActive = false
         return true
       }
-      if (ctx.screen === "models" && ctx.models.advancedOpen) {
+      if (activeTab === "models" && ctx.models.advancedOpen) {
         ctx.models.advancedOpen = false
         return true
       }
-      if (ctx.screen === "download") {
+      if (activeTab === "hub" && ctx.hub.mode === "hf") {
         if (ctx.download.inputActive) {
           ctx.download.inputActive = false
           return true
@@ -726,7 +884,7 @@ export function createRadTuiApp(
           return true
         }
       }
-      if (ctx.screen === "convert") {
+      if (activeTab === "hub" && ctx.hub.mode === "convert") {
         if (ctx.convert.filterActive) {
           ctx.convert.filterActive = false
           return true
@@ -746,7 +904,7 @@ export function createRadTuiApp(
           return true
         }
       }
-      if (ctx.screen === "network") {
+      if (activeTab === "network") {
         if (ctx.network.editingField !== "none") {
           ctx.network.editingField = "none"
           return true
@@ -756,67 +914,58 @@ export function createRadTuiApp(
           return true
         }
       }
-      if (ctx.screen !== "home") {
-        if (ctx.screen === "models") {
-          ctx.models.returnToNetworkAfterStart = false
-        }
-        ctx.screen = "home"
+      if (activeTab !== "models") {
+        switchWorkspaceTab("models")
         return true
       }
       return false
     }
 
+    if (matchesShortcut(key, "alt+1")) { switchWorkspaceTab("models"); return true }
+    if (matchesShortcut(key, "alt+2")) { switchWorkspaceTab("network"); return true }
+    if (matchesShortcut(key, "alt+3")) { switchWorkspaceTab("chat"); return true }
+    if (matchesShortcut(key, "alt+4")) { switchWorkspaceTab("hub"); return true }
+    if (matchesShortcut(key, "alt+5")) { switchWorkspaceTab("logs"); return true }
+
+    const mappedAction = keymap.handle(key, activeTab)
+    switch (mappedAction) {
+      case "tab:models": switchWorkspaceTab("models"); return true
+      case "tab:network": switchWorkspaceTab("network"); return true
+      case "tab:chat": switchWorkspaceTab("chat"); return true
+      case "tab:hub": switchWorkspaceTab("hub"); return true
+      case "tab:logs": switchWorkspaceTab("logs"); return true
+      case "help": ctx.helpOpen = true; return true
+      case "quit": hooks?.stop?.(); return true
+      case "chat:cards":
+        ctx.userConfig.genUiEnabled = !ctx.userConfig.genUiEnabled
+        persistConfig()
+        notify(`Visual UI Cards: ${ctx.userConfig.genUiEnabled ? "ON" : "OFF"}`)
+        return true
+      case "chat:abort":
+        if (ctx.chat.streaming) {
+          ctx.chat.abortCtrl?.abort()
+          return true
+        }
+        break
+    }
+
     const ch = key.name === "char" && key.alone ? key.text : ""
 
-    if (ch === "?" && ctx.screen !== "chat") {
-      ctx.helpOpen = true
-      return true
-    }
-
-    if (ch === "q" && ctx.screen === "home") {
-      hooks?.stop?.()
-      return true
-    }
-
-    if (ctx.screen === "models" && !ctx.models.filterActive) {
-      if (ch === "/") {
-        ctx.models.filterActive = true
-        return true
-      }
+    if (activeTab === "models" && !ctx.models.filterActive) {
+      if (ch === "/") { ctx.models.filterActive = true; return true }
       if (ch === "r") {
         refreshLibrary()
         void triggerTelemetryRefresh()
         notify(`Rescanned PC & SSDs (${ctx.models.presets.length} entries)`)
         return true
       }
-      if (ch === "u") {
-        unloadResidentFleetModel()
-        return true
-      }
-      if (ch === "t") {
-        autotuneModelById(ctx.models.selectedId)
-        return true
-      }
-      if (ch === "a") {
-        ctx.models.advancedOpen = !ctx.models.advancedOpen
-        return true
-      }
-      if (ch === "s") {
-        startModelById(ctx.models.selectedId)
-        return true
-      }
-      if (ch === "x") {
-        stopActiveServer(false)
-        return true
-      }
-      if (ch === "X") {
-        stopActiveServer(true)
-        return true
-      }
-      if (ch === "b") {
-        cycleBind()
-        return true
-      }
+      if (ch === "u") { unloadResidentFleetModel(); return true }
+      if (ch === "t") { autotuneModelById(ctx.models.selectedId); return true }
+      if (ch === "a") { ctx.models.advancedOpen = !ctx.models.advancedOpen; return true }
+      if (ch === "s") { startModelById(ctx.models.selectedId); return true }
+      if (ch === "x") { stopActiveServer(false); return true }
+      if (ch === "X") { stopActiveServer(true); return true }
+      if (ch === "b") { cycleBind(); return true }
       if (ch === "c") {
         cycleCtx()
         notify(`Context window: ${ctx.userConfig.ctxOverride ?? "Preset default"}`)
@@ -829,114 +978,104 @@ export function createRadTuiApp(
       }
     }
 
-    if (ctx.screen === "chat") {
-      if (matchesShortcut(key, "ctrl+g")) {
-        ctx.userConfig.genUiEnabled = !ctx.userConfig.genUiEnabled
-        persistConfig()
-        notify(`Visual UI Cards: ${ctx.userConfig.genUiEnabled ? "ON" : "OFF"}`)
-        return true
-      }
-      if (matchesShortcut(key, "ctrl+x") && ctx.chat.streaming) {
-        ctx.chat.abortCtrl?.abort()
-        return true
-      }
+    if (activeTab === "chat") {
       if (!ctx.telemetry.apiReady && ctx.chat.messages.length === 0 && ch === "s") {
         startModelById("qwen38")
         return true
       }
     }
 
-    if (ctx.screen === "download") {
-      if (ctx.download.step === 1 && !ctx.download.inputActive) {
-        if (ch === "/" || ch === "i") {
-          ctx.download.inputActive = true
-          return true
-        }
-        if (ch === "1") {
-          void loadDynamicFeed(ctx.download, "radiance", () => hooks?.redraw?.())
-          return true
-        }
-        if (ch === "2") {
-          void loadDynamicFeed(ctx.download, "gguf", () => hooks?.redraw?.())
-          return true
-        }
-        if (ch === "3") {
-          void loadDynamicFeed(ctx.download, "trending", () => hooks?.redraw?.())
-          return true
-        }
-        if (ch === "r") {
+    if (activeTab === "hub") {
+      if (ch === "m" && !ctx.convert.filterActive && !ctx.convert.editingOutput && !ctx.download.inputActive) {
+        const nextMode = ctx.hub.mode === "convert" ? "hf" : "convert"
+        ctx.hub.mode = nextMode
+        if (nextMode === "hf" && !hooks?.headless && !ctx.download.feedLoaded && !ctx.download.searching) {
           void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
-          return true
         }
-      }
-      if (ctx.download.step === 2 && !ctx.download.running) {
-        if (ch === "a" && ctx.download.inspection?.needsConvert) {
-          ctx.download.autoConvert = !ctx.download.autoConvert
-          rebuildDownloadPlan(ctx.download, ctx.userConfig)
-          notify(`Auto-convert to .rad: ${ctx.download.autoConvert ? "ON" : "OFF"}`)
-          return true
-        }
-        if (ch === "r" && ctx.download.recipeChoices.length > 0) {
-          ctx.download.recipeIndex = (ctx.download.recipeIndex + 1) % ctx.download.recipeChoices.length
-          rebuildDownloadPlan(ctx.download, ctx.userConfig)
-          notify(`Recipe: ${ctx.download.plan?.recipeName}`)
-          return true
-        }
-        if (ch === "c") {
-          ctx.download.ctxIndex = (ctx.download.ctxIndex + 1) % ctx.download.ctxOptions.length
-          rebuildDownloadPlan(ctx.download, ctx.userConfig)
-          notify(`Context: ${Math.round((ctx.download.plan?.maxCtx ?? 65536) / 1024)}K`)
-          return true
-        }
-        if ((ch === "d" || key.name === "enter") && ctx.download.plan) {
-          startDownloadAndRefresh()
-          return true
-        }
-      }
-    }
-
-    if (ctx.screen === "convert") {
-      if (ctx.convert.step === 1 && !ctx.convert.filterActive) {
-        if (ch === "/") {
-          ctx.convert.filterActive = true
-          return true
-        }
-        if (ch === "u") {
-          ctx.convert.showIncompatible = !ctx.convert.showIncompatible
-          notify(ctx.convert.showIncompatible ? "Showing incompatible sources too" : "Hiding incompatible sources")
-          return true
-        }
-      }
-      if (ctx.convert.step === 2 && ch === "a") {
-        ctx.convert.showAllRecipes = !ctx.convert.showAllRecipes
+        notify(`Hub & Convert: ${nextMode === "convert" ? "Local Convert (.rad)" : "Hugging Face Hub"}`)
         return true
       }
-      if (ctx.convert.step === 3 && !ctx.convert.editingOutput) {
-        if (ch === "c") {
-          ctx.convert.ctxIndex = (ctx.convert.ctxIndex + 1) % ctx.convert.ctxOptions.length
-          if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
+
+      if (ctx.hub.mode === "hf") {
+        if (ctx.download.step === 1 && !ctx.download.inputActive) {
+          if (ch === "/" || ch === "i") { ctx.download.inputActive = true; return true }
+          if (ch === "f") {
+            const order = ["radiance", "gguf", "trending"] as const
+            const nextFeed = order[(order.indexOf(ctx.download.feedTab) + 1) % order.length]!
+            void loadDynamicFeed(ctx.download, nextFeed, () => hooks?.redraw?.())
+            return true
+          }
+          if (ch === "r") {
+            void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
+            return true
+          }
+        }
+        if (ctx.download.step === 2 && !ctx.download.running) {
+          if (ch === "a" && ctx.download.inspection?.needsConvert) {
+            ctx.download.autoConvert = !ctx.download.autoConvert
+            rebuildDownloadPlan(ctx.download, ctx.userConfig)
+            notify(`Auto-convert to .rad: ${ctx.download.autoConvert ? "ON" : "OFF"}`)
+            return true
+          }
+          if (ch === "r" && ctx.download.recipeChoices.length > 0) {
+            ctx.download.recipeIndex = (ctx.download.recipeIndex + 1) % ctx.download.recipeChoices.length
+            rebuildDownloadPlan(ctx.download, ctx.userConfig)
+            notify(`Recipe: ${ctx.download.plan?.recipeName}`)
+            return true
+          }
+          if (ch === "c") {
+            ctx.download.ctxIndex = (ctx.download.ctxIndex + 1) % ctx.download.ctxOptions.length
+            rebuildDownloadPlan(ctx.download, ctx.userConfig)
+            notify(`Context: ${Math.round((ctx.download.plan?.maxCtx ?? 65536) / 1024)}K`)
+            return true
+          }
+          if ((ch === "d" || key.name === "enter") && ctx.download.plan) {
+            startDownloadAndRefresh()
+            return true
+          }
+        }
+      }
+
+      if (ctx.hub.mode === "convert") {
+        if (ctx.convert.step === 1 && !ctx.convert.filterActive) {
+          if (ch === "/") { ctx.convert.filterActive = true; return true }
+          if (ch === "u") {
+            ctx.convert.showIncompatible = !ctx.convert.showIncompatible
+            notify(ctx.convert.showIncompatible ? "Showing incompatible sources too" : "Hiding incompatible sources")
+            return true
+          }
+        }
+        if (ctx.convert.step === 2 && ch === "a") {
+          ctx.convert.showAllRecipes = !ctx.convert.showAllRecipes
           return true
         }
-        if (ch === "o") {
-          ctx.convert.editingOutput = true
-          return true
-        }
-        if (key.name === "enter" && !ctx.convert.running) {
-          startConversion(
-            ctx.convert,
-            () => hooks?.redraw?.(),
-            (outRad) => {
-              refreshLibrary()
-              void triggerTelemetryRefresh()
-              notify(`Converted & added: ${outRad}`)
-            },
-          )
-          return true
+        if (ctx.convert.step === 3 && !ctx.convert.editingOutput) {
+          if (ch === "c") {
+            ctx.convert.ctxIndex = (ctx.convert.ctxIndex + 1) % ctx.convert.ctxOptions.length
+            if (!hooks?.headless) runConvertPreflight(ctx.convert, () => hooks?.redraw?.())
+            return true
+          }
+          if (ch === "o") {
+            ctx.convert.editingOutput = true
+            return true
+          }
+          if (key.name === "enter" && !ctx.convert.running) {
+            startConversion(
+              ctx.convert,
+              () => hooks?.redraw?.(),
+              (outRad) => {
+                refreshLibrary()
+                void triggerTelemetryRefresh()
+                notify(`Converted & added: ${outRad}`)
+              },
+            )
+            return true
+          }
         }
       }
     }
 
-    if (ctx.screen === "network") {
+    if (activeTab === "network") {
       if (ctx.network.subview === "access") {
         if (ch === "k") {
           const newKey = toggleRandomApiKey(ctx.userConfig)
@@ -945,29 +1084,30 @@ export function createRadTuiApp(
           return true
         }
         if (ch === "y") {
-          const { hermesCmd } = getRemoteCopyCommand(ctx.userConfig, ctx.telemetry)
-          frame.copy(hermesCmd)
-          notify("Copied remote OMH command to clipboard")
+          copyRemoteOmh()
           return true
         }
         if (ch === "v") {
           ctx.network.subview = "vallum"
           return true
         }
-        if (ch === "t" && !ctx.network.apiTestRunning) {
-          ctx.network.apiTestRunning = true
-          ctx.network.apiTestLine = "Testing /health, /v1/models & live reply..."
-          notify("Testing Radiance API...")
-          void testRadianceApi(ctx.userConfig, ctx.telemetry).then((res) => {
-            ctx.network.apiTestRunning = false
-            ctx.network.apiTestLine = res.ok
-              ? `PASS (${res.modelId}) · TTFT ${Math.round(res.ttftMs)}ms · ${res.tokPerSec.toFixed(1)} tok/s · "${res.replyPreview}"`
-              : `FAIL: ${res.error}`
-            notify(res.ok ? `API PASS · ${res.tokPerSec.toFixed(1)} tok/s` : `API FAIL: ${res.error}`)
-          })
+        if (ch === "t") {
+          runLiveApiTest()
           return true
         }
       } else if (ctx.network.subview === "vallum" && ctx.network.editingField === "none") {
+        if (ch === "v") {
+          void toggleVallumTunnelServer(ctx.network, ctx.userConfig, ctx.telemetry).then(() => {
+            void triggerTelemetryRefresh()
+            hooks?.redraw?.()
+          })
+          return true
+        }
+        if (ch === "p") {
+          ctx.network.vallumPeerInputOpen = true
+          ctx.network.vallumPeerInput = ""
+          return true
+        }
         if (ch === "m") {
           const vm = cycleVallumMode(ctx.userConfig)
           persistConfig()
@@ -989,13 +1129,13 @@ export function createRadTuiApp(
       }
     }
 
-    if (ctx.screen === "logs" && ch === "r") {
+    if (activeTab === "logs" && ch === "r") {
       refreshLogsState(ctx.logs)
       ctx.logs.scorecard = loadBenchScorecard()
       notify("Refreshed scorecard and logs")
       return true
     }
-    if (ctx.screen === "logs" && ch === "f") {
+    if (activeTab === "logs" && ch === "f") {
       const order = ["all", "errors", "requests"] as const
       ctx.logs.logFilter = order[(order.indexOf(ctx.logs.logFilter) + 1) % order.length]!
       notify(`Log filter: ${ctx.logs.logFilter}`)
@@ -1044,22 +1184,42 @@ async function runCli(): Promise<void> {
   })
   appRef = runApp({ ...opts, agent })
 
-  const refresh = async () => {
-    const snap = await pollTelemetry(
-      ctx.userConfig.port,
-      ctx.userConfig.apiKey,
-      ctx.userConfig.vallum.binPath,
-      ctx.userConfig.portlessName,
-    )
-    ctx.telemetry = snap
-    if (ctx.screen === "logs") refreshLogsState(ctx.logs)
+  let portlessCached = ""
+  const watcher = !process.env.RADTUI_NO_RADCORE && findRadcoreBin()
+    ? startRadcoreWatch(
+        {
+          port: ctx.userConfig.port,
+          intervalMs: 1200,
+          apiKey: ctx.userConfig.apiKey || process.env.RADIANCE_API_KEY || "",
+        },
+        (payload) => {
+          ctx.telemetry = radcorePayloadToTelemetry(payload, ctx.telemetry, portlessCached)
+          if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
+          appRef?.redraw()
+        },
+      )
+    : null
+
+  const refreshFallbackOrLogs = async () => {
+    portlessCached = await probePortlessUrl(ctx.userConfig.portlessName)
+    if (!watcher) {
+      const snap = await pollTelemetry(
+        ctx.userConfig.port,
+        ctx.userConfig.apiKey,
+        ctx.userConfig.vallum.binPath,
+        ctx.userConfig.portlessName,
+      )
+      ctx.telemetry = snap
+    }
+    if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
     appRef?.redraw()
   }
 
-  void refresh()
-  const timer = setInterval(() => void refresh(), 1500)
+  void refreshFallbackOrLogs()
+  const timer = setInterval(() => void refreshFallbackOrLogs(), watcher ? 5000 : 1500)
   await appRef.done()
   clearInterval(timer)
+  watcher?.stop()
 }
 
 const isMain = process.argv[1] && import.meta.url === `file://${process.argv[1]}`

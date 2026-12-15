@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path"
 import { promisify } from "node:util"
 import { type BindMode, discoverModelRoots, PATHS, type RadTuiUserConfig, type VallumSettings } from "./config.ts"
 import { checkHfCli } from "./hf.ts"
+import { findRadcoreBin, type RadcoreTelemetryPayload, runRadcoreTelemetry } from "./radcore.ts"
 
 const execFileAsync = promisify(execFile)
 
@@ -84,6 +85,19 @@ export interface TelemetrySnapshot {
   tailscalePeers: Array<{ name: string; ip: string; online: boolean; os: string }>
   lanIp: string
   vallumAvailable: boolean
+  gpuBusyPercent?: number | null
+  gpuTempC?: number | null
+  gpuPowerWatts?: number | null
+  decodeTpsHistory?: number[]
+  vramGiBHistory?: number[]
+  ufwEnabled?: boolean
+  tunnelRunning?: boolean
+  tunnelMode?: string
+  tunnelSuite?: string
+  tunnelPublicLine?: string
+  tunnelAuthorizedPeers?: number
+  tunnelListenAddr?: string
+  tunnelTargetAddr?: string
 }
 
 export interface PresetItem {
@@ -347,12 +361,78 @@ export function getLocalProbeHost(serverHost: string, fallback = "127.0.0.1"): s
   return serverHost
 }
 
+export function radcorePayloadToTelemetry(
+  payload: RadcoreTelemetryPayload,
+  prev: TelemetrySnapshot | null,
+  portlessUrl = "",
+): TelemetrySnapshot {
+  const fleet = payload.radiance.fleet ? parseFleetStatus(payload.radiance.fleet) : null
+  const liveStats = payload.radiance.stats ? parseRadianceStats(payload.radiance.stats) : null
+  const decodeSample = liveStats?.decodeTps ?? 0
+  const vramGiB = Number((payload.gpu.vram_used_bytes / 1024 ** 3).toFixed(2))
+  const prevDecode = prev?.decodeTpsHistory ?? []
+  const prevVram = prev?.vramGiBHistory ?? []
+  const decodeTpsHistory = [...prevDecode, Number(decodeSample.toFixed(1))].slice(-40)
+  const vramGiBHistory = [...prevVram, vramGiB].slice(-40)
+
+  return {
+    timestamp: payload.timestamp_ms || Date.now(),
+    vramUsedBytes: payload.gpu.vram_used_bytes,
+    vramTotalBytes: payload.gpu.vram_total_bytes || 17095983104,
+    vramRatio: payload.gpu.vram_ratio,
+    serverRunning: payload.radiance.server_running,
+    serverPid: payload.radiance.server_pid,
+    serverTarget: payload.radiance.server_target,
+    serverHost: payload.radiance.server_host || "127.0.0.1",
+    serverPort: payload.radiance.server_port,
+    healthOk: payload.radiance.health_ok,
+    authRequired: payload.radiance.auth_required,
+    apiReady: payload.radiance.api_ready,
+    loadedModelId: payload.radiance.loaded_model_id,
+    loadedMaxCtx: payload.radiance.loaded_max_ctx,
+    loadSeconds: payload.radiance.load_seconds,
+    liveStats,
+    fleet,
+    portlessUrl,
+    tailscaleOnline: payload.network.tailscale_online,
+    tailscaleIp: payload.network.tailscale_ip,
+    tailscaleHost: payload.network.tailscale_host,
+    tailscaleDnsName: payload.network.tailscale_dns_name,
+    tailscaleHttpsUrl: payload.network.tailscale_https_url,
+    tailscalePeers: payload.network.tailscale_peers ?? [],
+    lanIp: payload.network.lan_ip || "127.0.0.1",
+    vallumAvailable: Boolean(findRadcoreBin()) || Boolean(payload.tunnel?.public_line),
+    gpuBusyPercent: payload.gpu.gpu_busy_percent,
+    gpuTempC: payload.gpu.temp_c,
+    gpuPowerWatts: payload.gpu.power_watts,
+    decodeTpsHistory,
+    vramGiBHistory,
+    ufwEnabled: payload.network.ufw_enabled,
+    tunnelRunning: payload.tunnel.running,
+    tunnelMode: payload.tunnel.active_mode,
+    tunnelSuite: payload.tunnel.suite,
+    tunnelPublicLine: payload.tunnel.public_line,
+    tunnelAuthorizedPeers: payload.tunnel.authorized_peer_count,
+    tunnelListenAddr: payload.tunnel.listen_addr,
+    tunnelTargetAddr: payload.tunnel.target_addr,
+  }
+}
+
 export async function pollTelemetry(
   fallbackPort: number,
   apiKey = "",
   vallumBin = "vallum-demo",
   portlessName = "radiance",
 ): Promise<TelemetrySnapshot> {
+  if (!process.env.RADTUI_NO_RADCORE && findRadcoreBin()) {
+    const [rcPayload, portlessUrl] = await Promise.all([
+      runRadcoreTelemetry(fallbackPort, apiKey || process.env.RADIANCE_API_KEY || ""),
+      probePortlessUrl(portlessName),
+    ])
+    if (rcPayload) {
+      return radcorePayloadToTelemetry(rcPayload, null, portlessUrl)
+    }
+  }
   const sysfsVram = readGpuVramFromSysfs()
   const vramUsedBytes = sysfsVram?.used ?? 0
   const vramTotalBytes = sysfsVram?.total ?? 17095983104
@@ -2472,17 +2552,21 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
         : undefined,
   })
 
-  // 9. Vallum PQC (optional)
+  // 9. Vallum PQC (native in radcore via vallum-protocol + vallum-tokio)
+  const radcoreBin = findRadcoreBin()
+  const vallumReady = Boolean(radcoreBin) || tel.vallumAvailable
   checks.push({
     id: "vallum",
     category: "Vallum PQC Tunnel",
-    status: tel.vallumAvailable ? "pass" : "warn",
-    summary: tel.vallumAvailable
-      ? "vallum-demo installed and ready"
-      : "vallum-demo not installed yet (optional — Tailscale works directly today)",
-    fixHint: tel.vallumAvailable
+    status: vallumReady ? "pass" : "warn",
+    summary: radcoreBin
+      ? `Native radcore PQC tunnel ready (${tel.tunnelSuite || "0x0007 PostLatticeDecaf448Dual"}, ${tel.tunnelRunning ? `running on ${tel.tunnelListenAddr}` : "standby"}, ${tel.tunnelAuthorizedPeers ?? 0} peer(s))`
+      : tel.vallumAvailable
+        ? "vallum-demo installed and ready"
+        : "radcore binary not found — build radcore for native Vallum 0x0007 tunnel",
+    fixHint: vallumReady
       ? undefined
-      : "When ready: cargo install --git https://github.com/KidIkaros/vallum-protocol vallum-demo",
+      : `Build radcore: cargo build --release --manifest-path ${PATHS.appRoot}/radcore/Cargo.toml`,
   })
 
   // 9. Native compiler (clang for scriptc)

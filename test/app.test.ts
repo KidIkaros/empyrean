@@ -3,7 +3,10 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import { createTestApp } from "tui"
-import { formatGuideText, formatHelpText } from "../src/cli.ts"
+
+process.env.RADTUI_NO_RADCORE = "1"
+
+import { dispatchCliSubcommand, formatGuideText, formatHelpText } from "../src/cli.ts"
 import { DEFAULT_USER_CONFIG, PATHS } from "../src/config.ts"
 import { buildDownloadPlan, buildHfDownloadArgs, classifyRepoFiles } from "../src/hf.ts"
 import { createAppContext, createRadTuiApp } from "../src/index.ts"
@@ -80,10 +83,11 @@ test("buildConvertArgs and buildVallumBridgeCommand use clean non-placeholder pr
   assert.equal(vCmd, "vallum-demo offer --lan")
 })
 
-test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100x30 and 120x36", () => {
+test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work smoothly at 100x30 and 120x36", () => {
   const ctx = createAppContext()
   ctx.userConfig.bindMode = "lan"
   ctx.network.selectedChoice = "lan"
+  ctx.telemetry.lanIp = "192.0.2.20"
   ctx.telemetry.tailscaleOnline = true
   ctx.telemetry.tailscaleIp = "100.64.0.10"
   ctx.telemetry.tailscaleHost = "domain"
@@ -114,37 +118,30 @@ test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100
   })
   app.settle()
 
-  // 1. Calm Home screen
+  // 1. Lands directly on Tab [1] Models & Fleet (with Tabs bar + @json-render/tui GPU telemetry)
   let screen = app.screen().join("\n")
+  assert.equal(ctx.screen, "models")
   assert.ok(screen.includes("Radiance"))
-  assert.ok(screen.includes("What would you like to do?"))
-  assert.ok(screen.includes("Start an AI Model"))
-  assert.ok(!screen.includes("1 Launch  2 Chat+GenUI"))
-
-  // 2. Enter -> Models picker -> Advanced drawer -> Esc -> Esc back Home
-  app.press("enter")
-  app.settle()
-  screen = app.screen().join("\n")
+  assert.ok(screen.includes("[1] Models & Fleet"))
+  assert.ok(screen.includes("[2] Share & Tunnel"))
   assert.ok(screen.includes("Choose an AI Model"))
   assert.ok(screen.includes("Qwen 3.8 27B"))
-  assert.ok(!screen.includes("Placement"))
+  assert.ok(screen.includes("Live GPU Telemetry"))
+  assert.ok(!screen.includes("What would you like to do?"))
+
+  // Advanced drawer opens/closes cleanly on Models tab
   app.press("a")
   app.settle()
   assert.ok(app.screen().join("\n").includes("Advanced Launch Options"))
   app.press("escape")
   app.settle()
   assert.equal(ctx.models.advancedOpen, false)
-  app.press("escape")
-  app.settle()
-  assert.equal(ctx.screen, "home")
 
-  // 3. Home -> Down x3 -> Enter opens 3-step Convert Wizard (Step 1 -> Step 2 -> Step 3 -> Esc back)
-  app.press("down")
-  app.press("down")
-  app.press("down")
-  app.press("enter")
+  // 2. Press '4' -> Hub & Convert tab -> 3-step Convert Wizard -> [m] toggle to HF Hub
+  app.press("4")
   app.settle()
-  assert.equal(ctx.screen, "convert")
+  assert.equal(ctx.screen, "hub")
+  assert.equal(ctx.hub.mode, "convert")
   assert.ok(app.screen().join("\n").includes("Step 1 of 3"))
   app.press("enter")
   app.settle()
@@ -160,20 +157,23 @@ test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100
   app.press("escape")
   app.settle()
   assert.equal(ctx.convert.step, 1)
-  app.press("escape")
+  app.press("m")
   app.settle()
-  assert.equal(ctx.screen, "home")
+  assert.equal(ctx.hub.mode, "hf")
+  assert.ok(app.screen().join("\n").includes("Hugging Face Hub"))
+  app.press("m")
+  app.settle()
+  assert.equal(ctx.hub.mode, "convert")
 
-  // 4. Home (still on Convert index 3) -> Up x2 -> Enter opens Share / Network (stopped state-aware flow)
-  app.press("up")
-  app.press("up")
-  app.press("enter")
+  // 3. Press '2' -> Share & Tunnel tab (stopped state-aware flow + Vallum PQC)
+  app.press("2")
   app.settle()
   assert.equal(ctx.screen, "network")
   screen = app.screen().join("\n")
   assert.ok(screen.includes("Step 1 of 2"), `Expected Step 1 of 2 in:\n${screen}`)
+  assert.ok(screen.includes("Home LAN (Recommended)"), `Expected LAN option in:\n${screen}`)
+  assert.ok(screen.includes("Vallum PQC Tunnel (0x0007)"), `Expected Vallum option in:\n${screen}`)
   assert.ok(screen.includes("Not Serving Yet"), `Expected Not Serving Yet in:\n${screen}`)
-  assert.ok(!screen.includes("Run on Second Workstation"))
   assert.ok(!screen.includes("203.0.113.10"))
 
   // Vallum subview roundtrip via [v]
@@ -185,7 +185,8 @@ test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100
   app.settle()
   assert.equal(ctx.network.subview, "access")
 
-  // Selecting Tailscale Tailnet while stopped guides cleanly to Step 2 (Pick a Model to Serve)
+  // Selecting Tailscale Tailnet (index 2: lan -> down -> vallum -> down -> tailnet) guides to Models Step 2
+  app.press("down")
   app.press("down")
   app.press("enter")
   app.settle()
@@ -194,31 +195,35 @@ test("hub-and-spoke navigation works smoothly with arrows, Enter, and Esc at 100
   assert.equal(ctx.models.returnToNetworkAfterStart, true)
   const step2Screen = app.screen().join("\n")
   assert.ok(step2Screen.includes("Step 2 of 2: Pick a Model"), `Expected Step 2 title in:\n${step2Screen}`)
-  assert.ok(step2Screen.includes("Tailscale (100.64.0.10:8098)"), `Expected tailnet target in:\n${step2Screen}`)
+  assert.ok(step2Screen.includes("Tailscale (http://100.64.0.10:8098/v1)"), `Expected tailnet target in:\n${step2Screen}`)
 
-  app.press("escape")
-  app.settle()
-  assert.equal(ctx.screen, "home")
-  assert.equal(ctx.models.returnToNetworkAfterStart, false)
-
-  // 5. Home (still on Network index 1) -> Down x4 (Chat index 5) -> Enter -> Esc back Home
-  app.press("down")
-  app.press("down")
-  app.press("down")
-  app.press("down")
-  app.press("enter")
+  // 4. Press '3' -> Chat tab -> Alt+1 returns to Models
+  app.press("3")
   app.settle()
   assert.equal(ctx.screen, "chat")
   assert.ok(app.screen().join("\n").includes("No AI Model Running Yet"))
-  app.press("escape")
+  app.press("alt+1")
   app.settle()
-  assert.equal(ctx.screen, "home")
+  assert.equal(ctx.screen, "models")
+
+  // 5. Ctrl+K Command Palette filters and switches to Monitor & Logs tab
+  app.press("ctrl+k")
+  app.settle()
+  assert.equal(ctx.palette.open, true)
+  assert.ok(app.screen().join("\n").includes("Command Palette (Ctrl+K)"))
+  app.type("Monitor")
+  app.settle()
+  app.press("enter")
+  app.settle()
+  assert.equal(ctx.palette.open, false)
+  assert.equal(ctx.screen, "logs")
 
   // 6. Resize to 120x36 + Help Guide + Quit
   app.resize(120, 36)
   app.press("?")
   app.settle()
-  assert.ok(app.screen().join("\n").includes("You only need three keys anywhere in Radiance"))
+  const helpScreen = app.screen().join("\n")
+  assert.ok(helpScreen.includes("Radiance Keymap & Quick Guide"), `Expected keymap dialog in:\n${helpScreen}`)
   app.press("escape")
   app.settle()
   app.press("q")
@@ -326,22 +331,26 @@ test("Home shows live /stats, Share shows OpenAI/Anthropic/Dashboard URLs, Docto
     ...createRadTuiApp(ctx, { headless: true }),
   })
   app.settle()
-  const homeScreen = app.screen().join("\n")
-  assert.ok(homeScreen.includes("74.2 tok/s"))
-  assert.ok(homeScreen.includes("KV 25%"))
-  assert.ok(homeScreen.includes("Cache 85%"))
+  const modelsLiveScreen = app.screen().join("\n")
+  assert.ok(modelsLiveScreen.includes("Speed 74.2 tok/s"), `Expected live speed in:\n${modelsLiveScreen}`)
+
+  // Monitor tab displays KV %, prefix cache hit %, and Decode tok/s
+  app.press("5")
+  app.settle()
+  const logsLiveScreen = app.screen().join("\n")
+  assert.ok(logsLiveScreen.includes("KV 25%"))
+  assert.ok(logsLiveScreen.includes("Prefix 85%"))
+  assert.ok(logsLiveScreen.includes("Decode 74.2 tok/s"))
 
   ctx.userConfig.bindMode = "tailnet"
-  app.press("up")
-  app.press("up")
-  app.press("enter")
+  app.press("2")
   app.settle()
   assert.equal(ctx.screen, "network")
   const netScreen = app.screen().join("\n")
   assert.ok(netScreen.includes("Live & Reachable"), `Expected Live & Reachable in:\n${netScreen}`)
   assert.ok(netScreen.includes("/v1/messages"), `Expected /v1/messages in:\n${netScreen}`)
   assert.ok(netScreen.includes("--reasoning medium"), `Expected --reasoning medium in:\n${netScreen}`)
-  assert.ok(netScreen.includes("Test API"), `Expected Test API in:\n${netScreen}`)
+  assert.ok(netScreen.includes("API Self-Test"), `Expected API Self-Test in:\n${netScreen}`)
 
   const checks = await runDoctorChecks(ctx.userConfig, ctx.telemetry)
   assert.ok(checks.length >= 8)
@@ -480,7 +489,7 @@ test("HF repo classification, download args, auto-convert planning, and Download
   assert.equal(unkIns.format, "unknown")
   assert.equal(unkIns.needsConvert, false)
 
-  // 5. Render Download wizard Step 1 & Step 2 at 100x30 cleanly
+  // 5. Render Download wizard Step 1 & Step 2 at 100x30 cleanly in Hub tab
   const ctx = createAppContext()
   const app = createTestApp({
     columns: 100,
@@ -488,12 +497,12 @@ test("HF repo classification, download args, auto-convert planning, and Download
     ...createRadTuiApp(ctx, { headless: true }),
   })
   app.settle()
-  // Home -> Down x2 -> Download
-  app.press("down")
-  app.press("down")
-  app.press("enter")
+  app.press("4")
   app.settle()
-  assert.equal(ctx.screen, "download")
+  app.press("m")
+  app.settle()
+  assert.equal(ctx.screen, "hub")
+  assert.equal(ctx.hub.mode, "hf")
   const step1 = app.screen().join("\n")
   assert.ok(step1.includes("Step 1 of 3"), `Expected Step 1 in:\n${step1}`)
   assert.ok(step1.includes("StillDeadcode/minicpm5-2b-iq8r"), `Expected curated repo in:\n${step1}`)
@@ -621,17 +630,13 @@ test("parseRadianceStats detects stalls/evictions, generateSystemdUnit renders c
     ...createRadTuiApp(ctx, { headless: true }),
   })
   app.settle()
-  assert.ok(app.screen().join("\n").includes("⚠ Queue blocked: req #31 waiting 240s"))
 
-  // Navigate Home (default "models" at index 3 when running) -> Down x3 -> Logs & Scorecard (index 6)
-  app.press("down")
-  app.press("down")
-  app.press("down")
-  app.settle()
-  app.press("enter")
+  // Press '5' -> Monitor & Logs tab
+  app.press("5")
   app.settle()
   assert.equal(ctx.screen, "logs")
   const logsAll = app.screen().join("\n")
+  assert.ok(logsAll.includes("Live GPU & Decode History"), `Expected GPU history in:\n${logsAll}`)
   assert.ok(logsAll.includes("Live Queue & Stall Alert"))
   assert.ok(logsAll.includes("Ckpt Evict 115"))
   assert.ok(logsAll.includes("[Filter: All]"))
@@ -681,12 +686,6 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
     ...createRadTuiApp(ctx, { headless: true }),
   })
   app.settle()
-  const homeScreen = app.screen().join("\n")
-  assert.ok(homeScreen.includes("Pick / Switch Fleet Model"), `Expected Fleet picker in Home:\n${homeScreen}`)
-
-  // Home -> Enter opens Fleet Model Switcher (item 0 = Pick / Switch Fleet Model)
-  app.press("enter")
-  app.settle()
   assert.equal(ctx.screen, "models")
   const modelsScreen = app.screen().join("\n")
   assert.ok(modelsScreen.includes("Fleet Models"), `Expected Fleet Models title:\n${modelsScreen}`)
@@ -699,25 +698,24 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   app.settle()
   assert.equal(ctx.screen, "chat")
 
-  // Live HF feed rendering & help text parity (Esc Home -> Down x3 Download -> Enter)
+  // Live HF feed rendering & help text parity (Alt+4 Hub -> m switches to HF)
   ctx.download.feedLoaded = true
   ctx.download.feedTab = "gguf"
   ctx.download.feedItems = [
     { id: "org/example-gguf-model", likes: 42, downloads: 1200, isRadiance: false, tags: ["gguf"], formatHint: "gguf" },
   ]
-  app.press("escape")
+  app.press("alt+4")
   app.settle()
-  app.press("down")
-  app.press("down")
-  app.press("down")
-  app.press("enter")
+  app.press("m")
   app.settle()
-  assert.equal(ctx.screen, "download")
+  assert.equal(ctx.screen, "hub")
+  assert.equal(ctx.hub.mode, "hf")
   const dlScreen = app.screen().join("\n")
   assert.ok(dlScreen.includes("[GGUF · raw]"), `Expected [GGUF · raw] in:\n${dlScreen}`)
   assert.ok(dlScreen.includes("org/example-gguf-model"))
 
   assert.ok(formatHelpText().includes("radtui models"))
+  assert.ok(formatHelpText().includes("radtui tunnel"))
   assert.ok(formatHelpText().includes("radtui autotune"))
   assert.ok(formatGuideText().includes("radtui autotune"))
 })
@@ -810,13 +808,11 @@ test("LAN mode is not hijacked by Tailscale HTTPS, recipes parse $CALIB/--set fl
     ...createRadTuiApp(cCtx, { headless: true }),
   })
   app.settle()
-  // Go to Convert Step 1: default hides incompatible source, [u] shows it
-  app.press("down")
-  app.press("down")
-  app.press("down")
-  app.press("enter")
+  // Go to Hub -> Convert Step 1: default hides incompatible source, [u] shows it
+  app.press("4")
   app.settle()
-  assert.equal(cCtx.screen, "convert")
+  assert.equal(cCtx.screen, "hub")
+  assert.equal(cCtx.hub.mode, "convert")
   let convScreen = app.screen().join("\n")
   assert.ok(convScreen.includes("gemma-4-E4B-it"))
   assert.ok(!convScreen.includes("bad-unsupported.gguf"))
@@ -824,4 +820,14 @@ test("LAN mode is not hijacked by Tailscale HTTPS, recipes parse $CALIB/--set fl
   app.settle()
   convScreen = app.screen().join("\n")
   assert.ok(convScreen.includes("bad-unsupported.gguf"))
+})
+
+test("CLI help & subcommand dispatch support radtui tunnel", async () => {
+  const help = formatHelpText()
+  assert.ok(help.includes("radtui tunnel status"))
+  assert.ok(help.includes("radtui tunnel serve"))
+  assert.ok(help.includes("radtui tunnel connect"))
+  const helpRes = await dispatchCliSubcommand(["--help"], DEFAULT_USER_CONFIG)
+  assert.equal(helpRes.handled, true)
+  assert.equal(helpRes.exitCode, 0)
 })

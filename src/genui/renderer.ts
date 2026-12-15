@@ -7,6 +7,12 @@ import {
   resolveElementProps,
 } from "@json-render/core"
 import {
+  type ComponentRegistry,
+  createSession,
+  renderSession,
+  standardComponents,
+} from "@json-render/tui"
+import {
   drawBox,
   drawMeter,
   drawSparkline,
@@ -481,6 +487,28 @@ export function renderGenUiSpec(options: GenUiRenderOptions): GenUiRenderResult 
   }
   const usedRows = renderNode(spec, spec.root, frame, rect, store, actions, focusedButtonIndex)
   return { usedRows, actions }
+}
+
+/** Render a native @json-render/tui Spec inside any target Rect with tui@0.5 trapIds bridge. */
+export function renderJsonRenderTuiSpec(
+  frame: Frame,
+  rect: Rect,
+  spec: Spec,
+  customComponents?: ComponentRegistry,
+): void {
+  if (!spec?.root || !spec.elements?.[spec.root] || rect.columns <= 1 || rect.rows <= 0) {
+    return
+  }
+  const session = createSession({ spec })
+  const subFrame = Object.assign(Object.create(frame) as Frame & { traps?: string[] }, {
+    rect,
+    traps: frame.trapIds ?? [],
+  })
+  renderSession(
+    subFrame,
+    session,
+    customComponents ? { ...standardComponents, ...customComponents } : standardComponents,
+  )
 }
 
 /** Stream adapter pairing @json-render/core's MixedStreamParser with Spec assembly. */

@@ -4,6 +4,7 @@ import { createStateStore, type Spec } from "@json-render/core"
 import { drawBox, type Frame, Input, Listbox, type Rect, ScrollArea, split, text, truncate } from "tui"
 import { PATHS } from "../config.ts"
 import { renderGenUiSpec } from "../genui/renderer.ts"
+import { findRadcoreBin, runRadcorePreflight } from "../radcore.ts"
 import {
   buildConvertArgs,
   type ConvertSource,
@@ -115,14 +116,35 @@ export function runConvertPreflight(st: ConvertState, onRedraw: () => void): voi
   st.planResult = null
   onRedraw()
 
-  void runRadConvertPlanCheck({
-    sourcePath: src.path,
-    outputPath: st.outputPath,
-    recipePath: recipe?.path ?? "",
-    maxCtx,
-    setFlags: recipe?.requiredSetFlags,
-    quantFlags: getEffectiveQuantFlags(src, recipe?.name ?? "(pack-as-is)"),
-  }).then((res) => {
+  const preflightPromise =
+    !process.env.RADTUI_NO_RADCORE && findRadcoreBin()
+      ? runRadcorePreflight({
+          sourcePath: src.path,
+          recipePath: recipe?.path ?? "",
+          maxCtx,
+          setFlags: recipe?.requiredSetFlags,
+          quantFlags: getEffectiveQuantFlags(src, recipe?.name ?? "(pack-as-is)"),
+        }).then(async (rcRes) => {
+          if (rcRes) return { ok: rcRes.ok, summary: rcRes.summary, error: rcRes.error }
+          return runRadConvertPlanCheck({
+            sourcePath: src.path,
+            outputPath: st.outputPath,
+            recipePath: recipe?.path ?? "",
+            maxCtx,
+            setFlags: recipe?.requiredSetFlags,
+            quantFlags: getEffectiveQuantFlags(src, recipe?.name ?? "(pack-as-is)"),
+          })
+        })
+      : runRadConvertPlanCheck({
+          sourcePath: src.path,
+          outputPath: st.outputPath,
+          recipePath: recipe?.path ?? "",
+          maxCtx,
+          setFlags: recipe?.requiredSetFlags,
+          quantFlags: getEffectiveQuantFlags(src, recipe?.name ?? "(pack-as-is)"),
+        })
+
+  void preflightPromise.then((res) => {
     const curRecipe = st.recipes.find((r) => r.name === st.selectedRecipeName)
     const curKey = `${st.selectedSourceId}|${curRecipe?.name ?? ""}|${st.ctxOptions[st.ctxIndex] ?? 65536}`
     if (curKey !== snapKey) return

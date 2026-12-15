@@ -1,9 +1,10 @@
 import { type ChildProcess, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { createStateStore, type Spec } from "@json-render/core"
-import { drawBox, type Frame, Input, Listbox, type Rect, ScrollArea, split, text, truncate } from "tui"
+import { Dialog, drawBox, type Frame, Input, Listbox, type Rect, ScrollArea, split, text, truncate } from "tui"
 import { type BindMode, type RadTuiUserConfig, type VallumMode } from "../config.ts"
 import { renderGenUiSpec } from "../genui/renderer.ts"
+import { allowVallumPeerPin, findRadcoreBin, startVallumTunnelServer, stopVallumTunnelDaemon } from "../radcore.ts"
 import { buildEndpointInfo, buildVallumBridgeCommand, deriveLanSubnet, type TelemetrySnapshot } from "../system.ts"
 
 export interface NetworkState {
@@ -17,6 +18,8 @@ export interface NetworkState {
   apiTestLine: string
   apiTestRunning: boolean
   rebindMessage: string
+  vallumPeerInputOpen: boolean
+  vallumPeerInput: string
 }
 
 export function createInitialNetworkState(bindMode: BindMode): NetworkState {
@@ -31,6 +34,47 @@ export function createInitialNetworkState(bindMode: BindMode): NetworkState {
     apiTestLine: "",
     apiTestRunning: false,
     rebindMessage: "",
+    vallumPeerInputOpen: false,
+    vallumPeerInput: "",
+  }
+}
+
+export async function toggleVallumTunnelServer(
+  st: NetworkState,
+  cfg: RadTuiUserConfig,
+  tel: TelemetrySnapshot,
+): Promise<void> {
+  if (!findRadcoreBin()) {
+    st.notice = "Native radcore binary not built yet — run cargo build --release in radcore/."
+    return
+  }
+  if (tel.tunnelRunning) {
+    const res = await stopVallumTunnelDaemon()
+    st.notice = res.message
+    st.vallumLogs.push(res.message)
+    return
+  }
+  const targetPort = tel.serverPort || cfg.port || 8098
+  const res = startVallumTunnelServer({
+    listenAddr: "0.0.0.0:9443",
+    targetAddr: `127.0.0.1:${targetPort}`,
+  })
+  st.notice = res.message
+  st.vallumLogs.push(res.message)
+}
+
+export async function submitVallumPeerPin(st: NetworkState): Promise<void> {
+  const pin = st.vallumPeerInput.trim()
+  if (!pin) {
+    st.notice = "Enter a valid vallum1:0007:... peer public pin first."
+    return
+  }
+  const res = await allowVallumPeerPin(pin)
+  st.notice = res.message
+  st.vallumLogs.push(res.message)
+  if (res.ok) {
+    st.vallumPeerInput = ""
+    st.vallumPeerInputOpen = false
   }
 }
 
@@ -155,13 +199,14 @@ export function renderNetworkView(
   onConfigDirty: () => void,
 ): void {
   if (st.subview === "vallum") {
+    const hasNativeRadcore = Boolean(findRadcoreBin()) || Boolean(tel.tunnelPublicLine)
     const showLog = st.vallumLogs.length > 0
-    const [topRect, cmdRect, logRect] = split(rect, "rows", [10, 7, -1], 1)
+    const [topRect, cmdRect, logRect] = split(rect, "rows", [10, 8, -1], 1)
 
     if (topRect) {
       const inner = drawBox(frame.cells, topRect, {
         border: "rounded",
-        title: " Vallum Post-Quantum Tunnel (KidIkaros/vallum-protocol) ",
+        title: " Vallum Post-Quantum Tunnel (KidIkaros/vallum-protocol · 0x0007) ",
         style: frame.styles.style(frame.theme.info),
         titleStyle: frame.styles.style({ ...frame.theme.info, bold: true }),
       })
@@ -172,82 +217,73 @@ export function renderNetworkView(
         inner.x + 1,
         y++,
         truncate(
-          tel.vallumAvailable
-            ? "vallum-demo: Installed and ready"
-            : "vallum-demo: Not installed yet (optional — Tailscale works directly today)",
+          hasNativeRadcore
+            ? `Native radcore PQC: ${tel.tunnelRunning ? `● RUNNING (${tel.tunnelListenAddr} -> ${tel.tunnelTargetAddr})` : "○ STANDBY (press [v] to start server)"}`
+            : tel.vallumAvailable
+              ? "vallum-demo: Installed and ready"
+              : "vallum-protocol native tunnel offline (build radcore)",
           w,
         ),
-        tel.vallumAvailable ? frame.theme.success : frame.theme.warning,
+        tel.tunnelRunning ? frame.theme.success : hasNativeRadcore ? frame.theme.primary : frame.theme.warning,
       )
-      text(frame, inner.x + 1, y++, truncate(`Crypto Suite: ${cfg.vallum.suite}`, w), frame.theme.muted)
-      text(frame, inner.x + 1, y++, truncate(`[m] Pairing Mode: ${cfg.vallum.mode}`, w), frame.theme.primary)
-
-      text(frame, inner.x + 1, y, "Rendezvous Server:", st.editingField === "rendezvous" ? frame.theme.primary : frame.theme.muted)
-      if (st.editingField === "rendezvous") {
-        Input.Root(
-          frame,
-          {
-            id: "vallum-rendezvous-input",
-            label: "Rendezvous",
-            value: cfg.vallum.rendezvousAddr,
-            placeholder: "e.g. my-server:39199 (blank for --lan)",
-            onValueChange: (val) => {
-              cfg.vallum.rendezvousAddr = val
-              onConfigDirty()
-            },
-            onSubmit: () => (st.editingField = "none"),
-          },
-          (root) => Input.Field(root, { x: inner.x + 20, y, columns: Math.max(10, w - 20), rows: 1 }),
-        )
-      } else {
-        text(frame, inner.x + 20, y, truncate(cfg.vallum.rendezvousAddr || "(not needed in --lan mode)  [e] edit", w - 20), frame.theme.selected)
-      }
-      y++
-
-      text(frame, inner.x + 1, y, "3-Word Phrase:", st.editingField === "phrase" ? frame.theme.primary : frame.theme.muted)
-      if (st.editingField === "phrase") {
-        Input.Root(
-          frame,
-          {
-            id: "vallum-phrase-input",
-            label: "Phrase",
-            value: cfg.vallum.phrase,
-            placeholder: "e.g. 71-globe-atlas",
-            onValueChange: (val) => {
-              cfg.vallum.phrase = val
-              onConfigDirty()
-            },
-            onSubmit: () => (st.editingField = "none"),
-          },
-          (root) => Input.Field(root, { x: inner.x + 16, y, columns: Math.max(10, w - 16), rows: 1 }),
-        )
-      } else {
-        text(frame, inner.x + 16, y, truncate(cfg.vallum.phrase || "(generated automatically on offer)  [w] edit", w - 16), frame.theme.selected)
-      }
-      y++
+      text(
+        frame,
+        inner.x + 1,
+        y++,
+        truncate(`Crypto Suite: ${tel.tunnelSuite || cfg.vallum.suite} (decaf448 + sntrup761 + HQC-128)`, w),
+        frame.theme.muted,
+      )
+      text(
+        frame,
+        inner.x + 1,
+        y++,
+        truncate(`This Node Pin: ${tel.tunnelPublicLine || "(run 'radcore tunnel status' to initialize)"}`, w),
+        frame.theme.info,
+      )
+      text(
+        frame,
+        inner.x + 1,
+        y++,
+        truncate(`Authorized Peers: ${tel.tunnelAuthorizedPeers ?? 0} allowed ([p] add remote peer pin)`, w),
+        frame.theme.selected,
+      )
+      text(
+        frame,
+        inner.x + 1,
+        y++,
+        truncate(`[m] Mode: ${cfg.vallum.mode}   [e] Rendezvous: ${cfg.vallum.rendezvousAddr || "direct"}`, w),
+        frame.theme.muted,
+      )
       if (y < inner.y + inner.rows) {
         text(
           frame,
           inner.x + 1,
           y,
-          truncate(st.notice || "[m] Change mode   [r] Launch vallum-demo   [Esc] Back to Sharing", w),
+          truncate(
+            st.notice || "[v] Start/Stop PQC Server   [p] Add Peer Pin   [Esc] Back to Share & Tunnel",
+            w,
+          ),
           st.notice ? frame.theme.warning : frame.theme.info,
         )
       }
     }
 
     if (cmdRect) {
-      const cmd = buildVallumBridgeCommand(cfg.vallum, cfg.port, tel.tailscaleIp)
+      const hostIp = tel.tailscaleIp || tel.lanIp || "YOUR_SERVER_IP"
+      const localPort = tel.serverPort || cfg.port || 8098
+      const nativeConnectCmd = `radcore tunnel connect ${hostIp}:9443 --peer "${tel.tunnelPublicLine || "<HOST_VALLUM_PIN>"}" --listen 127.0.0.1:${localPort}`
+      const omhViaTunnelCmd = `hermes chat --provider custom --base-url http://127.0.0.1:${localPort}/v1 --api-key ${cfg.apiKey || "local"} -m qwen3.8-27b-it-i8-dflash`
+      const fallbackCmd = buildVallumBridgeCommand(cfg.vallum, cfg.port, tel.tailscaleIp)
       const spec: Spec = {
         root: "v-cmd",
         elements: {
           "v-cmd": {
             type: "CodeBlock",
             props: {
-              title: "Command to Run",
-              code: tel.vallumAvailable
-                ? cmd
-                : `${cmd}\n\n# Install vallum-demo if needed:\ncargo install --git https://github.com/KidIkaros/vallum-protocol vallum-demo`,
+              title: "Second Workstation Command (End-to-End Post-Quantum Encrypted)",
+              code: hasNativeRadcore
+                ? `# 1. On remote workstation:\n${nativeConnectCmd}\n# 2. Point OMH at localhost:\n${omhViaTunnelCmd}`
+                : fallbackCmd,
             },
           },
         },
@@ -267,36 +303,87 @@ export function renderNetworkView(
         (area) => ScrollArea.Viewport(area, { ...inner, x: inner.x + 1, columns: Math.max(1, inner.columns - 2) }),
       )
     }
+
+    if (st.vallumPeerInputOpen) {
+      Dialog.Root(
+        frame,
+        {
+          id: "vallum-peer-pin-dialog",
+          title: " Authorize Remote Vallum Peer Pin ",
+          open: st.vallumPeerInputOpen,
+          onOpenChange: (open) => (st.vallumPeerInputOpen = open),
+          keys: (key) => {
+            if (key.name === "escape") {
+              st.vallumPeerInputOpen = false
+              return true
+            }
+            return false
+          },
+        },
+        (dlg) =>
+          Dialog.Content(
+            dlg,
+            {
+              x: Math.max(3, Math.floor((frame.rect.columns - 66) / 2)),
+              y: Math.max(3, Math.floor((frame.rect.rows - 8) / 2)),
+              columns: Math.min(66, frame.rect.columns - 6),
+              rows: 8,
+            },
+            (part) => {
+              const pr = part.rect
+              text(frame, pr.x + 1, pr.y, "Paste peer pin (vallum1:0007:...):", frame.theme.info)
+              Input.Root(
+                frame,
+                {
+                  id: "vallum-peer-pin-input",
+                  label: "Peer Pin",
+                  value: st.vallumPeerInput,
+                  placeholder: "vallum1:0007:<hex>",
+                  onValueChange: (val) => (st.vallumPeerInput = val),
+                  onSubmit: () => {
+                    void submitVallumPeerPin(st)
+                  },
+                },
+                (root) => Input.Field(root, { x: pr.x + 1, y: pr.y + 1, columns: Math.max(12, pr.columns - 2), rows: 1 }),
+              )
+              text(frame, pr.x + 1, pr.y + 3, "Enter = Allow Peer · Esc = Cancel", frame.theme.muted)
+            },
+          ),
+      )
+    }
     return
   }
 
-  // Primary "Share with Another Computer" view
-  const [listRect, detailsRect] = split(rect, "rows", [6, -1], 1)
+  // Primary "Share & Tunnel" view
+  const [listRect, detailsRect] = split(rect, "rows", [7, -1], 1)
   if (!listRect || !detailsRect) return
 
+  const hasNativeTunnel = Boolean(findRadcoreBin()) || Boolean(tel.tunnelPublicLine)
   const choices = [
     {
       value: "lan",
-      label: `Home Network (LAN)${cfg.bindMode === "lan" ? "  (Active)" : ""}  — http://${tel.lanIp}:${cfg.port}/v1`,
+      label: `• Home LAN (Recommended)${cfg.bindMode === "lan" ? "  (Active)" : ""}  — http://${tel.lanIp}:${cfg.port}/v1`,
+    },
+    {
+      value: "vallum",
+      label: `• Vallum PQC Tunnel (0x0007)  — ${
+        tel.tunnelRunning
+          ? `Running (${tel.tunnelListenAddr})`
+          : hasNativeTunnel
+            ? "Ready (decaf448 + sntrup761 + HQC-128)"
+            : "Install radcore"
+      }`,
     },
     {
       value: "tailnet",
-      label: `Tailscale Tailnet${cfg.bindMode === "tailnet" ? "  (Active)" : ""}  — ${
+      label: `• Tailscale Tailnet${cfg.bindMode === "tailnet" ? "  (Active)" : ""}  — ${
         tel.tailscaleOnline ? `http://${tel.tailscaleIp}:${cfg.port}/v1` : "Tailscale offline"
       }`,
     },
     {
       value: "localhost",
-      label: `This Computer Only${cfg.bindMode === "localhost" ? "  (Active)" : ""}  — Private (127.0.0.1:${cfg.port})`,
+      label: `• This Computer Only${cfg.bindMode === "localhost" ? "  (Active)" : ""}  — Private (127.0.0.1:${cfg.port})`,
     },
-    ...(tel.vallumAvailable
-      ? [
-          {
-            value: "vallum",
-            label: "Vallum Post-Quantum Tunnel...  — Peer-to-peer pairing (KidIkaros/vallum-protocol)",
-          },
-        ]
-      : []),
   ]
 
   const listTitle = tel.serverRunning
@@ -399,7 +486,7 @@ export function renderNetworkView(
     return
   }
 
-  const localhostOnly = tel.serverHost === "127.0.0.1" && !httpsTailnetBaseUrl
+  const localhostOnly = tel.serverHost === "127.0.0.1" && (!httpsTailnetBaseUrl || cfg.bindMode !== "tailnet")
   const panelTitle = localhostOnly
     ? "Running Locally Only (127.0.0.1) — Select Tailscale or LAN Above to Share"
     : isRemoteReachable

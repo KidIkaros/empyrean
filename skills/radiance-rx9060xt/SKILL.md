@@ -1,0 +1,70 @@
+---
+name: radiance-rx9060xt
+description: Control Radiance inference on AMD Radeon RX 9060 XT (16 GB VRAM), manage multi-model Fleet mode, expose LAN or post-quantum Vallum 0x0007 tunnels, convert checkpoints to .rad, and connect oh-my-hermes (omh).
+---
+
+# Radiance RX 9060 XT Control (`radtui` + `radcore`)
+
+Use `radtui` (TypeScript/`vercel-labs/tui` + `@json-render/tui` UI) backed by `radcore` (native Rust telemetry, drive scanner, preflight, and post-quantum `vallum-protocol` `0x0007` tunnel) to operate Radiance reliably on 16 GB AMD RDNA4 GPUs.
+
+## Quick Verification
+
+```bash
+radtui status --json      # Server state, VRAM, GPU load/temp/power, LAN & Vallum PQC status
+radtui models --json      # Scan local disks & attached SSDs for .rad and convertible HF/GGUF models
+radtui tunnel status      # Show Vallum 0x0007 identity pin (decaf448 + sntrup761 + HQC-128) & peers
+radtui doctor             # Validate radcore, drives, VRAM/ports, UFW, Tailscale, Vallum PQC, OMH
+```
+
+## Serving Models & Fleet Mode
+
+1. **Start recommended daily driver (`qwen38` — Qwen 3.8 27B + DFlash2, 64K ctx):**
+   ```bash
+   radtui start qwen38 --lan
+   ```
+2. **Always-on Multi-Model Fleet (`fleet.yaml` hot-reload):**
+   ```bash
+   radtui start fleet --localhost
+   radtui fleet warm qwen38
+   radtui fleet unload qwen38
+   ```
+3. **Auto-tune a discovered `.rad` container into `fleet.yaml`:**
+   ```bash
+   radtui autotune /path/to/model.rad --apply
+   ```
+
+## Second Workstation Sharing
+
+### Home LAN (Lowest Latency)
+```bash
+radtui start qwen38 --lan
+sudo ufw allow from 192.168.1.0/24 to any port 8098 proto tcp
+radtui url
+```
+Always configure remote clients (including `omh`) with `http://<LAN_IP>:8098/v1` — never `0.0.0.0`.
+
+### Vallum Post-Quantum Encrypted Tunnel (`0x0007`)
+Native Rust reverse-proxy tunnel (`decaf448 + sntrup761 + HQC-128`) embedded in `radcore`:
+
+```bash
+# On host: inspect identity pin and start encrypted tunnel
+radtui tunnel status
+radtui tunnel allow "<CLIENT_PUBLIC_PIN>"
+radtui tunnel serve --listen 0.0.0.0:9443 --target 127.0.0.1:8098 --daemon
+
+# On second workstation: forward local port -> remote host over Vallum PQC
+radtui tunnel connect <HOST_IP>:9443 --peer "<HOST_PUBLIC_PIN>" --listen 127.0.0.1:8098
+```
+
+## Hugging Face Hub & `.rad` Conversion
+
+- `radtui search "qwen4"` — inspect Hugging Face repos tagged `[RAD]` vs `[AUTO-CONVERT]`.
+- `radtui download org/repo --dry-run` — preview format detection, recipe selection, and `rad-convert --plan-only` output.
+- Press `[m]` in Tab `[4] Hub & Convert` to switch between Local Convert and Hugging Face Hub; press `[u]` to reveal incompatible sources and exact `rad-convert` reasons.
+
+## `oh-my-hermes` (`omh`) Integration
+
+```bash
+radtui omh qwen38                  # Start server, run OMH with --reasoning medium, stop on exit
+radtui omh-snippet                 # Generate OpenAI-compatible config.yaml snippets (no secrets in YAML)
+```

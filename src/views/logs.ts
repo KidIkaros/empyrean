@@ -1,5 +1,5 @@
 import { createStateStore, type Spec } from "@json-render/core"
-import { drawBox, type Frame, type Rect, ScrollArea, split, text, truncate } from "tui"
+import { drawBox, drawMeter, drawSparkline, type Frame, type Rect, ScrollArea, split, Table, text, truncate } from "tui"
 import { renderGenUiSpec } from "../genui/renderer.ts"
 import { type BenchContender, readLogTail, type TelemetrySnapshot } from "../system.ts"
 
@@ -45,53 +45,117 @@ export function renderLogsBenchView(
   st: LogsBenchState,
   tel?: TelemetrySnapshot,
 ): void {
+  const showTelBar = rect.rows >= 22
   const hasLiveQueue = Boolean(tel?.apiReady && tel.liveStats)
-  const scoreH = Math.max(9, Math.min(12, Math.floor(rect.rows * 0.38)))
-  const [scoreRect, queueRect, logRect] = split(
+  const scoreH = Math.max(8, Math.min(11, Math.floor(rect.rows * 0.34)))
+  const [telRect, scoreRect, queueRect, logRect] = split(
     rect,
     "rows",
-    hasLiveQueue ? [scoreH, 4, -1] : [scoreH, 0, -1],
+    [showTelBar ? 4 : 0, scoreH, hasLiveQueue ? 4 : 0, -1],
     1,
   )
   if (!scoreRect || !logRect) return
 
-  const rows = st.scorecard.map((c) => [
-    FRIENDLY_CONTENDER_NAMES[c.label] ?? c.label,
-    c.score,
-    c.loadS,
-    c.coldTtft,
-    c.decodeRange,
-  ])
-
-  const spec: Spec = {
-    root: "score-panel",
-    elements: {
-      "score-panel": {
-        type: "Panel",
-        props: {
-          title: "RX 9060 XT Speed Scorecard (64K Context, Hermes OMH Tasks)",
-          tone: "primary",
-        },
-        children: rows.length > 0 ? ["score-table"] : ["score-empty"],
-      },
-      "score-table": {
-        type: "TableView",
-        props: {
-          columns: ["Model", "Hermes", "Load Time", "29K Prompt", "Speed"],
-          rows: rows.slice(0, 7),
-        },
-      },
-      "score-empty": {
-        type: "AlertBanner",
-        props: {
-          title: "Scorecard",
-          message: "No benchmark summary found yet.",
-          severity: "info",
-        },
-      },
-    },
+  if (showTelBar && telRect) {
+    const tInner = drawBox(frame.cells, telRect, {
+      border: "rounded",
+      title: " Live GPU & Decode History ",
+      style: frame.styles.style(frame.theme.info),
+      titleStyle: frame.styles.style({ ...frame.theme.info, bold: true }),
+    })
+    const usedGB = (tel?.vramUsedBytes ?? 0) / 1024 ** 3
+    const totalGB = (tel?.vramTotalBytes ?? 17095983104) / 1024 ** 3
+    const busy = tel?.gpuBusyPercent !== undefined && tel.gpuBusyPercent !== null ? `${tel.gpuBusyPercent}%` : "--"
+    const temp = tel?.gpuTempC !== undefined && tel.gpuTempC !== null ? `${tel.gpuTempC.toFixed(0)}C` : "--"
+    const pwr = tel?.gpuPowerWatts !== undefined && tel.gpuPowerWatts !== null ? `${tel.gpuPowerWatts.toFixed(0)}W` : "--"
+    const labelStr = `VRAM ${usedGB.toFixed(2)}/${totalGB.toFixed(1)} GB · GPU ${busy} · ${temp} · ${pwr}`
+    const [leftMetric, rightSpark] = split(
+      { ...tInner, x: tInner.x + 1, columns: Math.max(10, tInner.columns - 2) },
+      "columns",
+      [-1, Math.max(18, Math.floor(tInner.columns * 0.35))],
+      2,
+    )
+    if (leftMetric) {
+      text(frame, leftMetric.x, leftMetric.y, truncate(labelStr, leftMetric.columns), frame.theme.selected)
+      if (leftMetric.rows >= 2) {
+        drawMeter(frame, { x: leftMetric.x, y: leftMetric.y + 1, columns: leftMetric.columns, rows: 1 }, tel?.vramRatio ?? 0, {
+          style: (tel?.vramRatio ?? 0) > 0.9 ? frame.theme.destructive : frame.theme.primary,
+        })
+      }
+    }
+    if (rightSpark && rightSpark.columns >= 6) {
+      const hist = tel?.decodeTpsHistory?.some((v) => v > 0)
+        ? tel.decodeTpsHistory!
+        : tel?.vramGiBHistory?.length
+          ? tel.vramGiBHistory
+          : [Number(usedGB.toFixed(2))]
+      text(
+        frame,
+        rightSpark.x,
+        rightSpark.y,
+        truncate(tel?.decodeTpsHistory?.some((v) => v > 0) ? "Decode tok/s trend" : "VRAM GB trend", rightSpark.columns),
+        frame.theme.muted,
+      )
+      if (rightSpark.rows >= 2) {
+        drawSparkline(frame, { x: rightSpark.x, y: rightSpark.y + 1, columns: rightSpark.columns, rows: 1 }, hist, {
+          style: tel?.decodeTpsHistory?.some((v) => v > 0) ? frame.theme.success : frame.theme.info,
+        })
+      }
+    }
   }
-  renderGenUiSpec({ spec, store: createStateStore({}), frame, rect: scoreRect })
+
+  const rows = st.scorecard.map((c, idx) => ({
+    value: c.label || `row-${idx}`,
+    cells: [
+      FRIENDLY_CONTENDER_NAMES[c.label] ?? c.label,
+      c.score,
+      c.loadS,
+      c.coldTtft,
+      c.decodeRange,
+    ],
+  }))
+
+  const sInner = drawBox(frame.cells, scoreRect, {
+    border: "rounded",
+    title: " RX 9060 XT Speed Scorecard (64K Context, Hermes OMH Tasks) ",
+    style: frame.styles.style(frame.theme.border),
+    titleStyle: frame.styles.style({ ...frame.theme.primary, bold: true }),
+  })
+  if (rows.length > 0) {
+    const tw = Math.max(20, sInner.columns - 2)
+    Table.Root(
+      frame,
+      {
+        id: "scorecard-table",
+        label: "RX 9060 XT Speed Scorecard",
+        focusable: false,
+        columns: [
+          { label: "Model", width: Math.max(18, Math.floor(tw * 0.34)), align: "left" },
+          { label: "Hermes", width: 8, align: "right" },
+          { label: "Load", width: 8, align: "right" },
+          { label: "29K Prompt", width: 12, align: "right" },
+          { label: "Speed", align: "right" },
+        ],
+        rows: rows.slice(0, 7),
+      },
+      (root) => Table.Content(root, { ...sInner, x: sInner.x + 1, columns: tw }),
+    )
+  } else {
+    renderGenUiSpec({
+      spec: {
+        root: "score-empty",
+        elements: {
+          "score-empty": {
+            type: "AlertBanner",
+            props: { title: "Scorecard", message: "No benchmark summary found yet.", severity: "info" },
+          },
+        },
+      },
+      store: createStateStore({}),
+      frame,
+      rect: sInner,
+    })
+  }
 
   if (hasLiveQueue && queueRect && tel?.liveStats) {
     const s = tel.liveStats
