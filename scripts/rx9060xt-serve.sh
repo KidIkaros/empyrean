@@ -489,6 +489,14 @@ cmd_start() {
     exit 1
   fi
 
+  # rotate the previous run's log before overwriting it: a crash's evidence must
+  # survive the restart, and the live log is otherwise unbounded within a run.
+  # keeps one generation back — enough for postmortem without a disk leak.
+  if [[ -f "$LOG_FILE" ]]; then
+    rm -f "${LOG_FILE}.1"
+    mv "$LOG_FILE" "${LOG_FILE}.1"
+  fi
+
   local api_key_set=0
   if [[ -n "$api_key" ]]; then
     api_key_set=1
@@ -569,7 +577,14 @@ cmd_reload() {
   esac
   if [[ -n "$base_yaml" && -f "$base_yaml" ]]; then
     render_preset_yaml "$base_yaml" "$RUNTIME_YAML" "$host" "$port" "" "" "${RADIANCE_API_KEY:-}"
-    RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check >/dev/null
+    # a broken edit must never reach the live server — validate before pushing,
+    # and surface the real error instead of swallowing it
+    local check_out
+    if ! check_out="$(RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check 2>&1)"; then
+      echo "Config check failed — reload aborted, server still runs the previous config:" >&2
+      echo "$check_out" | tail -15 >&2
+      exit 1
+    fi
   fi
   local probe_host="$host"
   [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]] && probe_host="127.0.0.1"
