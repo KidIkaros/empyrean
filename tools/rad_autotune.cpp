@@ -122,6 +122,8 @@ struct ContainerProfile {
     int64_t full_attn_layers = 0;
     bool has_reasoning_effort = false;
     bool high_reasoning_explicit = false;
+    bool has_qsa_or_mla = false;
+    bool cpu_tail_eligible = false;
 };
 
 struct TunedPlan {
@@ -137,10 +139,17 @@ struct TunedPlan {
     int checkpoint_slots = 0;
     std::string checkpoint_dtype;
     bool checkpoint_draft_window = false;
+    bool kv_streaming = false;
+    int64_t kv_resident = 0;
+    int64_t kv_host_tokens = 0;
+    std::string prefix_cache_save;
+    bool recommend_cpu_tail = false;
     std::string reasoning_effort;
     bool map_high_to_medium = false;
     bool bounded_budgets = false;
     double est_vram_gib = 0.0;
+    double untuned_vram_gib = 0.0;
+    double vram_saved_gib = 0.0;
     std::vector<std::string> aliases;
 };
 
@@ -190,7 +199,21 @@ ContainerProfile inspect_container(const RadFile& f, const RadModelMeta& meta, c
                                     nm.find("k_proj") != std::string::npos)) {
             full_layers.insert(e.layer);
         }
+        if (nm.find("indexer.index_qk_proj") != std::string::npos ||
+            nm.find("kv_a_proj") != std::string::npos) {
+            cp.has_qsa_or_mla = true;
+        }
     }
+
+    const std::string arch_l = to_lower(cp.arch);
+    const std::string quant_l = to_lower(cp.quant);
+    if (arch_l.find("qwen4exp") != std::string::npos || arch_l.find("glm5") != std::string::npos ||
+        arch_l.find("deepseek") != std::string::npos) {
+        cp.has_qsa_or_mla = true;
+    }
+    cp.cpu_tail_eligible = (cp.n_expert > 0) &&
+        (quant_l.find("iq8r") != std::string::npos || quant_l.find("i8") != std::string::npos) &&
+        quant_l.find("tcq") == std::string::npos && quant_l.find("exl3") == std::string::npos;
 
     for (int64_t i = 0; i < f.meta_count(); ++i) {
         const RadFileKV& kv = f.meta_at(i);
@@ -285,6 +308,12 @@ TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std
             ? std::vector<std::string>{"i4r", "i6r", "i8"}
             : std::vector<std::string>{"i8", "i6r", "i4r"};
 
+    if (cp.has_qsa_or_mla && (pl.placement == "expert_tiered" || active_weight_mib > (int64_t)(vram_mib * 0.72))) {
+        pl.kv_streaming = true;
+        pl.kv_resident = 8192;
+        pl.kv_host_tokens = pl.target_ctx * pl.max_num_seqs;
+    }
+
     bool fitted = false;
     const int seq_start = pl.max_num_seqs;
     for (int seqs = seq_start; seqs >= 1 && !fitted; --seqs) {
@@ -292,11 +321,14 @@ TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std
         for (int64_t ctx_try : ctx_steps) {
             if (ctx_try > pl.target_ctx) continue;
             for (const std::string& kv : kv_order) {
-                const double kv_mib = kv_pool_mib(cp, ctx_try, seqs, kv);
+                const double kv_mib = pl.kv_streaming
+                    ? kv_pool_mib(cp, std::min<int64_t>(ctx_try, pl.kv_resident), seqs, kv)
+                    : kv_pool_mib(cp, ctx_try, seqs, kv);
                 if (resident_weight_mib + kv_mib + activation_headroom_mib <= (double)budget_mib) {
                     pl.kv_cache_dtype = kv;
                     pl.target_ctx = ctx_try;
                     pl.max_num_seqs = seqs;
+                    if (pl.kv_streaming) pl.kv_host_tokens = ctx_try * seqs;
                     pl.est_vram_gib =
                         (resident_weight_mib + kv_mib + activation_headroom_mib) / 1024.0;
                     fitted = true;
@@ -309,10 +341,23 @@ TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std
     if (!fitted) {
         pl.kv_cache_dtype = "i4r";
         pl.max_num_seqs = 1;
+        if (pl.kv_streaming) pl.kv_host_tokens = pl.target_ctx;
+        const double kv_mib = pl.kv_streaming
+            ? kv_pool_mib(cp, std::min<int64_t>(pl.target_ctx, pl.kv_resident), 1, "i4r")
+            : kv_pool_mib(cp, pl.target_ctx, 1, "i4r");
         pl.est_vram_gib =
-            (resident_weight_mib + kv_pool_mib(cp, pl.target_ctx, 1, "i4r") + activation_headroom_mib) /
-            1024.0;
+            (resident_weight_mib + kv_mib + activation_headroom_mib) / 1024.0;
     }
+
+    const double raw_weight_mib = (double)cp.total_bytes / (double)mib;
+    const double raw_kv_mib = kv_pool_mib(cp, pl.target_ctx, pl.max_num_seqs, "bf16");
+    pl.untuned_vram_gib = (raw_weight_mib + raw_kv_mib + activation_headroom_mib) / 1024.0;
+    pl.vram_saved_gib = std::max(0.0, pl.untuned_vram_gib - pl.est_vram_gib);
+
+    if (profile == "agent") {
+        pl.prefix_cache_save = "${RADIANCE_STATE_DIR}/" + cp.id + "-prefix.cache";
+    }
+    pl.recommend_cpu_tail = (pl.placement == "expert_tiered" && cp.cpu_tail_eligible);
 
     if (cp.has_linear_attn) {
         pl.checkpoint_slots = (pl.placement == "expert_tiered") ? 8 : 16;
@@ -353,6 +398,13 @@ std::string render_model_block(const ContainerProfile& cp, const TunedPlan& pl,
         os << "    expert-pin-top: " << pin_buf << "\n";
     }
     if (pl.vision_in_ram) os << "    vision-tower-placement: ram\n";
+    if (pl.kv_streaming) {
+        os << "    kv-resident: " << pl.kv_resident << "\n";
+        os << "    kv-host-tokens: " << pl.kv_host_tokens << "\n";
+    }
+    if (!pl.prefix_cache_save.empty()) {
+        os << "    prefix-cache-save: " << pl.prefix_cache_save << "\n";
+    }
     if (pl.checkpoint_slots > 0) {
         os << "    checkpoint-slots: " << pl.checkpoint_slots << "\n";
         os << "    checkpoint-dtype: " << pl.checkpoint_dtype << "\n";
@@ -373,6 +425,7 @@ std::string render_model_block(const ContainerProfile& cp, const TunedPlan& pl,
     }
     os << "    metadata:\n";
     os << "      autotuned: true\n";
+    if (pl.recommend_cpu_tail) os << "      cpu_tail_recommended: true\n";
     os << "      arch: " << (cp.arch.empty() ? "unknown" : cp.arch) << "\n";
     return os.str();
 }
@@ -593,26 +646,33 @@ int main(int argc, char** argv) {
             "  \"max_num_seqs\": %d,\n"
             "  \"kv_cache_dtype\": \"%s\",\n"
             "  \"est_vram_gib\": %.2f,\n"
+            "  \"untuned_vram_gib\": %.2f,\n"
+            "  \"vram_saved_gib\": %.2f,\n"
             "  \"vram_gib\": %.2f,\n"
             "  \"has_vision\": %s,\n"
             "  \"vision_in_ram\": %s,\n"
             "  \"has_drafter\": %s,\n"
             "  \"has_linear_attn\": %s,\n"
+            "  \"kv_streaming\": %s,\n"
+            "  \"cpu_tail_recommended\": %s,\n"
             "  \"reasoning_guard\": %s,\n"
             "  \"applied_fleet_yaml\": %s,\n"
             "  \"yaml_block\": \"%s\"\n"
             "}\n",
             json_escape(cp.id).c_str(), json_escape(cp.arch).c_str(), json_escape(cp.quant).c_str(),
             pl.placement.c_str(), (long long)pl.target_ctx, pl.max_num_seqs,
-            pl.kv_cache_dtype.c_str(), pl.est_vram_gib, (double)vram_mib / 1024.0,
+            pl.kv_cache_dtype.c_str(), pl.est_vram_gib, pl.untuned_vram_gib, pl.vram_saved_gib,
+            (double)vram_mib / 1024.0,
             cp.has_vision ? "true" : "false", pl.vision_in_ram ? "true" : "false",
             cp.has_drafter ? "true" : "false", cp.has_linear_attn ? "true" : "false",
+            pl.kv_streaming ? "true" : "false", pl.recommend_cpu_tail ? "true" : "false",
             pl.reasoning_effort.empty() ? "false" : "true", applied ? "true" : "false",
             json_escape(block).c_str());
     } else {
-        std::printf("rad-autotune: %s (%s, %.2f GiB weights, est VRAM %.2f / %.2f GiB)\n",
+        std::printf("rad-autotune: %s (%s, %.2f GiB weights, est VRAM %.2f / %.2f GiB, saved %.2f GiB vs raw)%s\n",
                     cp.id.c_str(), pl.placement.c_str(), (double)cp.total_bytes / (1024.0 * 1024.0 * 1024.0),
-                    pl.est_vram_gib, (double)vram_mib / 1024.0);
+                    pl.est_vram_gib, (double)vram_mib / 1024.0, pl.vram_saved_gib,
+                    pl.recommend_cpu_tail ? " [recommend RADIANCE_CPU_TAIL=1]" : "");
         if (applied) std::printf("Updated fleet YAML: %s\n", fleet_yaml.c_str());
         if (!emit_yaml.empty()) std::printf("Wrote YAML: %s\n", emit_yaml.c_str());
         std::printf("\n%s", full_yaml.c_str());
