@@ -112,6 +112,22 @@ detect_lan_ip() {
   printf '127.0.0.1\n'
 }
 
+# Read free/total VRAM in MiB straight from sysfs (no rocm-smi dependency).
+# Prints "<free_mib> <total_mib>" on success, nothing otherwise.
+vram_free_mib() {
+  local card total used
+  for card in /sys/class/drm/card[0-9]*/device/mem_info_vram_total; do
+    [[ -r "$card" ]] || continue
+    total="$(cat "$card" 2>/dev/null || true)"
+    used="$(cat "${card%mem_info_vram_total}mem_info_vram_used" 2>/dev/null || true)"
+    if [[ "$total" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ && "$total" -gt 0 ]]; then
+      printf '%s %s\n' "$(( (total - used) / 1048576 ))" "$(( total / 1048576 ))"
+      return 0
+    fi
+  done
+  return 1
+}
+
 cmd_list() {
   echo "Built-in presets ($DEPLOY_DIR):"
   printf "  %-10s -> %s\n" "fleet"  "$DEPLOY_DIR/fleet.yaml"
@@ -413,14 +429,72 @@ cmd_start() {
     display_desc="LAN http://${lan_ip}:${port}/v1 (all interfaces)"
     ready_url="http://${lan_ip}:${port}/v1"
   fi
+
+  # --- Pre-flight: refuse to start blind -----------------------------------
+  # 1) A zombie/untracked radiance holding VRAM is the classic cause of
+  #    "start OOMs even though nothing is running".
+  local stray_pids
+  stray_pids="$(pgrep -f 'radiance .*--config' 2>/dev/null || true)"
+  if [[ -n "$stray_pids" ]]; then
+    echo "WARNING: untracked radiance process(es) already running: $(echo $stray_pids | tr '\n' ' ')" >&2
+    echo "         They hold GPU memory the new server will not get. Stop them first:" >&2
+    echo "         kill $(echo $stray_pids | tr '\n' ' ')   (or: $0 stop --force)" >&2
+  fi
+  # 2) Show free VRAM up front; refuse when there is clearly nothing to allocate.
+  local vram_info free_mib total_mib
+  if vram_info="$(vram_free_mib)"; then
+    free_mib="${vram_info%% *}"
+    total_mib="${vram_info##* }"
+    echo "GPU VRAM free: ${free_mib} MiB of ${total_mib} MiB before load"
+    if [[ "$free_mib" -lt 1024 ]]; then
+      echo "Error: only ${free_mib} MiB VRAM free — the GPU is already full (another process holds it)." >&2
+      echo "       Free the GPU first (or use '$0 stop --force'), then retry." >&2
+      exit 1
+    fi
+  fi
+  # 3) Every model file referenced by the rendered config must actually exist.
+  #    radiance --check does NOT verify this — without it, an unmounted drive
+  #    means a cryptic death 30s into load instead of a clear error now.
+  local missing_models=""
+  local mline mpath
+  while IFS= read -r mline; do
+    mpath="${mline#*model: }"
+    mpath="${mpath%%#*}"
+    mpath="$(echo "$mpath" | xargs 2>/dev/null || true)"
+    [[ -n "$mpath" && "$mpath" == /* && ! -f "$mpath" ]] || continue
+    missing_models="${missing_models}  - $mpath\n"
+  done < <(grep -E '^\s+model: ' "$RUNTIME_YAML" 2>/dev/null || true)
+  if [[ -n "$missing_models" ]]; then
+    echo "Error: model file(s) in the config do not exist:" >&2
+    printf '%b' "$missing_models" >&2
+    if [[ "$missing_models" == *"/mnt/"* || "$missing_models" == *"/media/"* ]]; then
+      echo "       These paths are on removable drives — is the drive mounted?" >&2
+    fi
+    exit 1
+  fi
+  # 4) Validate the rendered config — and if radiance refuses it, say WHY.
+  local check_out check_rc
+  set +e
+  if [[ -n "$api_key" ]]; then
+    check_out="$(RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check 2>&1)"
+  else
+    check_out="$(env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check 2>&1)"
+  fi
+  check_rc=$?
+  set -e
+  if [[ "$check_rc" -ne 0 ]]; then
+    echo "Error: radiance refused the config (--check failed, exit $check_rc):" >&2
+    echo "$check_out" | tail -n 25 >&2
+    echo "Config: $RUNTIME_YAML" >&2
+    exit 1
+  fi
+
   local api_key_set=0
   if [[ -n "$api_key" ]]; then
     api_key_set=1
-    RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check >/dev/null
     echo "Starting radiance ($target) on ${display_desc} (api-key-env: RADIANCE_API_KEY)..."
     RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
   else
-    env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" "$RADIANCE_BIN" --config "$RUNTIME_YAML" --check >/dev/null
     echo "Starting radiance ($target) on ${display_desc}..."
     env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
   fi
@@ -463,6 +537,8 @@ cmd_start() {
     echo ""
   else
     echo "Timed out waiting for /v1/models after 300s (still starting; check '$0 logs -f')." >&2
+    echo "--- last log lines ---" >&2
+    tail -n 15 "$LOG_FILE" >&2 2>/dev/null || true
     exit 1
   fi
 }

@@ -43,7 +43,10 @@ void usage() {
         "      --ram-gib F          override detected available host RAM in GiB\n"
         "      --emit-yaml FILE     write standalone single-model YAML to FILE\n"
         "      --fleet-yaml FILE    target fleet.yaml to inspect/update\n"
-        "      --apply              upsert tuned entry into --fleet-yaml (and gpu0-exclusive group)\n"
+        "      --apply              upsert tuned entry into --fleet-yaml (and gpu0-exclusive group).\n"
+        "                         Existing entries merge: hand-set keys are preserved, only\n"
+        "                         missing keys are filled. Use --force to replace in full.\n"
+        "      --force              with --apply: replace an existing entry instead of merging\n"
         "      --tune-kernels       run sibling rad-tune --cold-vram for this model & KV dtype\n"
         "      --json               print machine-readable JSON analysis + YAML block\n"
         "  -h, --help\n");
@@ -116,6 +119,7 @@ struct ContainerProfile {
     int64_t total_bytes = 0;
     int64_t expert_bytes = 0;
     int64_t vision_bytes = 0;
+    int64_t embed_bytes = 0;
     bool has_vision = false;
     bool has_drafter = false;
     bool has_linear_attn = false;
@@ -143,6 +147,7 @@ struct TunedPlan {
     int64_t kv_resident = 0;
     int64_t kv_host_tokens = 0;
     std::string prefix_cache_save;
+    int64_t prefix_cache_mib = 0;
     bool recommend_cpu_tail = false;
     std::string reasoning_effort;
     bool map_high_to_medium = false;
@@ -171,6 +176,20 @@ ContainerProfile inspect_container(const RadFile& f, const RadModelMeta& meta, c
                                                      rad_meta_geti(&meta, "max_position_embeddings", 0)));
     }
 
+    /* Vision-tower detection: tensor names are unreliable across families (qwen3.5 names the
+     * tower `v.*`, others use vision./visual./mm_projector), so the authoritative signal is the
+     * container metadata — vision_config.* keys or an image_token_id. Bytes are then accounted
+     * from whichever naming this container uses. */
+    bool vision_meta = false;
+    for (int64_t i = 0; i < f.meta_count(); ++i) {
+        const RadFileKV& kv = f.meta_at(i);
+        const std::string k = to_lower(f.str(kv.key));
+        if (k.find("vision_config") != std::string::npos || k.find("image_token_id") != std::string::npos ||
+            k.find("visual.") != std::string::npos) {
+            vision_meta = true;
+        }
+    }
+
     std::set<int32_t> linear_layers;
     std::set<int32_t> full_layers;
     for (int64_t i = 0; i < f.entry_count(); ++i) {
@@ -180,10 +199,15 @@ ContainerProfile inspect_container(const RadFile& f, const RadModelMeta& meta, c
             cp.expert_bytes += (int64_t)e.bytes;
         }
         const std::string nm = to_lower(f.str(e.name));
-        if (nm.find("vision") != std::string::npos || nm.find("visual.") != std::string::npos ||
-            nm.find("mm_projector") != std::string::npos) {
+        const bool vision_named = nm.find("vision") != std::string::npos ||
+            nm.find("visual.") != std::string::npos || nm.find("mm_projector") != std::string::npos ||
+            (vision_meta && nm.rfind("v.", 0) == 0);
+        if (vision_named) {
             cp.has_vision = true;
             cp.vision_bytes += (int64_t)e.bytes;
+        }
+        if (nm.find("token_embd") != std::string::npos) {
+            cp.embed_bytes += (int64_t)e.bytes;
         }
         if (nm.find("draft") != std::string::npos || nm.find("mtp") != std::string::npos ||
             nm.find("dflash") != std::string::npos) {
@@ -204,6 +228,10 @@ ContainerProfile inspect_container(const RadFile& f, const RadModelMeta& meta, c
             cp.has_qsa_or_mla = true;
         }
     }
+
+    /* even when the tower's tensors use a naming this build does not recognise, the metadata
+     * is proof a vision tower exists — placement advice must not lose it */
+    if (vision_meta) cp.has_vision = true;
 
     const std::string arch_l = to_lower(cp.arch);
     const std::string quant_l = to_lower(cp.quant);
@@ -258,8 +286,9 @@ double kv_pool_mib(const ContainerProfile& cp, int64_t ctx, int seqs, const std:
     const double per_tok_elems =
         2.0 * (double)cp.full_attn_layers * (double)std::max<int64_t>(1, cp.n_head_kv) *
         (double)std::max<int64_t>(64, cp.head_dim);
-    /* Radiance paged KV holds max-num-seqs capacity across max-model-len shared/buffered slots. */
-    const double total_tokens = (double)ctx * (seqs > 1 ? 1.25 : 1.0);
+    /* The server provisions for the worst case: max-num-seqs full-length sessions
+     * (measured on rx9060xt: 2x64K sessions -> 135104 tokens provisioned). */
+    const double total_tokens = (double)ctx * std::max(1, seqs);
     return (per_tok_elems * total_tokens * kv_bytes_per_elem(kv)) / (1024.0 * 1024.0);
 }
 
@@ -279,7 +308,7 @@ TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std
     const int64_t mib = 1024ll * 1024ll;
     pl.vision_in_ram = cp.has_vision && vram_mib <= 24576;
     const int64_t active_weight_bytes =
-        cp.total_bytes - (pl.vision_in_ram ? cp.vision_bytes : 0);
+        cp.total_bytes - (pl.vision_in_ram ? cp.vision_bytes : 0) - cp.embed_bytes;
     const int64_t active_weight_mib = active_weight_bytes / mib;
     const int64_t expert_mib = cp.expert_bytes / mib;
 
@@ -301,8 +330,20 @@ TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std
         pl.max_num_seqs = (profile == "max-ctx") ? 1 : 2;
     }
 
-    const int64_t activation_headroom_mib = 512;
-    const int64_t budget_mib = std::max<int64_t>(1024, vram_mib - 384);
+    /* Memory model calibrated against the server's own measured VRAM budget on rx9060xt
+     * (qwen3.8-27b, 64K x 2 seqs, i4r):
+     *  - the "16 GiB" card exposes 15.92 GiB, and the fleet could only claim 13.87 GiB of it:
+     *    ~2.0 GiB is eaten by the desktop, driver context and code objects before the model
+     *    sees a byte. The old fixed 384 MiB headroom underestimated this by ~1.7 GiB, which is
+     *    precisely how the production qwen38 config ended up with a 16%-backed KV cache.
+     *  - the activation arena is computed from the buffer plan and scales with ctx x seqs:
+     *    measured 952 MiB at 128K total tokens (~7.3 MiB per K-token), not a fixed 512 MiB.
+     *  - step staging + hardware queues + driver drift add a fixed ~165 MiB.
+     */
+    const int64_t system_overhead_mib = 2048;
+    const int64_t fixed_runtime_mib = 165;
+    const double arena_per_ktok_mib = 7.3;
+    const int64_t budget_mib = std::max<int64_t>(1024, vram_mib - system_overhead_mib);
     const std::vector<std::string> kv_order =
         (profile == "max-ctx")
             ? std::vector<std::string>{"i4r", "i6r", "i8"}
@@ -314,28 +355,54 @@ TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std
         pl.kv_host_tokens = pl.target_ctx * pl.max_num_seqs;
     }
 
+    auto arena_mib = [&](int64_t ctx, int seqs) {
+        return ((double)ctx * std::max(1, seqs) / 1024.0) * arena_per_ktok_mib + fixed_runtime_mib;
+    };
+
     bool fitted = false;
     const int seq_start = pl.max_num_seqs;
-    for (int seqs = seq_start; seqs >= 1 && !fitted; --seqs) {
+    /* Degradation order is a policy decision, not an accident of loop nesting:
+     *  - agent keeps context depth at all costs — agentic prompts are tens of thousands of
+     *    tokens (the production failure was a 30K prompt that fit the config on paper), while
+     *    seqs=2 only smooths background compaction. Concurrency degrades first, ctx last.
+     *  - fast/max-ctx trim context before concurrency.
+     * Dtype quality is always the innermost preference. */
+    std::vector<std::pair<int, int64_t>> candidates;
+    {
         const std::vector<int64_t> ctx_steps = {pl.target_ctx, 32768, 16384, 8192};
-        for (int64_t ctx_try : ctx_steps) {
-            if (ctx_try > pl.target_ctx) continue;
-            for (const std::string& kv : kv_order) {
-                const double kv_mib = pl.kv_streaming
-                    ? kv_pool_mib(cp, std::min<int64_t>(ctx_try, pl.kv_resident), seqs, kv)
-                    : kv_pool_mib(cp, ctx_try, seqs, kv);
-                if (resident_weight_mib + kv_mib + activation_headroom_mib <= (double)budget_mib) {
-                    pl.kv_cache_dtype = kv;
-                    pl.target_ctx = ctx_try;
-                    pl.max_num_seqs = seqs;
-                    if (pl.kv_streaming) pl.kv_host_tokens = ctx_try * seqs;
-                    pl.est_vram_gib =
-                        (resident_weight_mib + kv_mib + activation_headroom_mib) / 1024.0;
-                    fitted = true;
-                    break;
+        if (profile == "agent") {
+            for (int sq = seq_start; sq >= 1; --sq) candidates.push_back({sq, pl.target_ctx});
+            for (int64_t c : ctx_steps) {
+                if (c >= pl.target_ctx) continue;
+                for (int sq = seq_start; sq >= 1; --sq) candidates.push_back({sq, c});
+            }
+        } else {
+            for (int sq = seq_start; sq >= 1; --sq) {
+                for (int64_t c : ctx_steps) {
+                    if (c <= pl.target_ctx) candidates.push_back({sq, c});
                 }
             }
-            if (fitted) break;
+        }
+    }
+    for (const auto& cand : candidates) {
+        if (fitted) break;
+        const int seqs = cand.first;
+        const int64_t ctx_try = cand.second;
+        for (const std::string& kv : kv_order) {
+            const double kv_mib = pl.kv_streaming
+                ? kv_pool_mib(cp, std::min<int64_t>(ctx_try, pl.kv_resident), seqs, kv)
+                : kv_pool_mib(cp, ctx_try, seqs, kv);
+            const double arena = arena_mib(ctx_try, seqs);
+            if (resident_weight_mib + kv_mib + arena <= (double)budget_mib) {
+                pl.kv_cache_dtype = kv;
+                pl.target_ctx = ctx_try;
+                pl.max_num_seqs = seqs;
+                if (pl.kv_streaming) pl.kv_host_tokens = ctx_try * seqs;
+                pl.est_vram_gib =
+                    (resident_weight_mib + kv_mib + arena) / 1024.0;
+                fitted = true;
+                break;
+            }
         }
     }
     if (!fitted) {
@@ -346,16 +413,23 @@ TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std
             ? kv_pool_mib(cp, std::min<int64_t>(pl.target_ctx, pl.kv_resident), 1, "i4r")
             : kv_pool_mib(cp, pl.target_ctx, 1, "i4r");
         pl.est_vram_gib =
-            (resident_weight_mib + kv_mib + activation_headroom_mib) / 1024.0;
+            (resident_weight_mib + kv_mib + arena_mib(pl.target_ctx, 1)) / 1024.0;
     }
 
     const double raw_weight_mib = (double)cp.total_bytes / (double)mib;
     const double raw_kv_mib = kv_pool_mib(cp, pl.target_ctx, pl.max_num_seqs, "bf16");
-    pl.untuned_vram_gib = (raw_weight_mib + raw_kv_mib + activation_headroom_mib) / 1024.0;
+    pl.untuned_vram_gib = (raw_weight_mib + raw_kv_mib + arena_mib(pl.target_ctx, pl.max_num_seqs)) / 1024.0;
     pl.vram_saved_gib = std::max(0.0, pl.untuned_vram_gib - pl.est_vram_gib);
 
-    if (profile == "agent") {
+    if (profile == "agent" && !pl.kv_streaming) {
         pl.prefix_cache_save = "${RADIANCE_STATE_DIR}/" + cp.id + "-prefix.cache";
+        /* prefix-cache-save is dead config without prefix-cache-mib (the host tier it
+         * persists) — the server itself warns it "saves nothing". Size the tier for the
+         * worst-case live set plus rotation slack, bounded by host RAM. */
+        const double worst_case_kv_mib = kv_pool_mib(cp, pl.target_ctx, pl.max_num_seqs, pl.kv_cache_dtype);
+        const int64_t sized = (int64_t)std::ceil(worst_case_kv_mib * 1.5);
+        const int64_t ram_cap = std::max<int64_t>(256, avail_ram_mib / 4);
+        pl.prefix_cache_mib = std::max<int64_t>(256, std::min<int64_t>(sized, std::min<int64_t>(ram_cap, 4096)));
     }
     pl.recommend_cpu_tail = (pl.placement == "expert_tiered" && cp.cpu_tail_eligible);
 
@@ -403,6 +477,7 @@ std::string render_model_block(const ContainerProfile& cp, const TunedPlan& pl,
         os << "    kv-host-tokens: " << pl.kv_host_tokens << "\n";
     }
     if (!pl.prefix_cache_save.empty()) {
+        os << "    prefix-cache-mib: " << pl.prefix_cache_mib << "\n";
         os << "    prefix-cache-save: " << pl.prefix_cache_save << "\n";
     }
     if (pl.checkpoint_slots > 0) {
@@ -434,8 +509,123 @@ std::string render_standalone_yaml(const std::string& model_block) {
     return "server:\n  host: 127.0.0.1\n  port: 8098\nmodels:\n" + model_block;
 }
 
+/* A top-level key of a model entry (`    key:` at 4-space indent) plus the lines it spans,
+ * nested content included. The unit of merge for the non-clobbering upsert. */
+struct YamlKeySpan {
+    std::string key;
+    std::vector<std::string> lines; /* verbatim, first line included */
+};
+
+std::vector<YamlKeySpan> parse_entry_keys(const std::vector<std::string>& blk) {
+    std::vector<YamlKeySpan> out;
+    for (size_t i = 1; i < blk.size(); ++i) { /* line 0 is the `  id:` header */
+        const std::string& l = blk[i];
+        const bool is_key = l.size() > 4 && l[0] == ' ' && l[1] == ' ' && l[2] == ' ' && l[3] == ' ' &&
+                            !std::isspace((unsigned char)l[4]) && l.find(':') != std::string::npos;
+        if (is_key) {
+            YamlKeySpan ks;
+            ks.key = l.substr(4, l.find(':') - 4);
+            ks.lines.push_back(l);
+            out.push_back(ks);
+        } else if (!out.empty()) {
+            out.back().lines.push_back(l);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> parse_alias_list(const std::string& line) {
+    std::vector<std::string> out;
+    const size_t open = line.find('[');
+    const size_t close = line.rfind(']');
+    if (open == std::string::npos || close == std::string::npos || close <= open) return out;
+    std::string cur;
+    bool in_q = false;
+    for (size_t i = open + 1; i < close; ++i) {
+        const char c = line[i];
+        if (c == '"') {
+            in_q = !in_q;
+        } else if (c == ',' && !in_q) {
+            if (!cur.empty()) out.push_back(cur);
+            cur.clear();
+        } else if (in_q) {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+/* Merge two entry blocks key by key. Existing (user/Hand-tuned) values win for every key
+ * autotune emits; autotune only fills keys the entry does not already have, and appends
+ * nothing it does not own. Two exceptions union instead of keep: aliases (both matter) and
+ * metadata sub-keys (autotune adds its provenance, the user keeps everything else). */
+std::vector<std::string> merge_entry_blocks(const std::vector<std::string>& old_blk,
+                                            const std::vector<std::string>& new_blk,
+                                            int* n_preserved, int* n_added) {
+    const std::vector<YamlKeySpan> old_keys = parse_entry_keys(old_blk);
+    const std::vector<YamlKeySpan> new_keys = parse_entry_keys(new_blk);
+    auto find_old = [&](const std::string& k) -> const YamlKeySpan* {
+        for (const auto& ks : old_keys) if (ks.key == k) return &ks;
+        return nullptr;
+    };
+
+    std::vector<std::string> merged;
+    merged.push_back(old_blk.empty() ? new_blk[0] : old_blk[0]); /* `  id:` header */
+    std::set<std::string> emitted;
+
+    for (const YamlKeySpan& nk : new_keys) {
+        const YamlKeySpan* ok = find_old(nk.key);
+        if (!ok) {
+            for (const std::string& l : nk.lines) merged.push_back(l);
+            ++*n_added;
+        } else if (nk.key == "aliases") {
+            std::vector<std::string> uni;
+            for (const std::string& a : parse_alias_list(ok->lines[0])) uni.push_back(a);
+            for (const std::string& a : parse_alias_list(nk.lines[0])) {
+                if (std::find(uni.begin(), uni.end(), a) == uni.end()) uni.push_back(a);
+            }
+            std::string al = "    aliases: [";
+            for (size_t i = 0; i < uni.size(); ++i) {
+                if (i) al += ", ";
+                al += "\"" + uni[i] + "\"";
+            }
+            al += "]";
+            merged.push_back(al);
+            ++*n_preserved;
+        } else if (nk.key == "metadata") {
+            /* union of sub-keys: old lines first, then new sub-keys the old block lacks */
+            std::set<std::string> have;
+            for (const std::string& l : ok->lines) {
+                merged.push_back(l);
+                if (l.size() > 6 && !std::isspace((unsigned char)l[6]) && l.find(':') != std::string::npos)
+                    have.insert(l.substr(6, l.find(':') - 6));
+            }
+            for (size_t i = 1; i < nk.lines.size(); ++i) {
+                const std::string& l = nk.lines[i];
+                if (l.size() > 6 && !std::isspace((unsigned char)l[6]) && l.find(':') != std::string::npos) {
+                    if (!have.count(l.substr(6, l.find(':') - 6))) merged.push_back(l);
+                }
+            }
+            ++*n_preserved;
+        } else {
+            for (const std::string& l : ok->lines) merged.push_back(l);
+            ++*n_preserved;
+        }
+        emitted.insert(nk.key);
+    }
+    /* user keys autotune does not emit at all (priority, vision-tower-placement,
+     * gpu-headroom-mib, ttl, ...) survive verbatim */
+    for (const YamlKeySpan& ok : old_keys) {
+        if (emitted.count(ok.key)) continue;
+        for (const std::string& l : ok.lines) merged.push_back(l);
+    }
+    return merged;
+}
+
 bool upsert_fleet_yaml(const std::string& fleet_path, const std::string& model_id,
-                       const std::string& model_block, std::string* err_out) {
+                       const std::string& model_block, std::string* err_out,
+                       bool force = false, std::string* report_out = nullptr) {
     std::ifstream in(fleet_path);
     if (!in) {
         *err_out = "could not open " + fleet_path;
@@ -480,8 +670,30 @@ bool upsert_fleet_yaml(const std::string& fleet_path, const std::string& model_i
 
     std::vector<std::string> out;
     if (existing_start >= 0) {
+        /* The entry exists: merge, never clobber. Hand-validated values (kv-cache-dtype,
+         * vision-tower-placement, priority, env-var model paths, display metadata) win over
+         * anything the estimator derives — overwriting them silently is what starved the
+         * production qwen38 KV cache. --force restores full replacement explicitly. */
+        std::vector<std::string> old_blk;
+        for (int i = existing_start; i < existing_end; ++i) old_blk.push_back(lines[(size_t)i]);
+        while (!old_blk.empty() && old_blk.back().empty()) old_blk.pop_back();
+
+        std::vector<std::string> entry_lines;
+        if (force || parse_entry_keys(old_blk).empty()) {
+            entry_lines = blk_lines;
+            if (report_out) *report_out = "replaced existing entry in full (--force)";
+        } else {
+            int n_preserved = 0, n_added = 0;
+            entry_lines = merge_entry_blocks(old_blk, blk_lines, &n_preserved, &n_added);
+            if (report_out) {
+                std::ostringstream rs;
+                rs << "merged into existing entry: " << n_preserved << " hand-set key(s) preserved, "
+                   << n_added << " missing key(s) filled";
+                *report_out = rs.str();
+            }
+        }
         for (int i = 0; i < existing_start; ++i) out.push_back(lines[(size_t)i]);
-        for (const std::string& bl : blk_lines) out.push_back(bl);
+        for (const std::string& bl : entry_lines) out.push_back(bl);
         for (int i = existing_end; i < (int)lines.size(); ++i) out.push_back(lines[(size_t)i]);
     } else if (groups_hdr >= 0) {
         for (int i = 0; i < groups_hdr; ++i) out.push_back(lines[(size_t)i]);
@@ -489,11 +701,13 @@ bool upsert_fleet_yaml(const std::string& fleet_path, const std::string& model_i
         for (const std::string& bl : blk_lines) out.push_back(bl);
         out.push_back("");
         for (int i = groups_hdr; i < (int)lines.size(); ++i) out.push_back(lines[(size_t)i]);
+        if (report_out) *report_out = "added as a new fleet entry";
     } else {
         out = lines;
         if (!out.empty() && !out.back().empty()) out.push_back("");
         if (models_hdr < 0) out.push_back("models:");
         for (const std::string& bl : blk_lines) out.push_back(bl);
+        if (report_out) *report_out = "added as a new fleet entry";
     }
 
     for (std::string& ol : out) {
@@ -557,7 +771,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> aliases;
     int64_t req_ctx = 65536;
     double vram_gib_ov = -1.0, ram_gib_ov = -1.0;
-    bool apply = false, tune_kernels = false, as_json = false;
+    bool apply = false, force = false, tune_kernels = false, as_json = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -573,6 +787,7 @@ int main(int argc, char** argv) {
         else if (a == "--emit-yaml") emit_yaml = next("--emit-yaml");
         else if (a == "--fleet-yaml") fleet_yaml = next("--fleet-yaml");
         else if (a == "--apply") apply = true;
+        else if (a == "--force") force = true;
         else if (a == "--tune-kernels") tune_kernels = true;
         else if (a == "--json") as_json = true;
         else if (!a.empty() && a[0] != '-' && model.empty()) model = a;
@@ -604,7 +819,17 @@ int main(int argc, char** argv) {
         ram_gib_ov > 0.0 ? (int64_t)std::llround(ram_gib_ov * 1024.0) : read_avail_ram_mib();
 
     const TunedPlan pl = synthesize_plan(cp, req_ctx, profile, vram_mib, avail_ram_mib, aliases);
-    const std::string block = render_model_block(cp, pl, model);
+    /* emit portable paths: a container inside RADIANCE_RAD_DIR is referenced by the env var,
+     * not the mount point of the day — hardcoded /mnt paths are what broke the fleet every
+     * time the drive mounted differently or not at all */
+    std::string emit_model_path = model;
+    if (const char* rad_dir = std::getenv("RADIANCE_RAD_DIR")) {
+        const std::string rd = rad_dir;
+        if (!rd.empty() && emit_model_path.rfind(rd + "/", 0) == 0) {
+            emit_model_path = "${RADIANCE_RAD_DIR}/" + emit_model_path.substr(rd.size() + 1);
+        }
+    }
+    const std::string block = render_model_block(cp, pl, emit_model_path);
     const std::string full_yaml = render_standalone_yaml(block);
 
     if (!emit_yaml.empty()) {
@@ -622,12 +847,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "rad-autotune: --apply requires --fleet-yaml <path>\n");
             return 2;
         }
-        std::string err;
-        if (!upsert_fleet_yaml(fleet_yaml, cp.id, block, &err)) {
+        std::string err, report;
+        if (!upsert_fleet_yaml(fleet_yaml, cp.id, block, &err, force, &report)) {
             std::fprintf(stderr, "rad-autotune: %s\n", err.c_str());
             return 1;
         }
         applied = true;
+        if (!report.empty()) std::printf("rad-autotune: %s\n", report.c_str());
     }
 
     int kernel_rc = 0;
