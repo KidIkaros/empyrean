@@ -1,0 +1,28 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: install
+        run: npm ci --no-audit --no-fund
+
+      - name: typecheck
+        run: npx --yes -p typescript@5.9 tsc --noEmit --target esnext --module nodenext --moduleResolution nodenext --allowImportingTsExtensions --strict false --skipLibCheck src/index.ts
+
+      - name: test
+        run: node --no-warnings --test test/*.test.ts
+        env:
+          # the suite must not depend on a local radiance install or GPU
+          RADTUI_NO_RADCORE: "1"
