@@ -48,3 +48,21 @@ and home-dir backups sweep the key alongside the ciphertext. Real mitigations:
 The 4 production fleet entries with prefix-cache-save predate this decision —
 they were autotune's default, never an explicit user choice. To opt out: delete
 the prefix-cache-save/prefix-cache-mib keys and reload.
+
+## Memory management for load-use-unload operation (researched 2026-12-15)
+
+The operator's pattern: no resident model — load when needed, graceful-unload
+when done, game in between. Verified measurements on this box:
+
+- cold load qwen38 from NVMe: 8.5 s quiet / up to 61 s under GPU contention
+- cold load from USB bridge (266 MB/s measured): 45-60 s — disk-bound; radiance
+  reads weights O_DIRECT so the page cache NEVER accelerates repeat loads.
+  fast storage is the only fix, which is why qwen38's .rad now lives at
+  ~/.local/share/radiance/hot/ (sha256-verified copy; usb original is backup)
+- graceful unload: ~1 s, VRAM returns to ~1.9 GB desktop baseline. radunload
+  in ~/.local/bin does it in one keystroke before gaming.
+- pinned-memory pressure only exists during active inference in this pattern —
+  the fleet-cumulative pinning and KFD-stall analyses apply to resident-model
+  operation only. checkpoint-dir was evaluated and rejected as unneeded here.
+- zswap+NVMe swapfile setup script at ~/memory-tuning-setup.sh (needs sudo) —
+  the box had NO memory-pressure machinery: 1.9G swap 47% used, zswap off.
