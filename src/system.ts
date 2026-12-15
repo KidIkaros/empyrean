@@ -1140,7 +1140,9 @@ export function discoverPresets(): PresetItem[] {
     presets.push({
       id,
       friendlyName,
-      label: `${friendlyName} (${presentation.badge})`,
+      label: friendlyName.endsWith(")")
+        ? `${friendlyName} · ${presentation.badge}`
+        : `${friendlyName} (${presentation.badge})`,
       badge: presentation.badge,
       tagline: presentation.tagline,
       vramNote: presentation.vramNote,

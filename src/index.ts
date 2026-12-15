@@ -1336,21 +1336,23 @@ export function createRadTuiApp(
               const r = part.rect
               const lines = [
                 "5-Tab Workspace:  [1] Models   [2] Share/PQC   [3] Chat   [4] Hub   [5] Monitor",
-                "Global Keys    :  Ctrl+K Palette   ·   ↑/↓ Navigate   ·   Enter Run   ·   Esc Back",
-                "Recommended    :  Qwen 3.8 27B (64K, 100% VRAM) — hot-swaps & unloads automatically",
-                "Vallum PQC     :  Suite 0x0007 (decaf448 + sntrup761 + HQC-128) via native radcore",
+                "Global Keys    :  Ctrl+K Palette · 1-5 Tabs (Ctrl+1-5 even while typing) · ? Help · q Quit",
+                "Key Grammar    :  Enter activates/inspects — never destructive · x arms a press-twice",
+                "                  confirm for stops · Esc closes the innermost open thing, never jumps tabs",
+                "Letters        :  per-view but stable — s starts what the view is about, r refreshes,",
+                "                  / or f filters. The footer below always shows what works right now.",
                 "",
-                "Active Tab Shortcuts:",
+                "Active Tab Shortcuts (rendered live from the dispatch table — they cannot lie):",
               ]
               lines.forEach((line, i) => {
                 if (i < r.rows) {
                   text(frame, r.x + 1, r.y + i, truncate(line, r.columns - 2), i < 2 ? frame.theme.primary : undefined)
                 }
               })
-              if (r.rows > 7) {
+              if (r.rows > 9) {
                 drawHelp(
                   frame,
-                  { x: r.x + 1, y: r.y + 6, columns: Math.max(10, r.columns - 2), rows: 1 },
+                  { x: r.x + 1, y: r.y + 8, columns: Math.max(10, r.columns - 2), rows: 1 },
                   registry.footer(currentScope(), ctx).map((f) => ({ action: f.label, keys: [f.key], description: f.label })),
                   { style: frame.theme.info },
                 )
