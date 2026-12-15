@@ -30,6 +30,8 @@ export interface LiveRadianceStats {
   kvTokensUsed: number
   kvTokensTotal: number
   kvTokensCached: number
+  kvTokensMax: number
+  maxNumSeqs: number
   prefixHitRate: number
   linearHitRate: number
   prefillTps: number
@@ -40,6 +42,77 @@ export interface LiveRadianceStats {
   hitCutTokens: number
   requests: ActiveRequestInfo[]
   stallAlert: string
+}
+
+export type KvCapacitySeverity = "unknown" | "ok" | "tight" | "starved"
+
+export interface KvCapacityAssessment {
+  severity: KvCapacitySeverity
+  /** How many full-length (max_model_len) sessions the live KV cache can hold. */
+  fullSessionsFit: number
+  /** kvTokensTotal / (maxModelLen × maxNumSeqs) — the server's own "backing of the worst case". */
+  worstCaseRatio: number
+  kvTokensTotal: number
+  maxModelLen: number
+  maxNumSeqs: number
+  message: string
+}
+
+/**
+ * Assess whether the live KV cache can actually hold what the config promises.
+ * Radiance sizes weights first and gives the elastic KV cache whatever VRAM is
+ * left — so a model can load "successfully" yet starve the cache until real
+ * (long) prompts hard-fail OOM at request time. This is the check that should
+ * have been surfaced: it compares live capacity against configured worst case.
+ */
+export function assessKvCapacity(
+  stats: Pick<LiveRadianceStats, "kvTokensTotal" | "maxNumSeqs"> | null | undefined,
+  maxModelLen: number,
+): KvCapacityAssessment {
+  const base: KvCapacityAssessment = {
+    severity: "unknown",
+    fullSessionsFit: 0,
+    worstCaseRatio: 0,
+    kvTokensTotal: stats?.kvTokensTotal ?? 0,
+    maxModelLen,
+    maxNumSeqs: stats?.maxNumSeqs ?? 0,
+    message: "",
+  }
+  if (!stats || stats.kvTokensTotal <= 0 || maxModelLen <= 0) return base
+  const seqs = stats.maxNumSeqs > 0 ? stats.maxNumSeqs : 1
+  const fullSessionsFit = stats.kvTokensTotal / maxModelLen
+  const worstCaseRatio = stats.kvTokensTotal / (maxModelLen * seqs)
+  const kTok = Math.round(stats.kvTokensTotal / 1024)
+  const kLen = Math.round(maxModelLen / 1024)
+
+  if (fullSessionsFit >= seqs) {
+    return {
+      ...base,
+      severity: "ok",
+      fullSessionsFit,
+      worstCaseRatio,
+      maxNumSeqs: seqs,
+      message: `KV cache holds ${kTok}K tokens — fits worst case (${seqs}× ${kLen}K sessions)`,
+    }
+  }
+  if (fullSessionsFit >= 1) {
+    return {
+      ...base,
+      severity: "tight",
+      fullSessionsFit,
+      worstCaseRatio,
+      maxNumSeqs: seqs,
+      message: `KV cache holds ${kTok}K tokens — ${fullSessionsFit.toFixed(1)} full-length sessions fit, but not ${seqs} concurrent ones`,
+    }
+  }
+  return {
+    ...base,
+    severity: "starved",
+    fullSessionsFit,
+    worstCaseRatio,
+    maxNumSeqs: seqs,
+    message: `KV cache holds only ${kTok}K tokens — even ONE full ${kLen}K session cannot fit; long prompts will fail OOM. Lower ctx, use a smaller kv-cache-dtype, or free VRAM.`,
+  }
 }
 
 export interface FleetModelInfo {
@@ -267,6 +340,8 @@ export function parseRadianceStats(raw: unknown): LiveRadianceStats | null {
     kvTokensUsed: num("kv_tokens_used"),
     kvTokensTotal: num("kv_tokens_total"),
     kvTokensCached: num("kv_tokens_cached"),
+    kvTokensMax: num("kv_tokens_max"),
+    maxNumSeqs: num("max_num_seqs"),
     prefixHitRate: num("prefix_hit_rate"),
     linearHitRate: num("linear_hit_rate"),
     prefillTps: num("prefill_tps"),
@@ -465,6 +540,7 @@ export async function pollTelemetry(
   let loadSeconds: number | null = null
   let liveStats: LiveRadianceStats | null = null
   let fleet: FleetSnapshot | null = null
+  let modelsData: Array<{ id?: string; max_model_len?: number; load_seconds?: number; parent?: string }> = []
 
   const probeHost = getLocalProbeHost(serverHost)
   const headers: Record<string, string> = {}
@@ -496,9 +572,10 @@ export async function pollTelemetry(
         authRequired = true
       } else if (resp.ok) {
         const json = (await resp.json()) as {
-          data?: Array<{ id?: string; max_model_len?: number; load_seconds?: number }>
+          data?: Array<{ id?: string; max_model_len?: number; load_seconds?: number; parent?: string }>
         }
-        const first = json.data?.[0]
+        modelsData = json.data ?? []
+        const first = modelsData[0]
         if (first?.id) {
           apiReady = true
           loadedModelId = first.id
@@ -538,6 +615,15 @@ export async function pollTelemetry(
     })
     if (fleet) {
       loadedModelId = openFleetModel?.id ?? ""
+      // In fleet mode /v1/models lists every configured model (cold ones included), so the
+      // first entry is arbitrary. Resolve the resident model's own max_model_len — matching
+      // its canonical id or an alias entry pointing at it via `parent`.
+      if (openFleetModel) {
+        const entry =
+          modelsData.find((m) => m.id === openFleetModel.id) ??
+          modelsData.find((m) => m.parent === openFleetModel.id)
+        if (entry?.max_model_len) loadedMaxCtx = entry.max_model_len
+      }
     }
     if (!fleet || openFleetModel) {
       const statsPath = openFleetModel
@@ -1491,6 +1577,24 @@ export function deriveLanSubnet(lanIp: string): string {
   return `${m[1]}.${m[2]}.${m[3]}.0/24`
 }
 
+export function canUseNativeFleetForPreset(
+  preset: PresetItem | undefined,
+  cfg: RadTuiUserConfig,
+  extraFlags: readonly string[] = [],
+  singleMode = false,
+): boolean {
+  return Boolean(
+    preset?.inFleet &&
+      preset.fleetId &&
+      !singleMode &&
+      !extraFlags.includes("--ctx") &&
+      !extraFlags.includes("--kv") &&
+      (!cfg.ctxOverride || cfg.ctxOverride === preset.ctx) &&
+      (!cfg.kvOverride || cfg.kvOverride === preset.kv) &&
+      existsSync(PATHS.fleetYaml),
+  )
+}
+
 export function startRadianceServer(
   target: string,
   cfg: RadTuiUserConfig,
@@ -1500,11 +1604,13 @@ export function startRadianceServer(
 ): ChildProcess {
   const host = resolveBindHost(cfg.bindMode, telemetry)
   const args = [PATHS.serveScript, "start", target, "--host", host, "--port", String(cfg.port)]
-  if (cfg.ctxOverride && cfg.ctxOverride > 0) {
-    args.push("--ctx", String(cfg.ctxOverride))
-  }
-  if (cfg.kvOverride) {
-    args.push("--kv", cfg.kvOverride)
+  if (target !== "fleet") {
+    if (cfg.ctxOverride && cfg.ctxOverride > 0) {
+      args.push("--ctx", String(cfg.ctxOverride))
+    }
+    if (cfg.kvOverride) {
+      args.push("--kv", cfg.kvOverride)
+    }
   }
   if (cfg.apiKey.trim()) {
     args.push("--api-key", cfg.apiKey.trim())
@@ -1722,6 +1828,96 @@ export function runRadAutotune(
     onDone({ ok: rc === 0, code: rc, applied })
   })
   return child
+}
+
+export interface RadInfoStructuralParse {
+  formatOk: boolean
+  arch: string
+  tensorCount: number
+  modelName: string
+}
+
+/** Parse rad-info stdout into the structural facts conversion verification needs. */
+export function parseRadInfoOutput(text: string): RadInfoStructuralParse {
+  const archMatch = text.match(/^\s*architecture\s+(\S+)\s*$/m)
+  const modelMatch = text.match(/^\s*model\s+(\S+)\s*$/m)
+  const dataMatch = text.match(/^\s*data\s+\d+\s+[\d.]+\s*\S*\s+(\d+)\s*$/m)
+  return {
+    formatOk: /^\s*format\s+RAD2\b/m.test(text),
+    arch: archMatch?.[1] ?? "",
+    tensorCount: dataMatch ? Number(dataMatch[1]) : 0,
+    modelName: modelMatch?.[1] ?? "",
+  }
+}
+
+export interface RadContainerVerification {
+  ok: boolean
+  exists: boolean
+  sizeBytes: number
+  arch: string
+  tensorCount: number
+  problems: string[]
+  summary: string
+}
+
+/**
+ * Structural verification for a freshly converted .rad container.
+ * rad-convert exiting 0 alone proves nothing — the output can be missing,
+ * truncated, or structurally broken. This is the check that makes "Finished"
+ * honest: file present, plausible size, rad-info parses it as RAD2 with a
+ * real architecture and a non-empty tensor plane.
+ */
+export async function verifyRadContainer(radPath: string): Promise<RadContainerVerification> {
+  const problems: string[] = []
+  const res: RadContainerVerification = {
+    ok: false,
+    exists: false,
+    sizeBytes: 0,
+    arch: "",
+    tensorCount: 0,
+    problems,
+    summary: "",
+  }
+  if (!existsSync(radPath)) {
+    problems.push("output file was not created")
+    res.summary = problems[0]!
+    return res
+  }
+  res.exists = true
+  try {
+    res.sizeBytes = statSync(radPath).size
+  } catch {
+    problems.push("could not stat output file")
+    res.summary = problems[0]!
+    return res
+  }
+  if (res.sizeBytes < 64 * 1024 ** 2) {
+    problems.push(`suspiciously small (${(res.sizeBytes / 1024 ** 2).toFixed(1)} MiB — real containers are hundreds of MiB or more)`)
+  }
+
+  let parsed: RadInfoStructuralParse | null = null
+  try {
+    const { stdout } = await execFileAsync(PATHS.radInfoBin, [radPath], {
+      env: { ...process.env, RADIANCE_HOME: PATHS.radianceHome },
+      timeout: 20000,
+    })
+    parsed = parseRadInfoOutput(stdout)
+  } catch (err) {
+    problems.push(`rad-info could not read it: ${String(err).slice(0, 120)}`)
+  }
+  if (parsed) {
+    res.arch = parsed.arch
+    res.tensorCount = parsed.tensorCount
+    if (!parsed.formatOk) problems.push("not a valid RAD2 container")
+    if (!parsed.arch) problems.push("no architecture metadata")
+    if (parsed.tensorCount <= 0) problems.push("tensor plane is empty")
+  }
+
+  res.ok = res.exists && problems.length === 0
+  res.summary = res.ok
+    ? `${(res.sizeBytes / 1024 ** 3).toFixed(1)} GiB · ${res.arch} · ${res.tensorCount} tensors`
+    : problems.join("; ")
+  return res
 }
 
 export function readLogTail(maxLines = 120): string[] {
@@ -2352,6 +2548,30 @@ export interface DoctorCheck {
   fixHint?: string
 }
 
+export interface FleetConfigHealth {
+  missingIds: string[]
+  deadPrefixEntries: number
+  hardcodedMounts: number
+  entryCount: number
+}
+
+/** Pure fleet.yaml health analysis — separated from IO so it is unit-testable. */
+export function analyzeFleetConfigHealth(
+  fleetRaw: string,
+  entries: Pick<FleetYamlEntry, "id" | "radPath">[],
+  fileExists: (p: string) => boolean,
+): FleetConfigHealth {
+  const missingIds = entries.filter((e) => e.radPath && !fileExists(e.radPath)).map((e) => e.id)
+  const saveCount = (fleetRaw.match(/prefix-cache-save/g) ?? []).length
+  const mibCount = (fleetRaw.match(/prefix-cache-mib/g) ?? []).length
+  return {
+    missingIds,
+    deadPrefixEntries: Math.max(0, saveCount - mibCount),
+    hardcodedMounts: (fleetRaw.match(/^\s+model: \/mnt\//gm) ?? []).length,
+    entryCount: entries.length,
+  }
+}
+
 function isPortListening(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const sock = createConnection({ host: "127.0.0.1", port })
@@ -2435,6 +2655,85 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
           ? "Check GPU processes with rocm-smi before launching a 14+ GB model."
           : undefined,
   })
+
+  // 3b. Fleet config health — the failure modes that actually broke production:
+  // model files that don't exist (unmounted drive → cryptic death 30s into start),
+  // prefix-cache-save without prefix-cache-mib (server itself warns it saves nothing),
+  // and hardcoded /mnt paths that break when the drive mounts elsewhere.
+  {
+    let fleetRaw = ""
+    try {
+      fleetRaw = existsSync(PATHS.fleetYaml) ? readFileSync(PATHS.fleetYaml, "utf8") : ""
+    } catch {
+      // ignore
+    }
+    const fleetEntries = parseFleetYamlModels(PATHS.fleetYaml)
+    if (!fleetRaw || fleetEntries.length === 0) {
+      checks.push({
+        id: "fleet-config",
+        category: "Fleet Config",
+        status: "warn",
+        summary: fleetRaw ? "fleet.yaml present but no parseable model entries" : "no fleet.yaml — hot-swap fleet mode unavailable",
+        fixHint: `Check ${PATHS.fleetYaml}`,
+      })
+    } else {
+      const health = analyzeFleetConfigHealth(fleetRaw, fleetEntries, existsSync)
+      const problems: string[] = []
+      if (health.missingIds.length > 0) problems.push(`${health.missingIds.length}/${health.entryCount} model files missing (${health.missingIds.join(", ")})`)
+      if (health.deadPrefixEntries > 0) problems.push(`${health.deadPrefixEntries} entr${health.deadPrefixEntries === 1 ? "y" : "ies"} with prefix-cache-save but no prefix-cache-mib — saves nothing`)
+      if (health.hardcodedMounts > 0) problems.push(`${health.hardcodedMounts} hardcoded /mnt path${health.hardcodedMounts === 1 ? "" : "s"}`)
+      checks.push({
+        id: "fleet-config",
+        category: "Fleet Config",
+        status: health.missingIds.length > 0 ? "fail" : problems.length > 0 ? "warn" : "pass",
+        summary: problems.length > 0
+          ? problems.join(" · ")
+          : `${health.entryCount} fleet entries, all model files present`,
+        fixHint: health.missingIds.length > 0
+          ? "Mount the model drive or fix the paths — radiance --check does NOT verify model files exist, so the server dies cryptically ~30s into startup otherwise."
+          : health.deadPrefixEntries > 0
+            ? "Add prefix-cache-mib: <size> next to prefix-cache-save, or drop the dead key (autotune emits this — see Phase 2 fix)."
+            : health.hardcodedMounts > 0
+              ? "Prefer ${RADIANCE_RAD_DIR} over absolute /mnt paths — they break when the drive mounts elsewhere or not at all."
+              : undefined,
+      })
+    }
+  }
+
+  // 3c. KV cache backing — the exact starvation that made long prompts OOM while
+  // the server reported healthy. Only assessable against a live server.
+  {
+    if (tel.serverRunning && tel.liveStats && tel.liveStats.kvTokensTotal > 0) {
+      const cap = assessKvCapacity(tel.liveStats, tel.loadedMaxCtx)
+      checks.push({
+        id: "kv-capacity",
+        category: "KV Cache Headroom",
+        status: cap.severity === "starved" ? "fail" : cap.severity === "tight" ? "warn" : "pass",
+        summary: cap.message || "KV capacity unknown",
+        fixHint:
+          cap.severity === "starved"
+            ? "Long prompts will hard-fail OOM at request time. Shrink KV footprint (kv-cache-dtype i4r, vision-tower-placement: ram), free VRAM, or lower max-model-len — then restart."
+            : cap.severity === "tight"
+              ? "Concurrent full-length sessions will OOM. Consider i4r KV dtype or fewer max-num-seqs."
+              : undefined,
+      })
+    } else if (tel.serverRunning) {
+      checks.push({
+        id: "kv-capacity",
+        category: "KV Cache Headroom",
+        status: "warn",
+        summary: "server running but KV capacity stats unavailable — cannot verify backing",
+        fixHint: "Check /stats on the server; older radiance builds may not expose kv_tokens_total.",
+      })
+    } else {
+      checks.push({
+        id: "kv-capacity",
+        category: "KV Cache Headroom",
+        status: "pass",
+        summary: "server not running — backing is assessed live in the Models tab when serving",
+      })
+    }
+  }
 
   // 4. RLIMIT_MEMLOCK
   let memlockDesc = "unknown"

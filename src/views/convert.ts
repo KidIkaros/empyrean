@@ -12,6 +12,7 @@ import {
   type RecipeItem,
   runRadConvert,
   runRadConvertPlanCheck,
+  verifyRadContainer,
 } from "../system.ts"
 
 export interface ConvertState {
@@ -192,10 +193,31 @@ export function startConversion(
     (rc) => {
       st.running = false
       st.child = null
-      st.statusLine = rc === 0 ? `Finished! Ready to serve: ${basename(st.outputPath)}` : `Conversion stopped (exit ${rc})`
-      st.logLines.push(st.statusLine)
-      if (rc === 0) onFinishedOk?.(st.outputPath)
+      if (rc !== 0) {
+        st.statusLine = `Conversion failed (exit ${rc}) — see log above`
+        st.logLines.push(st.statusLine)
+        onRedraw()
+        return
+      }
+      // Exit code 0 proves nothing by itself — verify the container is structurally
+      // sound before telling the user it is ready to serve.
+      st.statusLine = "Verifying container..."
+      st.logLines.push("=== verification ===")
       onRedraw()
+      void verifyRadContainer(st.outputPath).then((verdict) => {
+        if (verdict.ok) {
+          st.statusLine = `Finished & verified: ${basename(st.outputPath)} (${verdict.summary})`
+          st.logLines.push(`✓ verified: ${verdict.summary}`)
+          st.logLines.push(st.statusLine)
+          onFinishedOk?.(st.outputPath)
+        } else {
+          st.statusLine = `Conversion produced a broken container: ${verdict.summary}`
+          st.logLines.push(`✗ verification failed: ${verdict.summary}`)
+          st.logLines.push("The output file is NOT safe to serve. Check the recipe and source model, then reconvert.")
+          st.logLines.push(st.statusLine)
+        }
+        onRedraw()
+      })
     },
   )
 }
@@ -417,35 +439,43 @@ export function renderConvertView(
   const showLog = st.running || st.logLines.length > 0
   const [summaryRect, editRect, logRect] = split(contentRect, "rows", [showLog ? 9 : 12, st.editingOutput ? 2 : 1, -1], 1)
 
+  const conversionFailed =
+    st.statusLine.startsWith("Conversion failed") || st.statusLine.startsWith("Conversion produced")
   const preflightTone = st.running
     ? "warning"
-    : st.statusLine.startsWith("Finished")
-      ? "success"
-      : st.planChecking
-        ? "warning"
-        : st.planResult?.ok
-          ? "success"
-          : st.planResult && !st.planResult.ok
-            ? "error"
-            : "primary"
+    : conversionFailed
+      ? "error"
+      : st.statusLine.startsWith("Finished")
+        ? "success"
+        : st.planChecking
+          ? "warning"
+          : st.planResult?.ok
+            ? "success"
+            : st.planResult && !st.planResult.ok
+              ? "error"
+              : "primary"
   const preflightLabel = st.running
     ? "Conversion running — wait for verification or press Esc to cancel"
-    : st.statusLine.startsWith("Finished")
-      ? st.statusLine
-      : st.planChecking
-        ? "Running rad-convert --plan-only pre-flight check..."
-        : st.planResult?.ok
-          ? `✓ Pre-flight passed (${st.planResult.summary}) · Press Enter to start converting`
-          : st.planResult && !st.planResult.ok
-            ? `✗ Pre-flight refused: ${st.planResult.error}`
-            : `${st.statusLine} · Press Enter to start converting`
+    : conversionFailed
+      ? `✗ ${st.statusLine}`
+      : st.statusLine.startsWith("Finished")
+        ? st.statusLine
+        : st.planChecking
+          ? "Running rad-convert --plan-only pre-flight check..."
+          : st.planResult?.ok
+            ? `✓ Pre-flight passed (${st.planResult.summary}) · Press Enter to start converting`
+            : st.planResult && !st.planResult.ok
+              ? `✗ Pre-flight refused: ${st.planResult.error}`
+              : `${st.statusLine} · Press Enter to start converting`
   const preflightStatus = st.running || st.planChecking
     ? "warn"
-    : st.statusLine.startsWith("Finished") || st.planResult?.ok
-      ? "ok"
-      : st.planResult && !st.planResult.ok
-        ? "error"
-        : "info"
+    : conversionFailed
+      ? "error"
+      : st.statusLine.startsWith("Finished") || st.planResult?.ok
+        ? "ok"
+        : st.planResult && !st.planResult.ok
+          ? "error"
+          : "info"
 
   if (summaryRect) {
     const spec: Spec = {

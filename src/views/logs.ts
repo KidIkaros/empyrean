@@ -1,7 +1,7 @@
 import { createStateStore, type Spec } from "@json-render/core"
 import { drawBox, drawMeter, drawSparkline, type Frame, type Rect, ScrollArea, split, Table, text, truncate } from "tui"
 import { renderGenUiSpec } from "../genui/renderer.ts"
-import { type BenchContender, readLogTail, type TelemetrySnapshot } from "../system.ts"
+import { assessKvCapacity, type BenchContender, readLogTail, type TelemetrySnapshot } from "../system.ts"
 
 export type LogFilterMode = "all" | "errors" | "requests"
 
@@ -163,7 +163,9 @@ export function renderLogsBenchView(
 
   if (hasLiveQueue && queueRect && tel?.liveStats) {
     const s = tel.liveStats
-    const hasAlert = Boolean(s.stallAlert)
+    const cap = assessKvCapacity(s, tel.loadedMaxCtx)
+    const capAlert = cap.severity === "starved" || cap.severity === "tight"
+    const hasAlert = Boolean(s.stallAlert) || cap.severity === "starved"
     const qInner = drawBox(frame.cells, queueRect, {
       border: "rounded",
       title: hasAlert ? " ⚠ Live Queue & Stall Alert " : " Live Queue & Cache Health ",
@@ -173,20 +175,26 @@ export function renderLogsBenchView(
     const summaryLine = `KV ${(s.kvUtil * 100).toFixed(0)}% (${s.kvTokensUsed}/${s.kvTokensTotal}) · Prefix ${(s.prefixHitRate * 100).toFixed(0)}% · Ckpt Evict ${s.ckptEvictionsStoreFull} · Decode ${s.decodeTps.toFixed(1)} tok/s · Draft ${(s.draftAccept * 100).toFixed(0)}%`
     text(frame, qInner.x + 1, qInner.y, truncate(summaryLine, qInner.columns - 2), frame.theme.info)
     if (qInner.rows >= 2) {
+      const capLine =
+        cap.severity !== "unknown"
+          ? `${cap.severity === "ok" ? "✓" : "⚠"} Capacity: ${cap.message}`
+          : ""
       const reqSummary =
-        s.stallAlert ||
-        (s.requests.length > 0
-          ? s.requests
-              .slice(0, 2)
-              .map((r) => `#${r.id} ${r.state} ${r.prompt}->${r.output}tok ${r.tps.toFixed(1)}t/s ${Math.round(r.ageS)}s`)
-              .join("  |  ")
-          : `Idle (${s.totalRequests} completed requests)`)
+        capAlert && capLine
+          ? capLine
+          : s.stallAlert ||
+            (s.requests.length > 0
+              ? s.requests
+                  .slice(0, 2)
+                  .map((r) => `#${r.id} ${r.state} ${r.prompt}->${r.output}tok ${r.tps.toFixed(1)}t/s ${Math.round(r.ageS)}s`)
+                  .join("  |  ")
+              : `Idle (${s.totalRequests} completed requests)`)
       text(
         frame,
         qInner.x + 1,
         qInner.y + 1,
         truncate(reqSummary, qInner.columns - 2),
-        hasAlert ? frame.theme.warning : frame.theme.muted,
+        capAlert || s.stallAlert ? frame.theme.warning : frame.theme.muted,
       )
     }
   }

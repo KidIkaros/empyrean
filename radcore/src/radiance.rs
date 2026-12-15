@@ -126,6 +126,7 @@ pub async fn probe_radiance(fallback_port: u16, api_key: Option<&str>) -> Radian
     let mut loaded_model_id = String::new();
     let mut loaded_max_ctx = 0u64;
     let mut load_seconds = None;
+    let mut models_data: Vec<serde_json::Value> = Vec::new();
 
     let mut req = client.get(format!("{base}/v1/models"));
     if let Some(ref k) = key {
@@ -136,15 +137,18 @@ pub async fn probe_radiance(fallback_port: u16, api_key: Option<&str>) -> Radian
             auth_required = true;
         } else if resp.status().is_success() {
             if let Ok(v) = resp.json::<serde_json::Value>().await {
-                if let Some(first) = v.get("data").and_then(|d| d.as_array()).and_then(|a| a.first()) {
-                    if let Some(id) = first.get("id").and_then(|s| s.as_str()) {
-                        api_ready = true;
-                        loaded_model_id = id.to_string();
-                        loaded_max_ctx = first
-                            .get("max_model_len")
-                            .and_then(|n| n.as_u64())
-                            .unwrap_or(0);
-                        load_seconds = first.get("load_seconds").and_then(|n| n.as_f64());
+                if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                    models_data = arr.clone();
+                    if let Some(first) = arr.first() {
+                        if let Some(id) = first.get("id").and_then(|s| s.as_str()) {
+                            api_ready = true;
+                            loaded_model_id = id.to_string();
+                            loaded_max_ctx = first
+                                .get("max_model_len")
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0);
+                            load_seconds = first.get("load_seconds").and_then(|n| n.as_f64());
+                        }
                     }
                 }
             }
@@ -190,6 +194,25 @@ pub async fn probe_radiance(fallback_port: u16, api_key: Option<&str>) -> Radian
 
         if fleet.is_some() {
             loaded_model_id = open_fleet_id.clone().unwrap_or_default();
+            if let Some(ref open_id) = open_fleet_id {
+                // In fleet mode /v1/models lists every configured model (cold ones included),
+                // so data[0] is arbitrary. Resolve the resident model's own entry — matching
+                // either its canonical id or an alias entry pointing at it via `parent`.
+                let entry = models_data
+                    .iter()
+                    .find(|m| m.get("id").and_then(|s| s.as_str()) == Some(open_id.as_str()))
+                    .or_else(|| {
+                        models_data
+                            .iter()
+                            .find(|m| m.get("parent").and_then(|s| s.as_str()) == Some(open_id.as_str()))
+                    });
+                if let Some(m) = entry {
+                    loaded_max_ctx = m
+                        .get("max_model_len")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(loaded_max_ctx);
+                }
+            }
         }
 
         if fleet.is_none() || open_fleet_id.is_some() {

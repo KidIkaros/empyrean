@@ -27,6 +27,7 @@ import {
   buildEndpointInfo,
   buildOmhConfigSnippets,
   buildVallumBridgeCommand,
+  canUseNativeFleetForPreset,
   computeStreamStats,
   discoverPresets,
   discoverRecipes,
@@ -1215,4 +1216,12 @@ test("dogfood regressions: modals, stopped chat nav, HF hub hints, fit normaliza
   assert.ok(narrowText.includes("[1]Models"))
   assert.ok(narrowText.includes("[5]Logs"))
   assert.ok(narrowLines[23]!.includes("ctrl+k commands"), `Expected intact footer at 80x24, got: ${narrowLines[23]}`)
+
+  // 6. canUseNativeFleetForPreset honors fleet.yaml when ctxOverride === preset.ctx (default 65536)
+  const fleetPreset = presets.find((p) => p.inFleet && p.fleetId && p.ctx === 65536)
+  if (fleetPreset) {
+    assert.equal(canUseNativeFleetForPreset(fleetPreset, { ...DEFAULT_USER_CONFIG, ctxOverride: 65536 }), true)
+    assert.equal(canUseNativeFleetForPreset(fleetPreset, { ...DEFAULT_USER_CONFIG, ctxOverride: 32768 }), false)
+    assert.equal(canUseNativeFleetForPreset(fleetPreset, { ...DEFAULT_USER_CONFIG, ctxOverride: 65536 }, ["--ctx", "65536"]), false)
+  }
 })

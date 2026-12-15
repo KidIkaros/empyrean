@@ -33,6 +33,7 @@ import { basename as pathBasename, join as pathJoin } from "node:path"
 import {
   buildEndpointInfo,
   buildOmhConfigSnippets,
+  canUseNativeFleetForPreset,
   deriveLanSubnet,
   discoverConvertSources,
   discoverPresets,
@@ -468,17 +469,8 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
   const pickedPreset = presets.find(
     (p) => p.id === target || p.fleetId === target || p.fleetAliases?.includes(target) || p.radPath === target,
   )
-  const useNativeScheduler = Boolean(
-    target !== "fleet" &&
-      !singleMode &&
-      !extraFlags.includes("--ctx") &&
-      !extraFlags.includes("--kv") &&
-      !cfg.ctxOverride &&
-      !cfg.kvOverride &&
-      pickedPreset?.inFleet &&
-      pickedPreset.fleetId &&
-      fsExists(PATHS.fleetYaml),
-  )
+  const useNativeScheduler =
+    target !== "fleet" && canUseNativeFleetForPreset(pickedPreset, cfg, extraFlags, singleMode)
 
   if (useNativeScheduler && tel.serverRunning && tel.fleet && pickedPreset?.fleetId) {
     const res = await manageFleetModel(cfg, tel, pickedPreset.fleetId, "load")
@@ -504,11 +496,13 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
   if (!extraFlags.includes("--port")) {
     scriptArgs.push("--port", String(cfg.port))
   }
-  if (!extraFlags.includes("--ctx") && cfg.ctxOverride && cfg.ctxOverride > 0) {
-    scriptArgs.push("--ctx", String(cfg.ctxOverride))
-  }
-  if (!extraFlags.includes("--kv") && cfg.kvOverride) {
-    scriptArgs.push("--kv", cfg.kvOverride)
+  if (!useNativeScheduler && launchTarget !== "fleet") {
+    if (!extraFlags.includes("--ctx") && cfg.ctxOverride && cfg.ctxOverride > 0) {
+      scriptArgs.push("--ctx", String(cfg.ctxOverride))
+    }
+    if (!extraFlags.includes("--kv") && cfg.kvOverride) {
+      scriptArgs.push("--kv", cfg.kvOverride)
+    }
   }
   if (!extraFlags.includes("--api-key") && cfg.apiKey.trim()) {
     scriptArgs.push("--api-key", cfg.apiKey.trim())

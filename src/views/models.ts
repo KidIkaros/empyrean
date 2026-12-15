@@ -2,7 +2,13 @@ import { createStateStore, type Spec } from "@json-render/core"
 import { Dialog, drawBox, type Frame, Input, type Key, Listbox, type Rect, split, text, truncate } from "tui"
 import { type BindMode, type RadTuiUserConfig } from "../config.ts"
 import { renderGenUiSpec, renderJsonRenderTuiSpec } from "../genui/renderer.ts"
-import { buildEndpointInfo, type FleetModelInfo, type PresetItem, type TelemetrySnapshot } from "../system.ts"
+import {
+  assessKvCapacity,
+  buildEndpointInfo,
+  type FleetModelInfo,
+  type PresetItem,
+  type TelemetrySnapshot,
+} from "../system.ts"
 
 export interface ModelsState {
   presets: PresetItem[]
@@ -204,23 +210,29 @@ export function renderModelsView(
         (tel.serverTarget === preset!.id || tel.loadedModelId === preset!.modelId || tel.serverTarget === preset!.radPath)
   )
 
+  const kvCap = tel.apiReady && tel.liveStats ? assessKvCapacity(tel.liveStats, tel.loadedMaxCtx) : null
+  const kvStarved = kvCap?.severity === "starved"
+  const kvTight = kvCap?.severity === "tight"
+
   const actionHint = st.busyMessage
     ? st.busyMessage
-    : tel.fleet
-      ? !preset
-        ? "Press [r] to rescan local PC & SSD drives for .rad containers."
-        : !fleetEntry
-          ? `Found on disk (${preset.driveLabel || "local"}) — Enter = Auto-Tune & Load into VRAM.`
-          : isFleetResident
-            ? `● LIVE now · Enter = Open Chat · [u] = Unload VRAM to standby · [x] = Stop server`
-            : isFleetLoading
-              ? `◐ Loading into VRAM (${fleetEntry.loadPhase || "preparing"})...`
-              : `○ Standby · Enter = Load & Hot-Swap · [t] = Auto-Tune`
-      : isThisRunning
-        ? `● LIVE now · Enter = Stop & free GPU memory · [x] = Stop server`
-        : tel.serverRunning
-          ? `Another model is running · Enter = Switch to ${preset?.friendlyName ?? "this model"}`
-          : `Ready · Enter = Start ${preset?.friendlyName ?? "this model"} on ${describeBindMode(cfg.bindMode, tel, cfg.port)} (auto-switch enabled)`
+    : kvStarved
+      ? `⚠ ${kvCap!.message}`
+      : tel.fleet
+        ? !preset
+          ? "Press [r] to rescan local PC & SSD drives for .rad containers."
+          : !fleetEntry
+            ? `Found on disk (${preset.driveLabel || "local"}) — Enter = Auto-Tune & Load into VRAM.`
+            : isFleetResident
+              ? `● LIVE now · Enter = Open Chat · [u] = Unload VRAM to standby · [x] = Stop server`
+              : isFleetLoading
+                ? `◐ Loading into VRAM (${fleetEntry.loadPhase || "preparing"})...`
+                : `○ Standby · Enter = Load & Hot-Swap · [t] = Auto-Tune`
+        : isThisRunning
+          ? `● LIVE now · Enter = Stop & free GPU memory · [x] = Stop server`
+          : tel.serverRunning
+            ? `Another model is running · Enter = Switch to ${preset?.friendlyName ?? "this model"}`
+            : `Ready · Enter = Start ${preset?.friendlyName ?? "this model"} on ${describeBindMode(cfg.bindMode, tel, cfg.port)} (auto-switch enabled)`
 
   const [telStripRect, detailRect] =
     rightRect.rows >= 22 ? split(rightRect, "rows", [6, -1], 0) : [null, rightRect]
@@ -275,6 +287,17 @@ export function renderModelsView(
           items: preset
             ? [
                 { key: "GPU Fit", value: preset.vramNote },
+                ...(kvCap && kvCap.severity !== "unknown"
+                  ? [
+                      {
+                        key: "KV Capacity",
+                        value:
+                          kvCap.severity === "ok"
+                            ? `✓ ${kvCap.message}`
+                            : `⚠ ${kvCap.message}`,
+                      },
+                    ]
+                  : []),
                 {
                   key: "Hermes Quality",
                   value: preset.benchScore ? `${preset.benchScore} agentic tasks passed` : preset.inFleet ? "Auto-switch ready" : "Auto-discovered on disk",
@@ -294,9 +317,9 @@ export function renderModelsView(
       "action-banner": {
         type: "AlertBanner",
         props: {
-          title: isThisRunning ? "Live Now" : tel.fleet ? "Instant Switch" : "How to Start",
+          title: kvStarved ? "KV Cache Starved" : isThisRunning ? "Live Now" : tel.fleet ? "Instant Switch" : "How to Start",
           message: actionHint,
-          severity: st.busyMessage ? "warning" : isThisRunning ? "success" : "info",
+          severity: kvStarved ? "error" : kvTight ? "warning" : st.busyMessage ? "warning" : isThisRunning ? "success" : "info",
         },
       },
     },

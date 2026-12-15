@@ -1,4 +1,4 @@
-import { createFilter, Dialog, drawMatches, type Frame, Input, text, truncate } from "tui"
+import { createFilter, Dialog, drawMatches, type Frame, Input, matchesShortcut, text, truncate } from "tui"
 
 export interface PaletteAction {
   id: string
@@ -77,7 +77,7 @@ export function renderCommandPalette(
         if (!open) onClose()
       },
       keys: (key) => {
-        if (key.name === "escape" || (key.ctrl && key.name === "k")) {
+        if (key.name === "escape" || matchesShortcut(key, "ctrl+k")) {
           onClose()
           return true
         }
@@ -93,7 +93,7 @@ export function renderCommandPalette(
           }
           return true
         }
-        if (key.name === "return" || key.name === "enter") {
+        if (key.name === "enter") {
           const chosen = matches[st.selectedIndex] ?? matches[0]
           onClose()
           chosen?.run()

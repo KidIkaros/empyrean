@@ -22,6 +22,7 @@ import { type BindMode, loadUserConfig, PATHS, type RadTuiUserConfig, saveUserCo
 import { searchHfModels } from "./hf.ts"
 import { findRadcoreBin, runRadcorePreflight, startRadcoreWatch } from "./radcore.ts"
 import {
+  canUseNativeFleetForPreset,
   discoverConvertSources,
   discoverPresets,
   discoverRecipes,
@@ -408,13 +409,7 @@ export function createRadTuiApp(
   const startModelById = (targetId: string) => {
     const preset = ctx.models.presets.find((p) => p.id === targetId)
     const friendly = preset?.friendlyName ?? targetId
-    const canNativeAutoSwitch = Boolean(
-      preset?.inFleet &&
-        preset.fleetId &&
-        existsSync(PATHS.fleetYaml) &&
-        !ctx.userConfig.ctxOverride &&
-        !ctx.userConfig.kvOverride,
-    )
+    const canNativeAutoSwitch = canUseNativeFleetForPreset(preset, ctx.userConfig)
 
     if (ctx.telemetry.fleet) {
       const fm = preset ? matchFleetEntry(preset, ctx.telemetry) : undefined
@@ -1265,7 +1260,9 @@ export function createRadTuiApp(
                     maxCtx: targetCtx,
                     setFlags: rec?.requiredSetFlags,
                     quantFlags: getEffectiveQuantFlags(sel.convertSource, rec?.name ?? "(pack-as-is)"),
-                  }).then((r) => r || runRadConvertPlanCheck({
+                  }).then((r) => r
+                    ? { ok: r.ok, estimatedSize: r.estimated_size, summary: r.summary, error: r.error }
+                    : runRadConvertPlanCheck({
                     sourcePath: sel.convertSource!.path,
                     outputPath: "/tmp/preflight.rad",
                     recipePath: rec?.path ?? "",

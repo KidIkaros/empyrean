@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, statfsSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { promisify } from "node:util"
 import { discoverModelRoots, PATHS, type RadTuiUserConfig } from "./config.ts"
-import { type RecipeItem, runRadAutotune, runRadConvert } from "./system.ts"
+import { type RecipeItem, runRadAutotune, runRadConvert, verifyRadContainer } from "./system.ts"
 
 const execFileAsync = promisify(execFile)
 
@@ -670,44 +670,54 @@ export function runDownloadAndAutoConvert(
         (line) => hooks.onOutput(line),
         (tuneRes) => {
           activeChild = null
-          hooks.onDone({
-            ok: true,
-            finalRadPath,
-            converted,
-            code: 0,
-            message: tuneRes.ok
-              ? `Ready in Fleet (autotuned): ${basename(finalRadPath)}`
-              : `${baseMessage} (autotune warning: exit ${tuneRes.code})`,
-          })
+          if (tuneRes.ok) {
+            hooks.onDone({
+              ok: true,
+              finalRadPath,
+              converted,
+              code: 0,
+              message: `Ready in Fleet (autotuned): ${basename(finalRadPath)}`,
+            })
+          } else {
+            // The container itself is fine — be explicit about what did NOT happen
+            // instead of burying it as a parenthetical warning on a success message.
+            hooks.onDone({
+              ok: false,
+              finalRadPath,
+              converted,
+              code: tuneRes.code,
+              message: `${basename(finalRadPath)} converted fine, but auto-tune FAILED (exit ${tuneRes.code}) — it is NOT in the Fleet and will not hot-swap. Inspect: radtui autotune ${basename(finalRadPath)} --apply`,
+            })
+          }
         },
       )
       activeChild = tuneChild
     }
 
-    // Already .rad -> verify with rad-info and autotune into Fleet
+    // Already .rad -> verify the container structurally before trusting it
     if (plan.inspection.format === "rad") {
       const foundRad = findDownloadedRadFile(plan.downloadDir, plan.selectedFile) || plan.outputRadPath
       hooks.onPhase("Verifying .rad container...")
-      void execFileAsync(PATHS.radInfoBin, [foundRad], {
-        env: { ...process.env, RADIANCE_HOME: PATHS.radianceHome },
-        timeout: 15000,
+      void verifyRadContainer(foundRad).then((verdict) => {
+        if (!verdict.ok) {
+          activeChild = null
+          hooks.onOutput(`✗ verification failed: ${verdict.summary}`)
+          hooks.onDone({
+            ok: false,
+            finalRadPath: "",
+            converted: false,
+            code: 1,
+            message: `Downloaded .rad failed verification: ${verdict.summary}`,
+          })
+          return
+        }
+        hooks.onOutput(`✓ verified: ${verdict.summary}`)
+        finishWithOptionalAutotune(
+          foundRad,
+          false,
+          `Already Radiance (.rad) — verified, ready to serve: ${basename(foundRad)}`,
+        )
       })
-        .then(({ stdout }) => {
-          hooks.onOutput("=== rad-info verification ===")
-          for (const l of stdout.split("\n").slice(0, 14)) {
-            if (l.trim()) hooks.onOutput(l)
-          }
-        })
-        .catch((err) => {
-          hooks.onOutput(`rad-info check warning: ${String(err)}`)
-        })
-        .finally(() => {
-          finishWithOptionalAutotune(
-            foundRad,
-            false,
-            `Already Radiance (.rad) — ready to serve: ${basename(foundRad)}`,
-          )
-        })
       return
     }
 
@@ -758,11 +768,27 @@ export function runDownloadAndAutoConvert(
           return
         }
         if (convCode === 0) {
-          finishWithOptionalAutotune(
-            plan.outputRadPath,
-            true,
-            `Downloaded & auto-converted to .rad — ready to serve: ${basename(plan.outputRadPath)}`,
-          )
+          hooks.onPhase("Verifying converted container...")
+          void verifyRadContainer(plan.outputRadPath).then((verdict) => {
+            activeChild = null
+            if (!verdict.ok) {
+              hooks.onOutput(`✗ verification failed: ${verdict.summary}`)
+              hooks.onDone({
+                ok: false,
+                finalRadPath: "",
+                converted: false,
+                code: 1,
+                message: `Conversion produced a broken container (${verdict.summary}); raw files kept at ${plan.downloadDir}`,
+              })
+              return
+            }
+            hooks.onOutput(`✓ verified: ${verdict.summary}`)
+            finishWithOptionalAutotune(
+              plan.outputRadPath,
+              true,
+              `Downloaded & auto-converted to .rad — verified, ready to serve: ${basename(plan.outputRadPath)}`,
+            )
+          })
           return
         }
         hooks.onDone({
