@@ -43,6 +43,8 @@ void usage() {
         "      --ram-gib F          override detected available host RAM in GiB\n"
         "      --emit-yaml FILE     write standalone single-model YAML to FILE\n"
         "      --fleet-yaml FILE    target fleet.yaml to inspect/update\n"
+                "      --persist-prefix-cache  emit prefix-cache-save/mib (persists conversations to disk\n"
+        "                             as invertible token ids — opt-in, off by default)\n"
         "      --apply              upsert tuned entry into --fleet-yaml (and gpu0-exclusive group).\n"
         "                         Existing entries merge: hand-set keys are preserved, only\n"
         "                         missing keys are filled. Use --force to replace in full.\n"
@@ -293,7 +295,7 @@ double kv_pool_mib(const ContainerProfile& cp, int64_t ctx, int seqs, const std:
 }
 
 TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std::string& profile,
-                          int64_t vram_mib, int64_t avail_ram_mib,
+                          int64_t vram_mib, int64_t avail_ram_mib, bool persist_prefix_cache,
                           const std::vector<std::string>& aliases) {
     TunedPlan pl;
     pl.vram_mib = vram_mib;
@@ -421,7 +423,7 @@ TunedPlan synthesize_plan(const ContainerProfile& cp, int64_t req_ctx, const std
     pl.untuned_vram_gib = (raw_weight_mib + raw_kv_mib + arena_mib(pl.target_ctx, pl.max_num_seqs)) / 1024.0;
     pl.vram_saved_gib = std::max(0.0, pl.untuned_vram_gib - pl.est_vram_gib);
 
-    if (profile == "agent" && !pl.kv_streaming) {
+    if (profile == "agent" && !pl.kv_streaming && persist_prefix_cache) {
         pl.prefix_cache_save = "${RADIANCE_STATE_DIR}/" + cp.id + "-prefix.cache";
         /* prefix-cache-save is dead config without prefix-cache-mib (the host tier it
          * persists) — the server itself warns it "saves nothing". Size the tier for the
@@ -500,6 +502,13 @@ std::string render_model_block(const ContainerProfile& cp, const TunedPlan& pl,
     }
     os << "    metadata:\n";
     os << "      autotuned: true\n";
+    /* Calibration provenance: what this run predicted the server would provision.
+     * The TUI doctor compares the live measured KV backing against these and reports
+     * drift — the feedback loop that keeps the memory model honest. Keys are prefixed
+     * so they read as autotune's claim, not the config's promise. */
+    const double pred_kv_mib = kv_pool_mib(cp, pl.target_ctx, pl.max_num_seqs, pl.kv_cache_dtype);
+    os << "      autotune-kv-tokens: " << (long long)(pl.target_ctx * std::max(1, pl.max_num_seqs)) << "\n";
+    os << "      autotune-kv-mib: " << (long long)std::ceil(pred_kv_mib) << "\n";
     if (pl.recommend_cpu_tail) os << "      cpu_tail_recommended: true\n";
     os << "      arch: " << (cp.arch.empty() ? "unknown" : cp.arch) << "\n";
     return os.str();
@@ -554,6 +563,64 @@ std::vector<std::string> parse_alias_list(const std::string& line) {
     }
     if (!cur.empty()) out.push_back(cur);
     return out;
+}
+
+/* Recompute the autotune-kv-tokens/autotune-kv-mib prediction metadata from the EFFECTIVE
+ * values in a finalised entry block. The prediction must describe the config as written —
+ * in merge mode the user's hand-tuned ctx/seqs/dtype win over the plan, so keys rendered
+ * from the plan alone would predict a configuration the server never runs. */
+void refresh_prediction_metadata(std::vector<std::string>& entry, const ContainerProfile& cp) {
+    int64_t ctx = 65536, seqs = 1;
+    std::string dtype = "i8";
+    int meta_idx = -1, meta_end = -1;
+    for (size_t i = 1; i < entry.size(); ++i) {
+        const std::string& l = entry[i];
+        if (l.rfind("    max-model-len:", 0) == 0) ctx = std::atoll(l.c_str() + 18);
+        else if (l.rfind("    max-num-seqs:", 0) == 0) seqs = std::atoll(l.c_str() + 17);
+        else if (l.rfind("    kv-cache-dtype:", 0) == 0) {
+            dtype = l.substr(19);
+            while (!dtype.empty() && dtype.back() == ' ') dtype.pop_back();
+        } else if (l.rfind("    metadata:", 0) == 0) {
+            meta_idx = (int)i;
+            meta_end = (int)entry.size();
+            for (size_t j = i + 1; j < entry.size(); ++j) {
+                const std::string& ml = entry[j];
+                if (ml.size() >= 5 && ml[0] == ' ' && ml[1] == ' ' && ml[2] == ' ' && ml[3] == ' ' &&
+                    std::isspace((unsigned char)ml[4])) continue; /* still inside metadata */
+                meta_end = (int)j;
+                break;
+            }
+        }
+    }
+    if (ctx <= 0) ctx = 65536;
+    if (seqs <= 0) seqs = 1;
+    const long long tokens = (long long)ctx * (long long)seqs;
+    const long long mib = (long long)std::ceil(kv_pool_mib(cp, ctx, (int)seqs, dtype));
+    const std::string tok_line = "      autotune-kv-tokens: " + std::to_string(tokens);
+    const std::string mib_line = "      autotune-kv-mib: " + std::to_string(mib);
+
+    bool wrote_tok = false, wrote_mib = false;
+    if (meta_idx >= 0) {
+        for (int i = meta_idx + 1; i < meta_end; ++i) {
+            if (entry[(size_t)i].rfind("      autotune-kv-tokens:", 0) == 0) {
+                entry[(size_t)i] = tok_line;
+                wrote_tok = true;
+            } else if (entry[(size_t)i].rfind("      autotune-kv-mib:", 0) == 0) {
+                entry[(size_t)i] = mib_line;
+                wrote_mib = true;
+            }
+        }
+        std::vector<std::string> ins;
+        if (!wrote_tok) ins.push_back(tok_line);
+        if (!wrote_mib) ins.push_back(mib_line);
+        if (!ins.empty())
+            entry.insert(entry.begin() + meta_end, ins.begin(), ins.end());
+    } else {
+        entry.push_back("    metadata:");
+        entry.push_back("      autotuned: true");
+        entry.push_back(tok_line);
+        entry.push_back(mib_line);
+    }
 }
 
 /* Merge two entry blocks key by key. Existing (user/Hand-tuned) values win for every key
@@ -625,7 +692,8 @@ std::vector<std::string> merge_entry_blocks(const std::vector<std::string>& old_
 
 bool upsert_fleet_yaml(const std::string& fleet_path, const std::string& model_id,
                        const std::string& model_block, std::string* err_out,
-                       bool force = false, std::string* report_out = nullptr) {
+                       bool force = false, std::string* report_out = nullptr,
+                       const ContainerProfile* cp = nullptr) {
     std::ifstream in(fleet_path);
     if (!in) {
         *err_out = "could not open " + fleet_path;
@@ -692,6 +760,7 @@ bool upsert_fleet_yaml(const std::string& fleet_path, const std::string& model_i
                 *report_out = rs.str();
             }
         }
+        if (cp) refresh_prediction_metadata(entry_lines, *cp);
         for (int i = 0; i < existing_start; ++i) out.push_back(lines[(size_t)i]);
         for (const std::string& bl : entry_lines) out.push_back(bl);
         for (int i = existing_end; i < (int)lines.size(); ++i) out.push_back(lines[(size_t)i]);
@@ -772,6 +841,11 @@ int main(int argc, char** argv) {
     int64_t req_ctx = 65536;
     double vram_gib_ov = -1.0, ram_gib_ov = -1.0;
     bool apply = false, force = false, tune_kernels = false, as_json = false;
+    /* --persist-prefix-cache: the ONLY way prefix persistence is emitted. The engine
+     * defaults it off for a reason: the file holds every conversation's token ids,
+     * invertible to plaintext with the model vocab. Defaulting it ON in generated
+     * configs would silently invert the engine's privacy posture. */
+    bool persist_prefix_cache = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -787,6 +861,7 @@ int main(int argc, char** argv) {
         else if (a == "--emit-yaml") emit_yaml = next("--emit-yaml");
         else if (a == "--fleet-yaml") fleet_yaml = next("--fleet-yaml");
         else if (a == "--apply") apply = true;
+        else if (a == "--persist-prefix-cache") persist_prefix_cache = true;
         else if (a == "--force") force = true;
         else if (a == "--tune-kernels") tune_kernels = true;
         else if (a == "--json") as_json = true;
@@ -818,7 +893,7 @@ int main(int argc, char** argv) {
     const int64_t avail_ram_mib =
         ram_gib_ov > 0.0 ? (int64_t)std::llround(ram_gib_ov * 1024.0) : read_avail_ram_mib();
 
-    const TunedPlan pl = synthesize_plan(cp, req_ctx, profile, vram_mib, avail_ram_mib, aliases);
+    const TunedPlan pl = synthesize_plan(cp, req_ctx, profile, vram_mib, avail_ram_mib, persist_prefix_cache, aliases);
     /* emit portable paths: a container inside RADIANCE_RAD_DIR is referenced by the env var,
      * not the mount point of the day — hardcoded /mnt paths are what broke the fleet every
      * time the drive mounted differently or not at all */
@@ -848,12 +923,16 @@ int main(int argc, char** argv) {
             return 2;
         }
         std::string err, report;
-        if (!upsert_fleet_yaml(fleet_yaml, cp.id, block, &err, force, &report)) {
+        if (!upsert_fleet_yaml(fleet_yaml, cp.id, block, &err, force, &report, &cp)) {
             std::fprintf(stderr, "rad-autotune: %s\n", err.c_str());
             return 1;
         }
         applied = true;
         if (!report.empty()) std::printf("rad-autotune: %s\n", report.c_str());
+        if (persist_prefix_cache)
+            std::printf("rad-autotune: note: prefix persistence is ON — conversations are written to disk\n"
+                        "rad-autotune:   as token ids invertible with the model vocab. Files are 0600 in\n"
+                        "rad-autotune:   the state dir; exclude that dir from backups or drop the keys to opt out.\n");
     }
 
     int kernel_rc = 0;

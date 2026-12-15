@@ -1,0 +1,76 @@
+# Fork discipline: radiance-rx9060xt
+
+This repo is a fork of upstream Radiance (codeberg.org/StillDeadcode/radiance)
+carrying rx9060xt-specific deployment, tuning, and tooling work. This document
+is the discipline for keeping the fork healthy across upstream releases.
+
+## Topology
+
+```
+origin  = codeberg.org/StillDeadcode/radiance   (upstream, read-only for us)
+github  = github.com/KidIkaros/radiance-rx9060xt (our fork's public home)
+branch  = fork/rx9060xt-opt                      (all fork work lives here)
+```
+
+Never commit fork work to `main` — `main` should track upstream exactly, so
+`git merge-base` always tells the truth about what we carry.
+
+## What the fork owns (and what it must never silently own)
+
+Three layers, in increasing rebase-risk order:
+
+1. **Pure additions** — zero conflict risk, upstream never touches these paths:
+   - `deploy/rx9060xt/` (fleet.yaml, presets, tune cache)
+   - `scripts/rx9060xt-serve.sh` and the other operational scripts
+   - `tools/rad_autotune.cpp`
+   - `AGENTS.md`, `FORK_OPTIMIZATION_LEDGER.md`, this file
+
+2. **Extensions of upstream files** — small conflict risk:
+   - `tools/rad_tune.cpp` (--cold-vram guard)
+   - Rebase rule: upstream changes win unless they delete the feature the
+     extension guards; re-apply the extension on top, never the reverse.
+
+3. **Kernel tuning patches** — the real conflict surface:
+   - `libr4d/r4d_attn_paged_window.hip`, `r4d_gemm_iqr.hip`,
+     `r4d_gemm_wa8_nt_m64.hip`, `r4d_moe_iqr.hip`, `r4d_common.h`,
+     `r4d_selftest.cpp`
+   - These are gfx1200/RDNA4 performance tunings (split-KV budgets, wide-k
+     thresholds, zero-LDS fast paths). They are performance-only — never
+     correctness — which means: **when in doubt during a conflict, take
+     upstream**. A lost tuning costs tokens/sec; a mis-merged kernel costs
+     correctness silently. Lost tunings can be re-derived with the ledger
+     procedure in FORK_OPTIMIZATION_LEDGER.md.
+
+## Rebase procedure (per upstream release tag)
+
+```sh
+git fetch origin
+git checkout fork/rx9060xt-opt
+git rebase origin/main
+# conflicts: layer 1 never conflicts; layer 2 re-apply small; layer 3 prefer upstream
+./build.sh && (cd build && ctest)          # full suite — 259 tests, gpu tests self-skip
+bash scripts/rx9060xt-serve.sh check fleet  # real config validation
+# then the live loop: start fleet, load qwen38, run the TUI doctor
+git push github fork/rx9060xt-opt
+```
+
+Do not rebase onto unreleased upstream commits — wait for version tags
+(2.9.0, 2.10.0). Rebasing onto a moving target means every upstream force-fix
+becomes your problem; rebasing onto tags means each rebase is a discrete,
+testable event.
+
+## The non-obvious invariant
+
+After any rebase, `rad-autotune` merge semantics and the doctor must agree:
+run `rad-autotune <some.rad> --fleet-yaml deploy/rx9060xt/fleet.yaml --apply`
+on a COPY of the fleet config and confirm hand-set keys survive. The merge
+machinery is the fork's most important behavioral patch — it is what makes
+the hand-tuned production config safe against re-clobbering.
+
+## What never goes upstream
+
+The deployment configs contain machine-specific paths and this GPU's tuning
+cache. The kernel patches could go upstream in principle but are written for
+a single-card RDNA4 target; upstreaming means generalizing behind runtime
+detection, which is a separate project. Treat the fork as permanent, not as a
+staging area — that is exactly why rebase discipline matters.

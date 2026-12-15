@@ -31,3 +31,20 @@
 
 - `start` regenerates /tmp/rx9060xt-radiance-active.yaml from fleet.yaml — edits to fleet.yaml never reach a running server until `reload` or restart. `reload` re-renders AND validates (refuses to push a broken config).
 - Logs rotate one generation at start (`.1`) — the previous run's crash evidence survives the restart.
+
+## Prefix-cache privacy posture (decided 2026-12-15, consulting qwen38)
+
+Encryption-at-rest for the prefix cache was evaluated and REJECTED as security
+theater for this threat model: every realistic key location (env var, 0600 key
+file, keyring) is readable by the same-user malware that is the primary threat,
+and home-dir backups sweep the key alongside the ciphertext. Real mitigations:
+
+- persistence is OPT-IN in rad-autotune (`--persist-prefix-cache`) — the engine
+  default (off) is no longer silently inverted by generated configs
+- files stay 0600 in the state dir; serve script writes a CACHEDIR.TAG so
+  backup tools exclude them
+- disk-theft protection is LUKS/full-disk encryption — an OS concern, not ours
+
+The 4 production fleet entries with prefix-cache-save predate this decision —
+they were autotune's default, never an explicit user choice. To opt out: delete
+the prefix-cache-save/prefix-cache-mib keys and reload.

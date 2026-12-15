@@ -497,6 +497,14 @@ cmd_start() {
     mv "$LOG_FILE" "${LOG_FILE}.1"
   fi
 
+  # prefix-cache files hold conversation token ids (invertible with the model vocab).
+  # the standard CACHEDIR.TAG marker tells backup tools (restic, borg, tar frontends)
+  # to exclude the directory — the cheap honest mitigation against off-box exfiltration
+  # of cached conversations via home-dir backups.
+  if [[ -d "$STATE_DIR" && ! -f "$STATE_DIR/CACHEDIR.TAG" ]]; then
+    printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag. See https://bford.info/cachedir/\n' > "$STATE_DIR/CACHEDIR.TAG" 2>/dev/null || true
+  fi
+
   local api_key_set=0
   if [[ -n "$api_key" ]]; then
     api_key_set=1

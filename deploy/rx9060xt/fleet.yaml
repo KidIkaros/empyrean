@@ -46,6 +46,8 @@ models:
       role: primary
       autotuned: true
       arch: qwen35
+      autotune-kv-tokens: 131072
+      autotune-kv-mib: 2212
     aliases: ["default", "coding", "qwen38"]
     priority: 10
 
@@ -112,6 +114,8 @@ models:
     metadata:
       autotuned: true
       arch: inkling2
+      autotune-kv-tokens: 32768
+      autotune-kv-mib: 830
 
   ling-3.0-tiny-iq8r:
     model: ${RADIANCE_RAD_DIR}/ling-3.0-tiny-iq8r.rad
@@ -123,6 +127,8 @@ models:
     metadata:
       autotuned: true
       arch: bailinghybrid
+      autotune-kv-tokens: 131072
+      autotune-kv-mib: 6636
 
   inkling-2-mini-abliterated-iq4r-v4:
     model: ${RADIANCE_RAD_DIR}/inkling-2-mini-abliterated-iq4r-v4.rad
@@ -140,6 +146,8 @@ models:
     metadata:
       autotuned: true
       arch: inkling2
+      autotune-kv-tokens: 32768
+      autotune-kv-mib: 830
     aliases: ["inkling-ablit", "inkling-uncensored"]
     placement: expert_tiered
     weights-disk-tier: true

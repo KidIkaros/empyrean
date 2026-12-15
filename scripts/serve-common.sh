@@ -1,5 +1,8 @@
+# shellcheck shell=sh
 # serve-common.sh -- shared server lifecycle and markdown corpus helpers for scripts/*.sh.
 # Sourced by POSIX /bin/sh scripts via: . "$ROOT/scripts/serve-common.sh"
+# Environmental contract: callers assign $work, $N, $H, $P, $FILL before invoking these
+# helpers; ${var:?} below enforces that at runtime rather than failing cryptically.
 
 # Stop any running radiance server and wait for it to exit, with an optional settle sleep.
 rad_stop_server() {
@@ -20,7 +23,7 @@ rad_wait_health() {
     _pat="${6-^E |error|refus}"
     _lines="${7:-20}"
     for _i in $(seq 1 "$_iters"); do
-        [ "$(curl -s -m 3 -o /dev/null -w %{http_code} "http://${_host}:${_port}/health" 2>/dev/null)" = 200 ] && return 0
+        [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://${_host}:${_port}/health" 2>/dev/null)" = 200 ] && return 0
         if ! pgrep -f "bin/radianc[e]" >/dev/null; then
             echo "DIED after ${_i}x${_sleep}s"
             if [ -n "$_pat" ]; then
@@ -32,7 +35,7 @@ rad_wait_health() {
         fi
         sleep "$_sleep"
     done
-    if [ "$(curl -s -m 3 -o /dev/null -w %{http_code} "http://${_host}:${_port}/health" 2>/dev/null)" != 200 ]; then
+    if [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://${_host}:${_port}/health" 2>/dev/null)" != 200 ]; then
         echo "DID NOT START in $((_iters * _sleep))s"
         if [ -n "$_pat" ]; then
             grep -iE "$_pat" "$_log" | tail -n "$_lines"
@@ -72,7 +75,7 @@ rad_build_corpus() {
 tier_ask() {
     jq -n --rawfile p "$1" --argjson n "$N" \
         '{model:"m", prompt:$p, max_tokens:$n, temperature:0, seed:1234, stream:false}' \
-        > "$work/req.json"
+        > "${work:?}/req.json"
     curl -sS --fail -X POST "http://$H:$P/v1/completions" \
          -H 'Content-Type: application/json' --data @"$work/req.json" > "$work/$2.json"
     jq -r '.choices[0].text' < "$work/$2.json" > "$work/$2.txt"
