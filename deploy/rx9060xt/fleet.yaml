@@ -114,7 +114,7 @@ models:
     host-pool-mib: 14336
     expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
     expert-pin-top: 0.34
-    vision-tower-placement: ram
+    vision-tower-placement: vram
     checkpoint-slots: 8
     checkpoint-dtype: bf16
     metadata:

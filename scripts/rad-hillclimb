@@ -476,6 +476,28 @@ def _glob_cards():
     except OSError:
         return []
 
+def wait_vram_settled(baseline_mib, slop_mib=384, timeout_s=90, quiet=False):
+    """after a server stops, wait until the card's memory is actually back near the
+    preflight baseline. process exit is not memory release — the driver teardown of
+    a large tiered allocation lags, and the next server's fixed-cost accounting runs
+    against memory that is still on its way out (measured in production 2026-12-15:
+    a control launched 2 s after a 14 GiB tiered server stopped failed at load; the
+    identical config served fine every time the release had completed)."""
+    if baseline_mib is None:
+        return
+    deadline = time.time() + timeout_s
+    ceiling = baseline_mib + slop_mib
+    while time.time() < deadline:
+        used = vram_used_mib()
+        if used is not None and used <= ceiling:
+            return
+        time.sleep(2.0)
+    used = vram_used_mib()
+    if not quiet:
+        print(f"  warning: VRAM did not settle within {timeout_s}s "
+              f"(used {used:.0f} MiB vs baseline {baseline_mib:.0f}) — measuring anyway")
+
+
 # --------------------------------------------------------------------------- guards
 
 class GuardError(RuntimeError):
@@ -1002,6 +1024,7 @@ def main():
     # ---- preflight
     print("\n[preflight]")
     used = check_gpu_exclusive(hillclimb_port=args.port)
+    vram_baseline = used
     print(f"  GPU exclusive: yes (VRAM baseline {used:.0f} MiB — desktop only)")
     free = check_disk_space(workdir)
     print(f"  disk: {free / GIB:.1f} GiB free in workdir")
@@ -1111,11 +1134,13 @@ def main():
             ledger.log(rec)
             print(f"    [{tag}] SERVE FAILURE — {br.error[:180]}")
             srv.stop()
+            wait_vram_settled(vram_baseline)
             return br
         load_s = time.time() - t0
         br = bench_server(srv, model_name, samples=args.samples,
                           decode_tokens=args.decode_tokens, keep_outputs=True)
         srv.stop()
+        wait_vram_settled(vram_baseline)
         rec = {"tag": tag, "config": cfg, "load_s": round(load_s, 1),
                "decode_tps": br.decode_tps, "prefill_tps": br.prefill_tps,
                "ttft_ms": br.ttft_ms, "accept_rate": br.draft_accept_rate,
