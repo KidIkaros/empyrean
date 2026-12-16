@@ -307,6 +307,64 @@ def resolve(inp):
 
 
 
+
+FLEET_YAML = os.path.join(RADIANCE_ROOT, "deploy", "rx9060xt", "fleet.yaml")
+
+
+def fleet_template_for(family):
+    """the production-proven config shape for an arch family, from the live fleet.
+    evidence beats invention: these entries serve on this box today."""
+    try:
+        with open(FLEET_YAML) as f:
+            txt = f.read()
+    except OSError:
+        return None
+    # find the first model entry whose name contains the family string, capture its keys
+    m = re.search(rf"^  ([\w.\-]*{re.escape(family)}[\w.\-]*):\n((?:    .+\n)+)", txt, re.M)
+    if not m:
+        return None
+    keys = {}
+    for line in m.group(2).splitlines():
+        km = re.match(r"    ([a-z0-9\-]+):\s*(.+)", line)
+        if km:
+            keys[km.group(1)] = km.group(2).strip()
+    return keys
+
+
+def register_fleet(name, lib_target, family):
+    """write the fleet entry: production template where one exists, conservative
+    otherwise. measured defaults only — the hillclimb improves from here."""
+    fast = os.path.join(FAST_DIR, os.path.basename(lib_target))
+    entry_keys = None
+    if family:
+        entry_keys = fleet_template_for(family)
+    lines = [f"  {name}:", f"    model: {fast}"]
+    if entry_keys:
+        # clone the proven shape but drop identity-specific keys
+        skip = {"model", "aliases"}
+        for k, v in entry_keys.items():
+            if k in skip:
+                continue
+            lines.append(f"    {k}: {v}")
+        say(f"  fleet entry cloned from the production {family} template — proven on this box")
+        if "expert-profile" in entry_keys:
+            say("  caveat: the expert-profile was measured on the aligned sibling's routing.")
+            say("  fine-tuning rarely reshuffles expert popularity drastically, so it is a")
+            say("  usable approximation — but if tuning shows weird tiering behavior, this")
+            say("  is the first suspect. radiance can measure a fresh profile for this container.")
+    else:
+        # conservative universal shape: hillclimb's job to improve it
+        lines += [
+            "    max-model-len: 16384",
+            "    max-num-seqs: 1",
+            "    kv-cache-dtype: i8",
+        ]
+        say("  fleet entry: conservative defaults (no production template for this family)")
+    return lines
+
+
+args_tune = False
+
 def execute_prebuilt(repo, rad_file, size):
     """ACQUIRE + REGISTER for the prebuilt path. download to the library with hfget
     (resumable, manifest-verified), seed the fast symlink, hand to the tuner."""
@@ -356,11 +414,53 @@ def execute_prebuilt(repo, rad_file, size):
         os.symlink(lib_target, fast)
         say(f"  fast symlink seeded: {fast}")
 
+    # fleet registration: write the entry, validate with the real engine, roll back on failure
+    say("\n[register-fleet]")
+    fam = family_of(name)
+    try:
+        with open(FLEET_YAML) as f:
+            fleet_txt = f.read()
+    except OSError:
+        fleet_txt = None
+    if fleet_txt and re.search(rf"^  {re.escape(name)}:", fleet_txt, re.M):
+        say(f"  fleet already carries {name} — entry untouched")
+    elif fleet_txt:
+        entry_lines = register_fleet(name, lib_target, fam)
+        backup = FLEET_YAML + f".bak-{int(time.time())}"
+        import shutil as sh
+        sh.copy2(FLEET_YAML, backup)
+        # insert right after the 'models:' line of the models section
+        entry_txt = "\n".join(entry_lines) + "\n"
+        m = re.search(r"^models:\n", fleet_txt, re.M)
+        if m:
+            new_txt = fleet_txt[:m.end()] + entry_txt + fleet_txt[m.end():]
+            with open(FLEET_YAML, "w") as f:
+                f.write(new_txt)
+            chk = subprocess.run(
+                [os.path.join(BUILD, "bin", "radiance"), "--check", "--config", FLEET_YAML],
+                capture_output=True, text=True, timeout=60,
+                env={**os.environ, "RADIANCE_RAD_DIR": "x", "RADIANCE_STATE_DIR": "x",
+                     "RADIANCE_DEPLOY_DIR": "x"})
+            if chk.returncode == 0:
+                say(f"  fleet.yaml updated and engine-validated (backup: {os.path.basename(backup)})")
+            else:
+                sh.copy2(backup, FLEET_YAML)
+                say("  VALIDATION FAILED — fleet.yaml rolled back unchanged.")
+                say("  the engine said: " + (chk.stdout + chk.stderr).strip().splitlines()[-1][:120])
+                return 1
+        else:
+            say("  could not find the models: section — fleet untouched, register manually")
+    else:
+        say(f"  no fleet at {FLEET_YAML} — skipping registration")
+
     say("\n[tune] the remaining step is measurement-driven tuning:")
-    say(f"  python3 {os.path.join(RADIANCE_ROOT, 'scripts', 'rad-hillclimb')} \\")
-    say(f"      --model {lib_target} --model-name {name}")
-    say("  run it when the box is free — it monopolizes the gpu for 30-60 minutes,")
-    say("  then writes the tuned config. after it finishes, the model joins the fleet.")
+    hill = [sys.executable, os.path.join(RADIANCE_ROOT, "scripts", "rad-hillclimb"),
+            "--model", lib_target, "--model-name", name]
+    if args_tune:
+        say("  chaining the tuner now — it monopolizes the gpu; ctrl-c is safe, it resumes-ish")
+        return subprocess.run(hill).returncode
+    say("  " + " ".join(hill))
+    say("  run when the box is free, or re-run this command with --tune to chain it.")
     return 0
 
 
@@ -371,8 +471,11 @@ def main():
     ap.add_argument("--uncensored", action="store_true", help="prefer uncensored/abliterated variants in search + selection")
     ap.add_argument("--plan-only", action="store_true", help="advise the path without executing")
     ap.add_argument("--go", action="store_true", help="execute the plan (downloads, copies)")
+    ap.add_argument("--tune", action="store_true", help="chain rad-hillclimb after registration")
     ap.add_argument("--workdir", default=None)
     args = ap.parse_args()
+    global args_tune
+    args_tune = args.tune
 
     if args.search:
         say(f"searching the hub for prebuilt radiance containers: {' '.join(args.search)}")

@@ -1077,6 +1077,17 @@ def main():
     host_headroom = max(4096, total_ram_mib() - args.memory_cap_gib * 1024.0)
     print(f"  memory cap {args.memory_cap_gib} GiB -> engine host-headroom {host_headroom:.0f} MiB"
           f" (+ watchdog floor 2048 MiB)")
+    try:
+        pool_mib = int(str(best_cfg.get("host-pool-mib", 0)) or 0)
+    except (TypeError, ValueError):
+        pool_mib = 0
+    if pool_mib and pool_mib / 1024.0 + 4.0 > args.memory_cap_gib:
+        print(f"\nREFUSING to measure: this config pins a {pool_mib} MiB host pool, and the")
+        print(f"  {args.memory_cap_gib} GiB memory cap cannot cover that plus arenas, checkpoints")
+        print(f"  and the mover. every load would fail before serving — a waste of load cycles.")
+        print(f"  moves: --memory-cap-gib {pool_mib / 1024.0 + 10.0:.0f} or higher, or shrink")
+        print(f"  host-pool-mib in the config. (production posture on this box: cap ~24)")
+        return 2
 
     # ---- measurement loop
     def measure(cfg, tag):
@@ -1134,12 +1145,46 @@ def main():
                     if not best_bench.error:
                         break
         if best_bench.error:
-            minimal = {k: best_cfg[k] for k in ("max-model-len", "max-num-seqs") if k in best_cfg}
-            minimal["kv-cache-dtype"] = "bf16"
-            print("  baseline repair: stripping to minimal bf16 config")
-            best_cfg = minimal
-            repairs.append("stripped to minimal bf16 config")
-            best_bench = measure(best_cfg, "baseline-repair-minimal")
+            tiered = str(best_cfg.get("placement", "")) == "expert_tiered"
+            if tiered:
+                # tiered repair: the container CANNOT fit untiered, so the strip below
+                # is fatal for these. memory relief in the direction the error indicates,
+                # cumulative — a servable control matters, not which rung did it; the
+                # levers re-explore the space uphill afterwards.
+                host_side = "host memory" in best_bench.error or "host-headroom" in best_bench.error
+                ladder = []
+                if host_side and str(best_cfg.get("vision-tower-placement", "")) == "ram":
+                    ladder.append(("vision-tower-placement", "vram", "tower out of full host memory"))
+                if int(str(best_cfg.get("checkpoint-slots", 0)) or 0) > 2:
+                    ladder.append(("checkpoint-slots", 2, "fewer checkpoint slots"))
+                if int(str(best_cfg.get("max-model-len", 0)) or 0) > 16384:
+                    ladder.append(("max-model-len", 16384, "shorter context"))
+                if int(str(best_cfg.get("host-pool-mib", 0)) or 0) > 8192:
+                    ladder.append(("host-pool-mib", 8192, "smaller host pool"))
+                pin = best_cfg.get("expert-pin-top")
+                try:
+                    if pin is not None and float(pin) > 0.2:
+                        ladder.append(("expert-pin-top", 0.2, "less expert pinning"))
+                    elif pin is not None and float(pin) > 0.1:
+                        ladder.append(("expert-pin-top", 0.1, "less expert pinning"))
+                except (TypeError, ValueError):
+                    pass
+                if not host_side and str(best_cfg.get("vision-tower-placement", "")) != "ram":
+                    ladder.insert(0, ("vision-tower-placement", "ram", "tower off the card"))
+                for key, val, why in ladder:
+                    best_cfg[key] = val
+                    repairs.append(f"{key} -> {val} ({why})")
+                    print(f"  baseline repair: {key} -> {val} ({why}), retrying")
+                    best_bench = measure(best_cfg, f"baseline-repair-{key}")
+                    if not best_bench.error:
+                        break
+            if best_bench.error and not tiered:
+                minimal = {k: best_cfg[k] for k in ("max-model-len", "max-num-seqs") if k in best_cfg}
+                minimal["kv-cache-dtype"] = "bf16"
+                print("  baseline repair: stripping to minimal bf16 config")
+                best_cfg = minimal
+                repairs.append("stripped to minimal bf16 config")
+                best_bench = measure(best_cfg, "baseline-repair-minimal")
         for r in repairs:
             ledger.plan(f"- BASELINE REPAIR: {r}")
         if best_bench.error:
