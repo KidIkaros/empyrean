@@ -93,6 +93,23 @@ models:
       display_name: StartLux Decision 2B Instant (converted in-house)
       role: system-one-router
 
+  nanbeige-3b-iq8r:
+    # Nanbeige4.3-3B — the measured-best delegation executor (3/3 probe coding vs the lfms' 2/3,
+    # zero reasoning waste in non-thinking mode: 2 tokens where minicpm burns 39). a LOOPED
+    # transformer: 22 physical layers applied twice, every loop its own KV slots, so the cache
+    # is the full 44 layers of it — the loop trades compute for weight bytes, never KV bytes.
+    # usb-resident: no nvme room. enable_thinking:false is mandatory or it burns 500+ tok/answer.
+    model: /mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-rad/nanbeige-3b-iq8r.rad
+    aliases: ["nanbeige", "executor"]
+    priority: 4
+    kv-cache-dtype: i8
+    max-model-len: 16384
+    max-num-seqs: 2
+    metadata:
+      display_name: Nanbeige4.3 3B Looped (converted in-house)
+      role: executor
+      arch: nanbeige
+
   lfm3-coder-iq8r:
     model: /home/mo/.local/share/radiance/fast/lfm3-coder-iq8r.rad
     aliases: ["lfm3-coder", "coder-tiny"]

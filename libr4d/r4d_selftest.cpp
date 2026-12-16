@@ -37564,6 +37564,17 @@ static void device_phase(const Plugin& pl) {
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 4, "bf16", 0, 256 },
             { "attn_decode_h128_gqa16_i8", 128, 16, 8, "i8", 0, 256 },
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 8, "bf16", 0, 256 },
+            /* Nanbeige4.3-3B's ratio at head_dim 128: the full 24-warp prefill tile (64 query
+             * positions a block, so 64 and 100 straddle it) and the 60-row decode workgroup --
+             * 10 query positions of verify at most, so 10 exactly and 1 plain. */
+            { "attn_prefill_h128_gqa6_i8", 128, 6, 64, "i8", 0, 256 },
+            { "attn_prefill_h128_gqa6_i8", 128, 6, 100, "i8", 0, 1024 },
+            { "attn_prefill_h128_gqa6_bf16kv", 128, 6, 64, "bf16", 0, 256 },
+            { "attn_prefill_h128_gqa6_bf16kv", 128, 6, 100, "bf16", 0, 1024 },
+            { "attn_decode_h128_gqa6_i8", 128, 6, 1, "i8", 0, 1024 },
+            { "attn_decode_h128_gqa6_i8", 128, 6, 10, "i8", 0, 2048 },
+            { "attn_decode_h128_gqa6_bf16kv", 128, 6, 1, "bf16", 0, 1024 },
+            { "attn_decode_h128_gqa6_bf16kv", 128, 6, 10, "bf16", 0, 2048 },
         };
         for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex);
         /* Rotated int4 and int6 caches at gqa 12 and gqa 6 (4-token pages). */

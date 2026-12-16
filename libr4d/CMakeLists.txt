@@ -83,6 +83,9 @@ set(R4D_UNITS
   # Seven queries per KV head at head_dim 128: Nanbeige4.3-33B (56 over 8). Seven divides neither
   # 384 nor 64, so the unit runs 21 warps and caps a decode workgroup at 63 rows; see its header.
   "r4d_attn_paged_h128_gqa7|"
+  # Six queries per KV head at head_dim 128: Nanbeige4.3-3B (48 over 8). Six divides the 384 rows
+  # exactly, so the unit keeps the full 24 warps and caps a decode workgroup at 60 rows.
+  "r4d_attn_paged_h128_gqa6|"
   "r4d_attn_vit_h72_bf16|"
   # An encoder's dense attention (bidirectional, GQA in the workgroup, a two-sided window) and
   # the small ops around it: act_mul, seg_mean, qk_norm_rope with a v norm, the f32 widening.
