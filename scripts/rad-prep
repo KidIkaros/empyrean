@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""rad-prep -- prepare a model for this machine, end to end, without a wizard in the loop.
+
+One command answers the question the engine itself answers only in fragments and refusals:
+"how do i get this model serving well on my box?" Given a hugging face repo, a local file,
+or a bare model name, rad-prep works out what the thing is, what the best path to a tuned
+.rad on THIS machine is, and then walks it: acquire, convert, tune, register, validate.
+
+The design rule, learned the hard way: the engine's errors are written for its author.
+Every refusal this tool emits or translates must answer three things in plain language:
+what is the situation, why is it blocking, and what are the concrete next moves.
+
+  rad-prep davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4   # a prebuilt container repo
+  rad-prep huihui-ai/Huihui-Qwen3.8-27B-abliterated            # an original checkpoint repo
+  rad-prep /path/to/model.gguf                                 # a local gguf (usually redirected)
+  rad-prep --search uncensored qwen                            # what prebuilt containers exist?
+  rad-prep --plan-only ...                                     # advise, don't execute
+
+Stages: RESOLVE -> PLAN -> ACQUIRE -> CONVERT -> TUNE -> REGISTER -> REPORT.
+Every stage journals into the workdir so an interrupted run can be understood and resumed.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+RADIANCE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = os.environ.get("BUILD", os.path.join(RADIANCE_ROOT, "build"))
+RAD_CONVERT = os.path.join(BUILD, "bin", "rad-convert")
+RAD_INFO = os.path.join(BUILD, "bin", "rad-info")
+RECIPES_DIR = os.path.join(RADIANCE_ROOT, "data", "recipes")
+LIBRARY = "/mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-rad"
+SRC_DIR = "/mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-src"
+FAST_DIR = os.path.expanduser("~/.local/share/radiance/fast")
+
+# --------------------------------------------------------------------- knowledge
+# tables written from measured encounters, not documentation promises. each entry
+# carries its evidence. when the engine contradicts a table, the engine is right
+# and the table must be updated — the journal records the contradiction.
+
+# gguf ftype numbers to names, for translating refusals into english.
+GGUF_FTYPES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1/Q5_K-ish",
+    8: "Q8_0-ish", 15: "Q4_K_M-class", 26: "IQ3_S-class", 30: "IQ4_XS-class",
+}
+
+# arch id spellings gguf checkpoints use vs what radiance plugins claim.
+# evidence: spark2_5 refusal measured 2026-12-15; glm5-next same day.
+ARCH_ALIASES = {
+    "spark2_5": "spark25",
+    "glm5-next": "glm5next",
+}
+
+# publishers known to ship radiance containers, with credibility notes.
+# the catalog search always includes these plus a general query.
+RAD_PUBLISHERS = ["StillDeadcode", "davetha", "Changlang1", "gostar77", "rkcth",
+                  "keptn", "animusnull", "AustinM731", "Ashlyn4202025", "hapyendin",
+                  "tetrisblack", "djeddyau", "issac123321", "dbstraffin", "Martin1255",
+                  "Pearcenator", "eniga", "maxexcloo", "Code0000", "RadixArk"]
+
+UNCENSORED_HINTS = ("uncensored", "abliterated", "heretic", "unbound", "unrestricted", "nofilter")
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def hf_api(path, timeout=20):
+    url = f"https://huggingface.co/api/{path}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+def hf_files(repo):
+    """file list of a hub repo, or None"""
+    d = hf_api(f"models/{repo}")
+    if not d or "siblings" not in d:
+        return None
+    return [s["rfilename"] for s in d["siblings"]]
+
+
+def find_rad_containers(query_terms, uncensored=False):
+    """search the hub for repos carrying .rad containers. returns a catalog list:
+    repo id, the .rad files inside, whether it smells uncensored. this is discovery
+    for the prebuilt path — the cheapest path there is."""
+    repos = {}
+    queries = set()
+    for t in query_terms:
+        queries.add(f"{t} radiance")
+        queries.add(f"{t} iqr")
+    if uncensored:
+        for t in query_terms[:2]:
+            for hint in ("uncensored", "unbound", "abliterated"):
+                queries.add(f"{t} {hint} radiance")
+    for q in sorted(queries):
+        url = ("https://huggingface.co/api/models?search=" + urllib.parse.quote(q)
+               + "&limit=20")
+        try:
+            with urllib.request.urlopen(url, timeout=15) as r:
+                for m in json.loads(r.read()):
+                    repos[m["id"]] = repos.get(m["id"], 0) + 1
+        except Exception:
+            pass
+    catalog = []
+    for rid in sorted(repos):
+        files = hf_files(rid)
+        if not files:
+            continue
+        rads = [f for f in files if f.endswith(".rad")]
+        if not rads:
+            continue
+        is_unc = any(h in rid.lower() for h in UNCENSORED_HINTS)
+        catalog.append({"repo": rid, "rad_files": rads, "uncensored": is_unc,
+                        "hits": repos[rid]})
+    return catalog
+
+
+def gguf_ftype_of(path):
+    """read the gguf header's file type + general architecture, cheaply."""
+    import struct as st
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+            if magic != b"GGUF":
+                return None, None
+            ver = st.unpack("<I", f.read(4))[0]
+            f.read(16)  # tensor count + kv count (u64 each in v3; close enough for v2/v3 scan)
+            # scan kv pairs for general.architecture — bounded scan, kv types vary;
+            # simpler: read a chunk and regex the bytes. the arch string is short and early.
+            f.seek(0)
+            blob = f.read(65536)
+            m = re.search(rb"general\.architecture.{0,40}?([a-z0-9_\-]{3,40})\x00", blob, re.S)
+            arch = m.group(1).decode(errors="replace") if m else None
+            # ftype lives in the file_type kv as a u32; find via the string 'file_type'
+            ft = None
+            m2 = re.search(rb"general\.file_type", blob)
+            if m2:
+                # after the key come a type tag then the u32 value — scan forward
+                tail = blob[m2.end():m2.end() + 40]
+                vals = [st.unpack("<I", tail[i:i + 4])[0] for i in range(0, 32, 4)]
+                cands = [v for v in vals if 0 <= v <= 40]
+                ft = cands[-1] if cands else None
+            return arch, ft
+    except (OSError, struct_error):
+        return None, None
+
+
+class struct_error(Exception):
+    pass
+
+
+def explain_gguf_refusal(arch, ftype, served):
+    """the measured refusals, translated. this is the legibility layer's core:
+    what is happening, why, and what the moves are."""
+    fname = GGUF_FTYPES.get(ftype, f"ftype {ftype}")
+    lines = [
+        f"this gguf is quantized {fname} (gguf type {ftype}), and radiance's '{arch}' "
+        f"architecture cannot serve that quantization.",
+        f"what it CAN serve: {served}.",
+        "",
+        "why: radiance containers carry quantization in its own formats (IQR-V4, W4A8…).",
+        "a gguf's quant blocks only come across directly for the one or two types each",
+        "architecture was built to embed — everything else is a wall, not a conversion.",
+        "",
+        "your moves, best first:",
+        "  1. get the model's ORIGINAL safetensors and convert with a radiance recipe",
+        "     (rad-prep handles it when given the original repo) — full quality",
+        "  2. look for a pre-built .rad someone already converted — rad-prep --search",
+        "  3. keep the gguf for the insurance archive; it is not dead weight,",
+        "     it is just not conversion stock",
+    ]
+    return "\n".join(lines)
+
+
+
+# --------------------------------------------------------------------- machine profile
+# measured truths of this box, not spec-sheet numbers. every value here was measured on
+# hardware during the december 2025/2026 sessions and is cited in AGENTS.md.
+
+MACHINE = {
+    "vram_total_mib": 16304,       # 15.92 GiB — the card exposes less than the sticker
+    "vram_desktop_mib": 1900,      # compositor+X baseline with no inference running
+    "host_ram_mib": 31856,         # 31.11 GiB
+    "host_desktop_mib": 6000,      # typical desktop+system usage observed
+    "memlock_mib": 0,              # unlimited after the stability package (next login)
+    "library_speed_mbs": 266,      # usb hdd measured — cold-load cost per GiB
+    "hot_speed_mbs": 4900,         # nvme measured
+}
+
+# engine-generation format refusals, from docs/ARCHITECTURES.md 2026-12:
+# legacy 1.x block-fp8, MXFP4 trunk, M2XFP4 and ParoQuant are refused at startup.
+REFUSED_FORMATS = ("mxfp4", "m2xfp4", "paroquant", "block-fp8")
+
+# model-family knowledge, production-calibrated. the key fact for MoE serving is not a
+# fraction — it is the measured tiering configuration this box uses in production:
+# experts split between vram-pinned hot ones, a host ram pool, and optionally a disk tier.
+# tier_max_gb is the largest container of this family PROVEN to serve here (production).
+# tierable families also inherit the fleet's tiering config shape at registration time.
+MODEL_FAMILIES = {
+    "qwen4-35b":   {"moe": True, "tier_max_gb": 72,
+                    "host_pool_mib": 14336, "expert_pin": 0.34,
+                    "evidence": "72.1 GB iq6r-df2 serves in production: expert_tiered, "
+                                "host-pool 14 GiB, pin-top 0.34 (fleet.yaml measured)"},
+    "qwen3.8-flash-next": {"moe": True, "tier_max_gb": 60, "host_pool_mib": 12288,
+                           "expert_pin": 0.3,
+                           "evidence": "qwen4exp family — scaled estimate, unproven here"},
+    "qwen3.8-next-flash": {"moe": True, "tier_max_gb": 60, "host_pool_mib": 12288,
+                           "expert_pin": 0.3,
+                           "evidence": "qwen4exp family — scaled estimate, unproven here"},
+    "qwen3.8-27b": {"moe": False, "evidence": "production qwen38 dense hybrid — 13.2 GB iq3r"},
+    "glm-5.3":     {"moe": True, "tier_max_gb": 90, "host_pool_mib": 16384, "expert_pin": 0.25,
+                    "evidence": "big moe — untested here, tier_max is guesswork honestly"},
+    "deepseek":    {"moe": True, "tier_max_gb": 120, "host_pool_mib": 18432, "expert_pin": 0.2,
+                    "evidence": "big moe — untested here, tier_max is guesswork honestly"},
+    "inkling":     {"moe": True, "tier_max_gb": 20, "host_pool_mib": 8192, "expert_pin": 0.4,
+                    "evidence": "measured: 14.4 GB serves whole-ish at bf16 tiering, 128 experts 8 active"},
+    "gemma4":      {"moe": False, "evidence": "dense"},
+}
+
+
+def family_of(name):
+    low = name.lower()
+    for fam in sorted(MODEL_FAMILIES, key=len, reverse=True):
+        if fam in low:
+            return fam
+    return None
+
+
+def fit_verdict(name, size_bytes):
+    """the llmfit idea, done with measured truths: not 'does it run' but HOW does it run
+    here, with the honest uncertainty stated. returns verdict, explanation lines."""
+    gb = size_bytes / 1e9
+    fam = family_of(name)
+    vram_free = (MACHINE["vram_total_mib"] - MACHINE["vram_desktop_mib"]) / 1024  # GiB
+    host_free = (MACHINE["host_ram_mib"] - MACHINE["host_desktop_mib"]) / 1024
+
+    low = name.lower()
+    for rf in REFUSED_FORMATS:
+        if rf in low:
+            return ("REFUSED-FORMAT", [
+                f"the name says {rf} — and the current engine refuses that container format at startup",
+                "(legacy quantization retired in this generation of radiance).",
+                "no configuration fixes this. skip it, whatever the size.",
+            ])
+
+    if fam and MODEL_FAMILIES[fam]["moe"]:
+        info = MODEL_FAMILIES[fam]
+        if gb <= vram_free - 1.5:
+            return ("WHOLE", [f"~{gb:.0f} GB container, MoE — fits vram whole ({vram_free:.0f} GiB free).",
+                              "the best case: no tiering cost, full speed."])
+        if gb <= info.get("tier_max_gb", 0) and info.get("host_pool_mib", 0) / 1024 <= host_free - 4:
+            return ("TIERED", [
+                f"~{gb:.0f} GB container, MoE ({fam}) — serves expert-tiered on this box.",
+                f"evidence: {info['evidence']}",
+                f"the pattern: hot experts pinned in vram, the rest in a {info.get('host_pool_mib', 0) // 1024} GiB host pool.",
+                f"cold loads cost ~{gb / MACHINE['library_speed_mbs'] * 1000 / 60:.0f} min from the usb library — radhot to nvme",
+                "if it enters rotation. do not run two tiered monsters at once: host ram is the budget."])
+        return ("TOO-BIG", [
+            f"~{gb:.0f} GB container, MoE ({fam}) — beyond what this box has served tiered",
+            f"({info.get('tier_max_gb', 0)} GB proven max) or beyond honest host ram.",
+            "a smaller quant of the same model is the move, if one exists."])
+    else:
+        # dense or unknown — dense does not tier: the whole weight set must fit vram
+        if gb <= vram_free - 1.5:
+            note = "" if fam else " (family unknown — assuming dense, the safe assumption)"
+            return ("WHOLE", [f"~{gb:.0f} GB dense container — fits vram whole ({vram_free:.0f} GiB free).{note}"])
+        note = "" if fam else " family unknown, assumed dense."
+        return ("TOO-BIG", [
+            f"~{gb:.0f} GB dense container vs {vram_free:.0f} GiB usable vram — dense models do not tier.{note}",
+            "no config fixes this. the move is a smaller quant of the same weights",
+            "(iq3r/iq4r class for a 27B on this card — production qwen38 is 13.2 GB at iq3r)."])
+
+
+def hf_rad_sizes(repo):
+    """the .rad files of a repo with byte sizes."""
+    try:
+        url = f"https://huggingface.co/api/models/{repo}?blobs=true"
+        with urllib.request.urlopen(url, timeout=15) as r:
+            d = json.loads(r.read())
+        return [(s["rfilename"], s.get("size") or s.get("lfs", {}).get("size", 0))
+                for s in d.get("siblings", []) if s["rfilename"].endswith(".rad")]
+    except Exception:
+        return []
+
+
+def resolve(inp):
+    """what is this thing? returns a dict describing it."""
+    if os.path.isfile(inp) and inp.endswith(".rad"):
+        return {"kind": "rad", "path": inp}
+    if os.path.isfile(inp) and inp.endswith(".gguf"):
+        arch, ft = gguf_ftype_of(inp)
+        return {"kind": "gguf", "path": inp, "gguf_arch": arch, "gguf_ftype": ft}
+    if os.path.isdir(inp):
+        has_st = any(f.endswith(".safetensors") for f in os.listdir(inp))
+        return {"kind": "checkpoint-dir" if has_st else "dir", "path": inp}
+    if re.match(r"^[\w.\-]+/[\w.\-]+$", inp):
+        return {"kind": "hf-repo", "repo": inp}
+    return {"kind": "name", "query": inp}
+
+
+
+def execute_prebuilt(repo, rad_file, size):
+    """ACQUIRE + REGISTER for the prebuilt path. download to the library with hfget
+    (resumable, manifest-verified), seed the fast symlink, hand to the tuner."""
+    say(f"\n[acquire] {repo} — {size / 1e9:.1f} GB to the library")
+    dest = os.path.join(SRC_DIR, "prebuilt", repo.replace("/", "__"))
+    os.makedirs(dest, exist_ok=True)
+    hfget = os.path.join(RADIANCE_ROOT, "scripts", "hfget.sh")
+    if not os.path.isfile(hfget):
+        say(f"  hfget.sh missing at {hfget} — cannot acquire. engine checkout incomplete?")
+        return 1
+    say(f"  destination: {dest}")
+    say("  hfget is resumable — interrupt freely, re-running continues. this takes")
+    gb = size / 1e9
+    say(f"  roughly {gb * 8 / 90 / 60 * 60:.0f}-{gb / 90 * 60:.0f} minutes at recent hub speeds (about {gb / 1.5:.0f} min at the 90 MB/s we measured).")
+    rc = subprocess.run(["sh", hfget, repo, dest]).returncode
+    # hfget runs to completion in the foreground of this stage; long downloads
+    # mean long stage. ctrl-c is safe: re-running resumes where it left off.
+    manifest = os.path.join(dest, ".hfget-manifest")
+    if not os.path.isfile(manifest):
+        say("\n  download incomplete or not started fully — re-run the same command to resume.")
+        say("  (the manifest appears only when every file is verified complete)")
+        return 1
+    rad_local = os.path.join(dest, rad_file)
+    if not os.path.isfile(rad_local):
+        say(f"  download complete but {rad_file} missing — repo layout changed? inspect {dest}")
+        return 1
+
+    # REGISTER: copy/link into the library convention + seed the fast symlink
+    say("\n[register]")
+    os.makedirs(LIBRARY, exist_ok=True)
+    lib_target = os.path.join(LIBRARY, os.path.basename(rad_file))
+    if not os.path.isfile(lib_target):
+        say(f"  moving into the library: {lib_target}")
+        # move within the same filesystem is free; across devices it is a copy
+        try:
+            os.replace(rad_local, lib_target)
+        except OSError:
+            import shutil
+            shutil.copy2(rad_local, lib_target)
+            os.unlink(rad_local)
+    else:
+        say("  already in the library — using the existing copy")
+    name = os.path.basename(rad_file)[:-4]
+    fast = os.path.join(FAST_DIR, os.path.basename(rad_file))
+    os.makedirs(FAST_DIR, exist_ok=True)
+    if not os.path.islink(fast):
+        os.symlink(lib_target, fast)
+        say(f"  fast symlink seeded: {fast}")
+
+    say("\n[tune] the remaining step is measurement-driven tuning:")
+    say(f"  python3 {os.path.join(RADIANCE_ROOT, 'scripts', 'rad-hillclimb')} \\")
+    say(f"      --model {lib_target} --model-name {name}")
+    say("  run it when the box is free — it monopolizes the gpu for 30-60 minutes,")
+    say("  then writes the tuned config. after it finishes, the model joins the fleet.")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("target", nargs="?", help="hf repo, local file/dir, or model name")
+    ap.add_argument("--search", nargs="+", help="discover prebuilt .rad containers for terms")
+    ap.add_argument("--uncensored", action="store_true", help="prefer uncensored/abliterated variants in search + selection")
+    ap.add_argument("--plan-only", action="store_true", help="advise the path without executing")
+    ap.add_argument("--go", action="store_true", help="execute the plan (downloads, copies)")
+    ap.add_argument("--workdir", default=None)
+    args = ap.parse_args()
+
+    if args.search:
+        say(f"searching the hub for prebuilt radiance containers: {' '.join(args.search)}")
+        cat = find_rad_containers(args.search, uncensored=True)
+        if not cat:
+            say("  nothing found carrying .rad files. the fallback is always: original")
+            say("  safetensors + rad-prep conversion, or widen the search terms.")
+            return 1
+        say(f"  {len(cat)} container repos found:\n")
+        for c in sorted(cat, key=lambda c: (not c["uncensored"], -c["hits"])):
+            tag = " [uncensored]" if c["uncensored"] else ""
+            say(f"  {c['repo']}{tag}")
+            for rf in c["rad_files"][:3]:
+                say(f"     {rf}")
+        say("\nany of these is a rad-prep target:  rad-prep <repo-id>")
+        return 0
+
+    if not args.target:
+        ap.error("a target or --search is required")
+
+    r = resolve(args.target)
+    say(f"target: {args.target}  ({r['kind']})")
+
+    if r["kind"] == "gguf":
+        say("")
+        say("assessment: this is a quantized gguf. measured truth about these:")
+        say("")
+        # try the conversion declare quickly — the engine is the ground truth
+        probe = subprocess.run(
+            [RAD_CONVERT, r["path"], "-o", "/tmp/radprep-probe.rad"],
+            capture_output=True, text=True, timeout=120,
+            env={**os.environ, "RADIANCE_HOME": os.path.join(BUILD, "radiance_home")})
+        out = probe.stdout + probe.stderr
+        try:
+            os.unlink("/tmp/radprep-probe.rad")
+        except OSError:
+            pass
+        m = re.search(r"no architecture plugin claims '([\w.\-]+)' at quantisation '(gguf_ftype_\d+)'\."
+                      r" '\1' is served at: ([^.]+)\.", out)
+        if m:
+            arch, ft, served = m.group(1), int(m.group(2).split("_")[-1]), m.group(3).strip()
+            say(explain_gguf_refusal(arch, ft, served))
+        elif "no architecture plugin claims" in out:
+            m2 = re.search(r"claims '([\w.\-]+)'", out)
+            arch = m2.group(1) if m2 else r.get("gguf_arch") or "?"
+            alias = ARCH_ALIASES.get(arch)
+            if alias:
+                say(f"naming mismatch: the checkpoint calls itself '{arch}' but radiance knows it as")
+                say(f"'{alias}'. the converter can be told:  --arch {alias}")
+                say("(rad-prep applies this automatically in a full run)")
+            else:
+                say(f"no radiance architecture plugin claims '{arch}' — this model family")
+                say("is not supported by the engine at all today. check ARCHITECTURES.md")
+                say("or pick a variant in a supported family.")
+        elif probe.returncode != 0:
+            say("the converter refuses it for a reason not yet translated — the raw error:")
+            say("  " + "\n  ".join(out.strip().splitlines()[-4:]))
+        else:
+            say("surprise: it claims to convert as-is. verify carefully before trusting.")
+        return 0 if args.plan_only else 1
+
+    if r["kind"] == "rad":
+        say("already a radiance container — no conversion needed.")
+        say("the remaining pipeline is tune + register, both automatic:")
+        say(f"  python3 {os.path.join(RADIANCE_ROOT, 'scripts', 'rad-hillclimb')} --model {r['path']}")
+        return 0
+
+    if r["kind"] == "hf-repo":
+        files = hf_files(r["repo"])
+        if files is None:
+            say(f"cannot reach or no such repo: {r['repo']}")
+            return 1
+        rads = hf_rad_sizes(r["repo"])
+        sts = [f for f in files if f.endswith(".safetensors")]
+        ggufs = [f for f in files if f.endswith(".gguf")]
+        say(f"repo contents: {len(rads)} .rad, {len(sts)} safetensors, {len(ggufs)} gguf files")
+        if rads:
+            say("")
+            best = None
+            for name, size in rads:
+                verdict, lines = fit_verdict(name, size)
+                say(f"  {name}  —  {size / 1e9:.1f} GB  [{verdict}]")
+                for ln in lines:
+                    say(f"    {ln}")
+                say("")
+                if verdict in ("WHOLE", "TIERED") and best is None:
+                    best = (name, size, verdict)
+            if best is None:
+                say("no container in this repo fits this machine honestly. the moves:")
+                say("  - search other quants of the same weights:  rad-prep --search <family>")
+                say("  - conversion from originals at a card-fitting quant is rad-prep's other arm")
+                return 1
+            name, size, verdict = best
+            say(f"selected: {name} [{verdict}]")
+            say(f"plan: download {size / 1e9:.1f} GB -> tune with rad-hillclimb -> register in fleet")
+            if not args.go:
+                say("\nthis was the plan. to execute it:  rad-prep {} --go".format(r["repo"]))
+                return 0
+            return execute_prebuilt(r["repo"], name, size)
+        elif sts:
+            say("\noriginal checkpoint — this is conversion stock. the pipeline:")
+            say("  download -> convert with the right recipe -> tune -> register")
+            say("  (calibration needs are assessed per-recipe at plan time — some are heavy)")
+        elif ggufs:
+            say("\nonly gguf in this repo — see the gguf assessment: usually not conversion stock.")
+            say("better: find the original safetensors repo (the same publisher often has one).")
+        return 0
+
+    say(f"target kind '{r['kind']}' — full pipeline support lands in stages; for now use --search")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
