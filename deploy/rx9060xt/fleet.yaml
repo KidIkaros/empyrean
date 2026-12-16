@@ -66,6 +66,14 @@ models:
       display_name: MiniCPM5 2B Uncensored (converted in-house, DSpark)
       role: tiny-fast-uncensored
 
+  lfm3-1.7b-uncensored-iq8r:
+    model: /home/mo/.local/share/radiance/fast/lfm3-1.7b-uncensored-iq8r.rad
+    aliases: ["lfm3", "lfm-uncensored"]
+    priority: 3
+    metadata:
+      display_name: LFM3 1.7B Uncensored (converted in-house)
+      role: tiny-fast-uncensored
+
   gemma4-e4b-uncensored-w4a8:
     model: /home/mo/.local/share/radiance/fast/gemma4-e4b-uncensored-w4a8.rad
     aliases: ["gemma4-uncensored"]
