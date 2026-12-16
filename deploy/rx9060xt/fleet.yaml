@@ -55,6 +55,30 @@ models:
     aliases: ["default", "coding", "qwen38"]
     priority: 10
 
+  minicpm5-2b-uncensored-iq8r:
+    model: /home/mo/.local/share/radiance/fast/minicpm5-2b-uncensored-iq8r.rad
+    aliases: ["minicpm", "tiny-uncensored"]
+    priority: 3
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i8
+    metadata:
+      display_name: MiniCPM5 2B Uncensored (converted in-house, DSpark)
+      role: tiny-fast-uncensored
+
+  gemma4-e4b-uncensored-w4a8:
+    model: /home/mo/.local/share/radiance/fast/gemma4-e4b-uncensored-w4a8.rad
+    aliases: ["gemma4-uncensored"]
+    priority: 4
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i8
+    vision-tower-placement: ram
+    spec-ngram: 3
+    metadata:
+      display_name: Gemma 4 E4B Uncensored (converted in-house)
+      role: fast-uncensored
+
   gemma4-e4b-w4a8:
     model: /home/mo/.local/share/radiance/fast/gemma4-e4b-w4a8.rad
     aliases: ["fast", "vision", "gemma4"]
@@ -79,6 +103,7 @@ models:
     expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
     expert-pin-top: 0.34
     vision-tower-placement: ram
+    control-vector: off
     checkpoint-slots: 8
     checkpoint-dtype: bf16
     metadata:
@@ -96,6 +121,7 @@ models:
     weights-disk-tier: false
     host-pool-mib: 14336
     vision-tower-placement: ram
+    control-vector: off
     checkpoint-slots: 8
     checkpoint-dtype: bf16
     metadata:
@@ -117,6 +143,7 @@ models:
     vision-tower-placement: vram
     checkpoint-slots: 8
     checkpoint-dtype: bf16
+    num-speculative-tokens: 2
     metadata:
       display_name: Qwen 4 35B Uncensored MoE
       role: moe-uncensored

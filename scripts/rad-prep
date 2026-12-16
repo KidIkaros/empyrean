@@ -653,7 +653,8 @@ def execute_convert(repo, config, family_hint, args, variant=None):
     weights_gb = (config.get("_weights_gb_estimate") or 0)
     say(f"\n[acquire] {repo} -> {dest}")
     say("  resumable — interrupt freely, re-running continues where it left off.")
-    rc = subprocess.run([hf, "download", repo, "--local-dir", dest]).returncode
+    rc = subprocess.run([hf, "download", repo, "--local-dir", dest],
+                        env={**os.environ, "HF_HUB_DISABLE_XET": "1"}).returncode
     if rc != 0:
         say("  download failed or incomplete — re-run the same command to resume.")
         return 1
@@ -675,6 +676,33 @@ def execute_convert(repo, config, family_hint, args, variant=None):
     tok = os.path.join(dest, "tokenizer.json")
     if os.path.isfile(tok):
         cmd[2:2] = ["--tokenizer", tok]
+
+    # drafter acquisition: the recipe header documents its own invocation, including
+    # --draft-model <repo> when it bundles speculation. parse it, download the drafter,
+    # pass it. without this the container silently loses its draft head.
+    try:
+        rtxt = open(recipe).read()
+    except OSError:
+        rtxt = ""
+    dm = re.search(r"--draft-model\s+(\S+)", rtxt)
+    if dm:
+        drafter_repo = dm.group(1)
+        if not drafter_repo.startswith("/") and "/" in drafter_repo:
+            ddest = os.path.join(SRC_DIR, "checkpoints", drafter_repo.replace("/", "__"))
+            if not os.path.isdir(ddest) or not any(f.endswith(".safetensors") for f in os.listdir(ddest) if os.path.isfile(os.path.join(ddest, f))):
+                os.makedirs(ddest, exist_ok=True)
+                say(f"  drafter required: {drafter_repo} — acquiring")
+                drc = subprocess.run([hf, "download", drafter_repo, "--local-dir", ddest],
+                                     env={**os.environ, "HF_HUB_DISABLE_XET": "1"}).returncode
+                if drc != 0:
+                    say("  drafter download failed — the container will lack speculation.")
+                    say("  re-run to resume, or convert without it now.")
+                    drafter_repo = None
+            if drafter_repo:
+                cmd[2:2] = ["--draft-model", ddest]
+                say(f"  drafter wired: {ddest}")
+    # hf cli leak mitigation: the transfer path balloons rss on big repos.
+    env_hf = {**os.environ, "HF_HUB_DISABLE_XET": "1"}
     say("  " + " ".join(os.path.basename(c) if c.startswith("/") else c for c in cmd[:2]) + " …")
     say("  cpu/gpu-heavy but interruptible; the journal makes crashes resumable.")
     logf = os.path.join(dest, "rad-convert.log")
