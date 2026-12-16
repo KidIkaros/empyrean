@@ -476,6 +476,39 @@ def _glob_cards():
     except OSError:
         return []
 
+def mem_available_mib():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def wait_host_settled(baseline_mib, slop_mib=2048, timeout_s=120, quiet=False):
+    """the host twin of wait_vram_settled — and the bigger lever for tiered models:
+    the qwen4unc server pins ~17 GiB of host memory (pool, mover, checkpoint slots)
+    whose release lags process exit exactly like the card's does. measured in
+    production 2026-12-16: a control launched inside the lag found 7 GiB available
+    where 23 was the truth, and failed fixed-cost accounting — a meritless missing
+    measurement, again. wait until MemAvailable climbs back near the preflight
+    baseline; desktop fluctuation is absorbed by the 2 GiB slop."""
+    if baseline_mib is None:
+        return
+    deadline = time.time() + timeout_s
+    floor = baseline_mib - slop_mib
+    while time.time() < deadline:
+        avail = mem_available_mib()
+        if avail is not None and avail >= floor:
+            return
+        time.sleep(2.0)
+    if not quiet:
+        print(f"  warning: host memory did not settle within {timeout_s}s "
+              f"(available {mem_available_mib():.0f} MiB vs baseline {baseline_mib:.0f}) — measuring anyway")
+
+
 def wait_vram_settled(baseline_mib, slop_mib=384, timeout_s=90, quiet=False):
     """after a server stops, wait until the card's memory is actually back near the
     preflight baseline. process exit is not memory release — the driver teardown of
@@ -1025,6 +1058,7 @@ def main():
     print("\n[preflight]")
     used = check_gpu_exclusive(hillclimb_port=args.port)
     vram_baseline = used
+    host_baseline = mem_available_mib()
     print(f"  GPU exclusive: yes (VRAM baseline {used:.0f} MiB — desktop only)")
     free = check_disk_space(workdir)
     print(f"  disk: {free / GIB:.1f} GiB free in workdir")
@@ -1135,12 +1169,14 @@ def main():
             print(f"    [{tag}] SERVE FAILURE — {br.error[:180]}")
             srv.stop()
             wait_vram_settled(vram_baseline)
+            wait_host_settled(host_baseline)
             return br
         load_s = time.time() - t0
         br = bench_server(srv, model_name, samples=args.samples,
                           decode_tokens=args.decode_tokens, keep_outputs=True)
         srv.stop()
         wait_vram_settled(vram_baseline)
+        wait_host_settled(host_baseline)
         rec = {"tag": tag, "config": cfg, "load_s": round(load_s, 1),
                "decode_tps": br.decode_tps, "prefill_tps": br.prefill_tps,
                "ttft_ms": br.ttft_ms, "accept_rate": br.draft_accept_rate,
