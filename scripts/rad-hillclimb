@@ -40,6 +40,7 @@ Needs only python3, the radiance build tree, and curl-less networking (urllib).
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -157,7 +158,10 @@ def read_container(path):
         full_attn_layers=full,
         linear_attn=linear,
         has_vision=gi("image_token_id") > 0 or gi("language_model_only") == 0 and "vision" in json.dumps(meta),
-        has_draft=gi("text_config.mtp_num_hidden_layers") > 0,
+        has_draft=(gi("text_config.mtp_num_hidden_layers") > 0
+                   or gi("mtp_config.num_hidden_layers") > 0
+                   or gi("dflash_config.num_hidden_layers") > 0
+                   or any(k.startswith("mtp") and "layers" in k and gi(k) > 0 for k in meta)),
         meta=meta,
     )
     return cf
@@ -477,7 +481,7 @@ def _glob_cards():
 class GuardError(RuntimeError):
     pass
 
-def check_gpu_exclusive(fleet_port=8098):
+def check_gpu_exclusive(fleet_port=8098, hillclimb_port=None):
     """Refuse unless the GPU is near idle. The desktop compositor and X own a baseline
     (~1.5-2 GiB); anything beyond means a game, another server, or the fleet."""
     # the fleet server must not run: it would contend for VRAM mid-experiment
@@ -490,6 +494,17 @@ def check_gpu_exclusive(fleet_port=8098):
         pass
     except OSError:
         pass
+    if hillclimb_port:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{hillclimb_port}/health", timeout=1):
+                raise GuardError(
+                    f"port {hillclimb_port} already answers — another hillclimb (or a stray "
+                    "server from one) is still running. two harnesses would interleave "
+                    "measurements and corrupt every verdict. kill it first.")
+        except urllib.error.URLError:
+            pass
+        except OSError:
+            pass
     used = vram_used_mib()
     if used is not None and used > 3072:
         raise GuardError(
@@ -524,13 +539,27 @@ def measure_storage_speed(path, probe_mib=256):
 
 # --------------------------------------------------------------------------- ceilings
 
+def active_weight_gb(facts: ContainerFacts):
+    """Bytes actually read per decode token. Dense: everything. MoE: the trunk plus the
+    experts one token activates — without per-plane byte splits we take the expert mass
+    at 80% of the container (typical for sparse MoE) and scale by used/total. Coarse,
+    and labelled as such in the report."""
+    total_gb = facts.size_bytes / 1e9
+    if not facts.n_expert or facts.n_expert <= 1:
+        return total_gb
+    expert_frac = 0.8
+    trunk_gb = total_gb * (1 - expert_frac)
+    expert_gb = total_gb * expert_frac * max(1, facts.n_expert_used) / facts.n_expert
+    return trunk_gb + expert_gb
+
+
 def decode_ceiling(facts: ContainerFacts, bandwidth_gbs, ctx_tokens=8192, kv_dtype="i4r",
                    accept_len=1.0):
     """Dense-or-MoE decode ceiling in tok/s. Bytes read per emitted token:
-    weights (all, dense) + KV at the working context, divided by measured bandwidth.
+    active weights + KV at the working context, divided by measured bandwidth.
     Speculation divides the target pass cost by the accept length and adds the draft cost
     as a small surcharge — a coarse model, honestly labelled."""
-    weights_gb = facts.size_bytes / 1e9
+    weights_gb = active_weight_gb(facts)
     kv_frac = {"bf16": 1.0, "i8": 0.525, "i6r": 0.39, "i4r": 0.27}.get(kv_dtype, 0.27)
     kv_gb = facts.kv_bytes_per_token_bf16 * kv_frac * ctx_tokens / 1e9
     step_gb = weights_gb + kv_gb
@@ -592,24 +621,35 @@ def _batched_tokens_sweep(facts, cfg):
             out.append((f"max-num-batched-tokens={n}", {"max-num-batched-tokens": n}))
     return out[:1]
 
+def _drafting_enabled(c):
+    v = c.get("num-speculative-tokens")
+    try:
+        return v is not None and int(v) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 LEVER_LADDER = [
+    Lever("spec-tokens-sweep", "decode", "lossless",
+          lambda f, c: f.has_draft,
+          _spec_tokens_sweep,
+          "the best draft length depends on the machine, not the model card — and for a "
+          "config that never enabled drafting, this lever is what turns it on"),
     Lever("draft-window-adaptive", "decode", "lossless",
-          lambda f, c: f.has_draft and str(c.get("draft-window", "fixed")) != "adaptive",
+          lambda f, c: f.has_draft and _drafting_enabled(c)
+          and str(c.get("draft-window", "fixed")) != "adaptive",
           lambda f, c: [("draft-window=adaptive,draft-depth0=on",
                          {"draft-window": "adaptive", "draft-depth0": "on"})],
           "adaptive window follows measured acceptance; depth0 allows skipping drafting when the plain step pays — levers.md: sweep draft length per workload"),
     Lever("draft-verify-mode", "decode", "lossless",
-          lambda f, c: f.has_draft and str(c.get("draft-coupling", "off")) != "on",
+          lambda f, c: f.has_draft and _drafting_enabled(c)
+          and str(c.get("draft-coupling", "off")) != "on",
           lambda f, c: [("draft-verify=block", {"draft-verify": "block"}),
                         ("draft-verify=traversal", {"draft-verify": "traversal",
                                                     "draft-coupling": "on"})],
           "block/traversal verification accept more drafts per step at the same output law"),
-    Lever("spec-tokens-sweep", "decode", "lossless",
-          lambda f, c: f.has_draft,
-          _spec_tokens_sweep,
-          "the best draft length depends on the machine, not the model card"),
     Lever("draft-min-accept", "decode", "lossless",
-          lambda f, c: f.has_draft and not c.get("draft-min-accept"),
+          lambda f, c: f.has_draft and _drafting_enabled(c) and not c.get("draft-min-accept"),
           lambda f, c: [("draft-min-accept=1.3", {"draft-min-accept": 1.3})],
           "stop drafting for sequences where it measuredly does not pay"),
     Lever("kv-dtype", "decode", "lossy",
@@ -891,7 +931,14 @@ def selftest():
     hybrid_draft = ContainerFacts(path="/x", size_bytes=10 ** 10, arch="qwen35",
                                   full_attn_layers=16, linear_attn=True, has_draft=True)
     applicable2 = [lv.name for lv in LEVER_LADDER if lv.applies(hybrid_draft, {})]
-    check("draft levers apply with draft head", "draft-window-adaptive" in applicable2, str(applicable2))
+    check("spec-tokens sweep applies with draft head even when drafting off",
+          "spec-tokens-sweep" in applicable2, str(applicable2))
+    check("refinement levers skip when drafting not yet enabled",
+          "draft-window-adaptive" not in applicable2, str(applicable2))
+    applicable3 = [lv.name for lv in LEVER_LADDER
+                   if lv.applies(hybrid_draft, {"num-speculative-tokens": 3})]
+    check("refinement levers apply once drafting is on",
+          "draft-window-adaptive" in applicable3, str(applicable3))
     check("prefill-span applies for hybrid", "prefill-span" in applicable2, str(applicable2))
 
     if fails:
@@ -922,6 +969,8 @@ def main():
     ap.add_argument("--baseline-config", default=None,
                     help="json file of config keys to start from (default: rad-autotune's plan)")
     ap.add_argument("--max-experiments", type=int, default=24)
+    ap.add_argument("--levers", default=None,
+                    help="comma-separated lever names to run (default: all applicable)")
     ap.add_argument("--workdir", default=None)
     ap.add_argument("--skip-needle", action="store_true", help="skip the final long-context retrieval gate")
     ap.add_argument("--apply", action="store_true", help="patch the winner into fleet.yaml")
@@ -933,6 +982,10 @@ def main():
         sys.exit(selftest())
     if not args.model:
         ap.error("--model is required")
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, io.UnsupportedOperation):
+        pass
 
     model_name = args.model_name or os.path.splitext(os.path.basename(args.model))[0]
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -946,7 +999,7 @@ def main():
 
     # ---- preflight
     print("\n[preflight]")
-    used = check_gpu_exclusive()
+    used = check_gpu_exclusive(hillclimb_port=args.port)
     print(f"  GPU exclusive: yes (VRAM baseline {used:.0f} MiB — desktop only)")
     free = check_disk_space(workdir)
     print(f"  disk: {free / GIB:.1f} GiB free in workdir")
@@ -955,6 +1008,9 @@ def main():
           f"{facts.n_layers} layers ({facts.full_attn_layers} full-attn), "
           f"draft head: {'yes' if facts.has_draft else 'no'}, "
           f"linear attn: {'yes' if facts.linear_attn else 'no'}")
+    if facts.n_expert > 1:
+        print(f"  MoE: {facts.n_expert} experts, {facts.n_expert_used} active — "
+              f"decode reads ~{active_weight_gb(facts):.1f} GB/token, not the full container")
     speed = measure_storage_speed(args.model)
     print(f"  storage read: {speed:.0f} MiB/s"
           + ("  — SLOW: cold loads will dominate; consider the NVMe hot tier"
@@ -1095,6 +1151,7 @@ def main():
         experiments = 0
         accepted_qualities = []
         baseline_gate_output = best_bench.gate_output
+        lever_filter = set(args.levers.split(",")) if args.levers else None
         for lever in LEVER_LADDER:
             if experiments >= args.max_experiments:
                 print(f"\nmax-experiments {args.max_experiments} reached")
@@ -1102,6 +1159,8 @@ def main():
             if watchdog.tripped.is_set():
                 print(f"\nWATCHDOG TRIPPED: {watchdog.reason} — aborting cleanly")
                 break
+            if lever_filter and lever.name not in lever_filter:
+                continue
             if lever.quality == "lossy" and args.quality != "labeled":
                 continue
             if not lever.applies(facts, best_cfg):
