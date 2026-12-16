@@ -1188,6 +1188,7 @@ def main():
                 ok, why, detail = verdict(ctl_b, cand, ctl_a, lever.target)
                 print(f"  verdict: {'ACCEPTED' if ok else 'rejected'} — {why}")
                 ledger.plan(f"- {lever.name}/{label}: {'ACCEPTED' if ok else 'rejected'} — {why}")
+                detail["mutation"] = label
                 ledger.log({"tag": f"{lever.name}-verdict", "accepted": ok, "detail": detail})
                 if ok:
                     best_cfg = cand_cfg
@@ -1241,7 +1242,7 @@ def main():
             "The meteorological logbook records barometric pressure thrice daily, with margins given over to remarks on cloud formations and the unreliability of the backup thermometer during frosts. Several pages are water-stained beyond recovery. ",
             "Finally there is a shelf of surveyor's notebooks, dense with elevation figures and triangulation sketches of the high moor, the handwriting degenerating week by week as the weather worsened and the whisky ration ran low. ",
         ]
-        doc_len_chars = int(probe_tokens * 3.4)
+        doc_len_chars = int(probe_tokens * 4.5)  # measured: varied filler tokenizes at ~4.6 chars/token
         parts, i = [], 0
         while sum(len(p) for p in parts) < doc_len_chars:
             parts.append(paras[i % len(paras)])
@@ -1257,8 +1258,9 @@ def main():
             srv.start()
             r = srv.request({"model": model_name, "messages": [
                 {"role": "user", "content": doc + "\n\nWhat is the magic word for this session? Answer with just the word."}],
-                "max_tokens": 24, "temperature": 0}, timeout=600)
-            answer = r["choices"][0]["message"]["content"]
+                "max_tokens": 384, "temperature": 0}, timeout=600)
+            msg = r["choices"][0]["message"]
+            answer = (msg.get("content") or "") + " " + (msg.get("reasoning_content") or "")
             hit = needle in answer
             print(f" {'pass' if hit else 'FAIL'} — retrieval {'found' if hit else 'missed'}")
             ledger.plan(f"- needle at ~{probe_tokens} tokens: {'pass' if hit else 'FAIL'}")
