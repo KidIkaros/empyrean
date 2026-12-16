@@ -40,14 +40,33 @@ card:
   one_line: A compact 3B agentic LLM built on a Looped Transformer that uses On-Policy Distillation from a 33B teacher
     to deliver coding, tool-use, office-work, deep-research, and reasoning performance beyond its size across diverse
     agent harnesses.
-measured: null
+measured:
+  workup_date: '2026-12-16'
+  runtime_note: "llama-cpp-python CPU Q6_K \u2014 quality measurement only, latencies not fleet-representative"
+  coding:
+    passed: 3
+    of: 3
+    detail: "merge_sorted 157tok, fix_bug 64tok, snake_to_camel 75tok \u2014 all passing in NON-THINKING mode"
+  instruction_following:
+    exact_compliance: true
+    tokens_spent: 2
+    note: "ORANGE in exactly 2 tokens \u2014 minicpm needed 39, lfm3 43-56. Extreme token efficiency, zero reasoning\
+      \ overhead in non-thinking mode"
+  tool_use:
+    correct_call: true
+    format: "qwen-style XML tool_call \u2014 correct function+parameter+value, the format family hermes already\
+      \ parses"
+  contamination_warning: "thinking-mode measurements are worthless: 495-746 tokens of reasoning burn on trivial\
+    \ tasks. enable_thinking=False is mandatory \u2014 the template honors it by pre-closing the think block"
 hardware: null
 role:
-  primary: null
-  confidence: blocked
-  notes: "card profile is the ideal executor (agentic specialist, distilled from 33B teacher, fast non-thinking\
-    \ mode) \u2014 revisit if arch support lands"
-status: scouted-blocked
+  primary: executor
+  confidence: measured-strong
+  notes: "STRONGEST measured executor candidate: matches minicpm coding (3/3 incl. the snake task both lfm3s fail)\
+    \ with radically better token efficiency. Card claims survived measurement. Arch plugin justified: looped transformer,\
+    \ 22 layers x2 loops, llama-shaped tensors, KV-per-logical-layer + inter-loop norm \u2014 implementation precedented\
+    \ in llama.cpp (+265 lines), exllamav3 (with looped DFlash2), inkling2 in-tree."
+status: scouted-measured-plugin-justified
 blocker:
   kind: no-arch-support
   detail: "Looped Transformer: 22 physical layers x num_loops=2 with per-loop NanbeigeLoopAttention modules and\
