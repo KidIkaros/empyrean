@@ -56,6 +56,14 @@ measured:
     correct_call: true
     format: "qwen-style XML tool_call \u2014 correct function+parameter+value, the format family hermes already\
       \ parses"
+  serving_validation:
+    date: '2026-12-16'
+    runtime: radiance fork, arch/nanbeige plugin + libr4d h128/gqa6 kernels, iq8r conversion
+    coding: "3/3 — same passes as the reference with matching token economy (162/65/74 vs reference 157/64/75): the loop computes the true model"
+    instruction: exact ORANGE compliance, 3 tokens
+    decode_tok_s: 42
+    footprint_gib: 5.2
+    note: "kernel numeric cases pass (both legs, i8+bf16kv, negative controls); served 5.20 GiB at 16k x 2 i8 KV — co-resides with startlux (8.2 combined) but never with qwen38"
   contamination_warning: "thinking-mode measurements are worthless: 495-746 tokens of reasoning burn on trivial\
     \ tasks. enable_thinking=False is mandatory \u2014 the template honors it by pre-closing the think block"
 hardware: null
@@ -66,12 +74,13 @@ role:
     \ with radically better token efficiency. Card claims survived measurement. Arch plugin justified: looped transformer,\
     \ 22 layers x2 loops, llama-shaped tensors, KV-per-logical-layer + inter-loop norm \u2014 implementation precedented\
     \ in llama.cpp (+265 lines), exllamav3 (with looped DFlash2), inkling2 in-tree."
-status: scouted-measured-plugin-justified
+status: serving-validated
 blocker:
-  kind: no-arch-support
+  kind: resolved
+  resolution: "arch/nanbeige plugin + libr4d h128/gqa6 attention written in the fork, converted iq8r, serving-validated 2026-12-16 (committed)"
   detail: "Looped Transformer: 22 physical layers x num_loops=2 with per-loop NanbeigeLoopAttention modules and\
     \ loop-scaled cache (total_cache_layers = loops x physical). Tensor names are llama-standard and shapes are\
     \ vanilla (48h/8kv/hd128, RMSNorm+RoPE) BUT the forward pass is structurally nonstandard \u2014 serving it through\
     \ the llama arch would run half the model's compute silently (same wrongness class as StartLux causal-read).\
     \ Correct support = arch plugin work in the fork: implement looped execution with per-loop attention sharing."
-  conversion_attempted: false
+  conversion_attempted: true
