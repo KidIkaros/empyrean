@@ -7,6 +7,12 @@ RADIANCE_BIN="$REPO_ROOT/build/bin/radiance"
 RADIANCE_HOME="${RADIANCE_HOME:-$REPO_ROOT/build/radiance_home}"
 DEPLOY_DIR="$REPO_ROOT/deploy/rx9060xt"
 
+# Operator secrets (API key for non-loopback binds) — 0600 file, never committed.
+if [[ -f "$HOME/.config/radiance/fleet.env" ]]; then
+  # shellcheck disable=SC1091
+  source "$HOME/.config/radiance/fleet.env"
+fi
+
 resolve_rad_dir() {
   if [[ -n "${RADIANCE_RAD_DIR:-}" ]]; then
     printf '%s\n' "$RADIANCE_RAD_DIR"
