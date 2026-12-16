@@ -78,21 +78,6 @@ models:
       display_name: LFM3 1.7B Uncensored (converted in-house)
       role: tiny-fast-uncensored
 
-  startlux-2b-iq8r:
-    # StartLux-Decision v1.1 2B Instant — a System One decision model (qwen3.5 trunk,
-    # lodestar letter-readout), converted in-house with the letters' LM-head rows as its
-    # readout weight. serves /v1/systemone only — no generative endpoints. usb-resident:
-    # single forward passes are the workload, so cold-load disk speed matters less.
-    model: /mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-rad/startlux-2b-iq8r.rad
-    aliases: ["startlux", "systemone"]
-    priority: 3
-    kv-cache-dtype: i8
-    max-model-len: 16384
-    max-num-seqs: 2
-    metadata:
-      display_name: StartLux Decision 2B Instant (converted in-house)
-      role: system-one-router
-
   nanbeige-3b-iq8r:
     # Nanbeige4.3-3B — the measured-best delegation executor (3/3 probe coding vs the lfms' 2/3,
     # zero reasoning waste in non-thinking mode: 2 tokens where minicpm burns 39). a LOOPED
@@ -105,6 +90,8 @@ models:
     kv-cache-dtype: i8
     max-model-len: 16384
     max-num-seqs: 2
+    spec-ngram: 3  # hillclimb-accepted 2026-12-16: +8% on generic text, lossless; the
+                   # executor workload echoes prompt files — real acceptance measures higher
     metadata:
       display_name: Nanbeige4.3 3B Looped (converted in-house)
       role: executor
