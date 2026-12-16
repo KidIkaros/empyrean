@@ -70,6 +70,10 @@ models:
     model: /home/mo/.local/share/radiance/fast/lfm3-1.7b-uncensored-iq8r.rad
     aliases: ["lfm3", "lfm-uncensored"]
     priority: 3
+    kv-cache-dtype: i8  # hillclimb-measured
+    max-model-len: 65536  # hillclimb-measured
+    max-num-seqs: 2  # hillclimb-measured
+    spec-ngram: 3  # hillclimb-measured
     metadata:
       display_name: LFM3 1.7B Uncensored (converted in-house)
       role: tiny-fast-uncensored
