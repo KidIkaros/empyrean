@@ -199,6 +199,23 @@ MACHINE = {
 # legacy 1.x block-fp8, MXFP4 trunk, M2XFP4 and ParoQuant are refused at startup.
 REFUSED_FORMATS = ("mxfp4", "m2xfp4", "paroquant", "block-fp8")
 
+# measured streaming truths, this box, 2026-12-15/16. the speed dimension of fit:
+# an expert-tiered model's decode is bounded by what routing must stream from disk
+# when the working set exceeds memory residency.
+STREAM_TRUTHS = {
+    "usb_read_mbs": 300,        # measured 266-302 MiB/s on the library drive
+    "nvme_read_mbs": 3500,      # spec class — the hot tier, unmeasured for streaming
+    # the calibration point: qwen4unc (42.7 GB iq4r MoE, ~35 GB expert plane) serves
+    # at 82-96 tok/s with 12 GB pinned + 14 GB host pool — i.e. ~26 of 35 GB expert
+    # mass resident. at that residency, disk traffic per token is small enough that
+    # decode is compute-bound, not stream-bound. the model: below ~40% residency you
+    # are stream-bound, above ~70% you are compute-bound, between them it degrades.
+    "residency_compute_bound": 0.7,
+    "residency_stream_bound": 0.4,
+    "vram_usable_gib": 14.0,    # 15.92 card minus desktop/driver floor
+    "host_pool_max_gib": 18.0,  # 14-18 is the measured-comfortable pinned pool band
+}
+
 # model-family knowledge, production-calibrated. the key fact for MoE serving is not a
 # fraction — it is the measured tiering configuration this box uses in production:
 # experts split between vram-pinned hot ones, a host ram pool, and optionally a disk tier.
@@ -218,8 +235,10 @@ MODEL_FAMILIES = {
     "qwen3.8-27b": {"moe": False, "evidence": "production qwen38 dense hybrid — 13.2 GB iq3r"},
     "glm-5.3":     {"moe": True, "tier_max_gb": 90, "host_pool_mib": 16384, "expert_pin": 0.25,
                     "evidence": "big moe — untested here, tier_max is guesswork honestly"},
-    "deepseek":    {"moe": True, "tier_max_gb": 120, "host_pool_mib": 18432, "expert_pin": 0.2,
-                    "evidence": "big moe — untested here, tier_max is guesswork honestly"},
+    "deepseek":    {"moe": True, "tier_max_gb": 0, "host_pool_mib": 18432, "expert_pin": 0.2,
+                    "expert_plane_frac": 0.93, "active_b": 37,
+                    "evidence": "v4.1-flash class: 543.6B routed experts, ~37B active/token (placeholder README spec)"},
+    "qwen4-35b-active": {"moe": True},  # never matches — documentation anchor only
     "inkling":     {"moe": True, "tier_max_gb": 20, "host_pool_mib": 8192, "expert_pin": 0.4,
                     "evidence": "measured: 14.4 GB serves whole-ish at bf16 tiering, 128 experts 8 active"},
     "gemma4":      {"moe": False, "evidence": "dense"},
@@ -232,6 +251,22 @@ def family_of(name):
         if fam in low:
             return fam
     return None
+
+
+def streamed_speed_estimate(expert_plane_gb, resident_gb, active_per_token_gb):
+    """decode speed when the expert working set exceeds memory. the physics: every
+    token activates a fixed mass of experts; what is not resident streams from the
+    library drive per token. calibrated against the qwen4unc production measurement,
+    honest about the giant extrapolation: routing skew decides whether the real
+    number is closer to the optimistic or the pessimistic end."""
+    if expert_plane_gb <= 0 or active_per_token_gb <= 0:
+        return None
+    miss_fraction = max(0.0, 1.0 - resident_gb / expert_plane_gb)
+    streamed = active_per_token_gb * miss_fraction
+    if streamed <= 0.001:
+        return None
+    usb = STREAM_TRUTHS["usb_read_mbs"] / 1024.0  # GB/s-ish
+    return usb / streamed  # tokens per second, disk-bound ceiling
 
 
 def fit_verdict(name, size_bytes):
@@ -263,10 +298,38 @@ def fit_verdict(name, size_bytes):
                 f"the pattern: hot experts pinned in vram, the rest in a {info.get('host_pool_mib', 0) // 1024} GiB host pool.",
                 f"cold loads cost ~{gb / MACHINE['library_speed_mbs'] * 1000 / 60:.0f} min from the usb library — radhot to nvme",
                 "if it enters rotation. do not run two tiered monsters at once: host ram is the budget."])
-        return ("TOO-BIG", [
-            f"~{gb:.0f} GB container, MoE ({fam}) — beyond what this box has served tiered",
-            f"({info.get('tier_max_gb', 0)} GB proven max) or beyond honest host ram.",
-            "a smaller quant of the same model is the move, if one exists."])
+        # beyond the proven zone: the honest question is not CAN it serve but HOW FAST.
+        # residency = vram pinning + host pool against the expert plane; what misses
+        # streams from the usb library per token.
+        plane_frac = info.get("expert_plane_frac", 0.85)
+        expert_plane = gb * plane_frac
+        resident = STREAM_TRUTHS["vram_usable_gib"] * info.get("expert_pin", 0.25) / 0.34 \
+                   + min(info.get("host_pool_mib", 0) / 1024.0, STREAM_TRUTHS["host_pool_max_gib"])
+        active_b = info.get("active_b", 0)
+        lines = [
+            f"~{gb:.0f} GB container, MoE ({fam}) — beyond the proven tiered zone",
+            f"({info.get('tier_max_gb', 0) or 'no'} GB proven max here). it would probably BOOT — the engine",
+            "streams experts from disk by design — but serving is not the same as usable.",
+        ]
+        if active_b and expert_plane > 0:
+            # crude bits-per-weight from the container itself
+            bpw = gb * 8.0 / (gb / plane_frac / max(plane_frac, 0.5) * 1e9) * 1e9 if gb else 2.0
+            active_gb = active_b * 2.0 / 8.0  # ~2 bpw effective in the expert plane, honestly crude
+            est = streamed_speed_estimate(expert_plane, resident, active_gb)
+            residency_pct = min(100.0, 100.0 * resident / max(expert_plane, 1))
+            lines.append(f"residency estimate: ~{resident:.0f} of ~{expert_plane:.0f} GB expert mass ({residency_pct:.0f}%)")
+            if est is not None:
+                if est >= 1.0:
+                    lines.append(f"disk-bound ceiling ~{est:.1f} tok/s — slow but batch-usable, routing skew decides")
+                elif est >= 0.1:
+                    lines.append(f"disk-bound ceiling ~{est:.2f} tok/s — geological: a 500-token reply is 20-80 min.")
+                else:
+                    lines.append(f"disk-bound ceiling ~{est:.3f} tok/s — a token every {1/max(est,1e-9):.0f}+ seconds. demonstration-grade only.")
+            lines.append("the honest unlocks: more host RAM (the pool scales), NVMe for the library")
+            lines.append("(10x stream bandwidth), or both. the physics is the usb drive at 300 MB/s.")
+            return ("GEOLOGICAL", lines)
+        lines.append("no speed estimate — missing active-set knowledge for this family. measure before committing.")
+        return ("TOO-BIG", lines)
     else:
         # dense or unknown — dense does not tier: the whole weight set must fit vram
         if gb <= vram_free - 1.5:
@@ -464,6 +527,218 @@ def execute_prebuilt(repo, rad_file, size):
     return 0
 
 
+def fetch_config_json(repo):
+    """the checkpoint's config.json — small, and it decides everything downstream."""
+    try:
+        url = f"https://huggingface.co/{repo}/resolve/main/config.json"
+        with urllib.request.urlopen(url, timeout=20) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+VARIANT_RE = re.compile(r"(e[0-9]+b|[0-9]+b(?:a[0-9]+b)?|[0-9]+\.[0-9]+b)")
+
+def variant_of(name):
+    """the size/variant token of a model name: e4b, 27b, 26b-a4b, 3.8... normalized."""
+    low = name.lower()
+    m = VARIANT_RE.search(low)
+    return m.group(1).replace("ba", "b-a") if m else None
+
+
+def recipes_for(family_hint, variant=None):
+    """recipes in data/recipes matching a family string. naming is convention not
+    registry: qwen3.8 -> q38, the rest mostly literal. a variant token (e4b, 27b...)
+    is a hard constraint when present — the wrong size's recipe writes garbage.
+    returns [(path, needs_calib, headline)]"""
+    out = []
+    rdir = os.path.join(RADIANCE_ROOT, "data", "recipes")
+    if not os.path.isdir(rdir):
+        return out
+    hint = family_hint.lower().replace("qwen3.8", "q38").replace("-", "").replace("_", "")
+    vnorm = (variant or "").replace("-", "").replace("_", "")
+    for fn in sorted(os.listdir(rdir)):
+        if not fn.endswith(".recipe"):
+            continue
+        stem = fn[:-7].lower().replace("-", "").replace("_", "")
+        if hint and hint not in stem:
+            continue
+        if vnorm and vnorm not in stem:
+            continue
+        path = os.path.join(rdir, fn)
+        try:
+            txt = open(path).read()
+        except OSError:
+            continue
+        needs = "calib=" in txt
+        wants_drafter = "--draft-model" in txt or "draft checkpoint" in txt.lower()
+        headline = ""
+        for line in txt.splitlines()[:6]:
+            if line.startswith("#") and len(line) > 4:
+                headline = line.lstrip("# ").strip()
+                break
+        out.append((path, needs, headline, wants_drafter))
+    return out
+
+
+def verify_safetensors_dir(path):
+    """the cheap integrity proof that saved us once already: every shard's declared
+    layout must match its byte size exactly."""
+    shards = [f for f in os.listdir(path) if f.endswith(".safetensors")]
+    if not shards:
+        return False, "no safetensors files"
+    import struct as st
+    for sh in shards:
+        p = os.path.join(path, sh)
+        try:
+            fsize = os.path.getsize(p)
+            with open(p, "rb") as f:
+                n = st.unpack("<Q", f.read(8))[0]
+                hdr = json.loads(f.read(n))
+                maxend = 0
+                for name, t in hdr.items():
+                    if name == "__metadata__":
+                        continue
+                    a, b = t["data_offsets"]
+                    maxend = max(maxend, b)
+            if 8 + n + maxend != fsize:
+                return False, f"{sh}: layout expects {8 + n + maxend} but the file is {fsize} — truncated download"
+        except Exception as e:
+            return False, f"{sh}: unreadable ({e})"
+    return True, f"{len(shards)} shard(s) byte-exact"
+
+
+def execute_convert(repo, config, family_hint, args, variant=None):
+    """the conversion chain, proven manually 2026-12-16 on gemma4-e4b-heretic:
+    download -> verify -> convert -> register. calibration-needing recipes are
+    assessed honestly, not pretended away."""
+    say("\n[convert] the conversion pipeline, end to end")
+    recipes = recipes_for(family_hint, variant) or recipes_for(family_hint)
+    if not recipes:
+        say(f"  no recipe in data/recipes names the '{family_hint}' family.")
+        say("  the moves: write one (docs/IQR.md is the format reference), or convert")
+        say("  a sibling the recipes do cover. recipe authorship is the one part of this")
+        say("  pipeline that is still expert work.")
+        return 1
+    free = [x for x in recipes if not x[1]]
+    heavy = [x for x in recipes if x[1]]
+    say(f"  {len(recipes)} recipe(s) match: {len(free)} calibration-free, {len(heavy)} calibration-needing")
+    if heavy:
+        say("  calibration-needing (the full-quality path, multi-stage):")
+        for path, _, head, *_d in heavy[:3]:
+            say(f"    {os.path.basename(path)}: {head[:90]}")
+    if not free:
+        say("")
+        say("  every recipe for this family needs calibration Hessians. the honest cost:")
+        say("  an uncalibrated bootstrap conversion, then the engine records activations")
+        say("  at gpu speed (--calib-corpus), then the real conversion. hours, unattended.")
+        say("  the machinery is proven in the tree but rad-prep does not orchestrate it")
+        say("  yet — that is the next build. today the move is manual: docs/MOE-W4.md")
+        say("  'Calibration' is the playbook.")
+        return 1
+
+    selfcontained = [x for x in free if len(x) < 4 or not x[3]]
+    recipe, _, head = (selfcontained or free)[0][:3]
+    say(f"  selected: {os.path.basename(recipe)} (calibration-free" +
+        (", self-contained" if selfcontained else " — needs a drafter checkpoint: not recommended") + ")")
+    say(f"    {head[:100]}")
+
+    # download with the hf cli — resumable, fast, authenticated
+    dest = os.path.join(SRC_DIR, "checkpoints", repo.replace("/", "__"))
+    os.makedirs(dest, exist_ok=True)
+    hf = os.path.expanduser("~/.local/bin/hf")
+    if not os.path.isfile(hf):
+        say(f"  hf cli missing at {hf} — cannot download. install huggingface_hub[cli].")
+        return 1
+    weights_gb = (config.get("_weights_gb_estimate") or 0)
+    say(f"\n[acquire] {repo} -> {dest}")
+    say("  resumable — interrupt freely, re-running continues where it left off.")
+    rc = subprocess.run([hf, "download", repo, "--local-dir", dest]).returncode
+    if rc != 0:
+        say("  download failed or incomplete — re-run the same command to resume.")
+        return 1
+
+    ok, detail = verify_safetensors_dir(dest)
+    say(f"  integrity: {detail}")
+    if not ok:
+        say("  refusing to convert a corrupt checkpoint. resume the download first.")
+        return 1
+
+    # the conversion invocation — the exact shape proven on hardware
+    ckpt_name = repo.split("/")[-1].lower().replace("_", "-")
+    out_rad = os.path.join(LIBRARY, f"{ckpt_name}.rad")
+    say(f"\n[convert] writing {out_rad}")
+    cmd = [RAD_CONVERT, dest,
+           "--home", os.path.join(BUILD, "radiance_home"),
+           "--recipe", recipe,
+           "-o", out_rad, "-v"]
+    tok = os.path.join(dest, "tokenizer.json")
+    if os.path.isfile(tok):
+        cmd[2:2] = ["--tokenizer", tok]
+    say("  " + " ".join(os.path.basename(c) if c.startswith("/") else c for c in cmd[:2]) + " …")
+    say("  cpu/gpu-heavy but interruptible; the journal makes crashes resumable.")
+    logf = os.path.join(dest, "rad-convert.log")
+    with open(logf, "w") as lf:
+        rc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT,
+                            cwd=BUILD).returncode
+    if rc != 0 or not os.path.isfile(out_rad):
+        say(f"  CONVERSION FAILED (log: {logf}):")
+        try:
+            tail = open(logf).read().strip().splitlines()[-6:]
+            for ln in tail:
+                say("    " + ln[:150])
+        except OSError:
+            pass
+        return 1
+    size = os.path.getsize(out_rad) / 1e9
+    say(f"  conversion complete: {size:.1f} GB container")
+    # registration reuses the prebuilt machinery — the artifact is identical in kind
+    return register_and_finish(out_rad, family_hint)
+
+
+def register_and_finish(rad_path, family):
+    """shared tail: fast symlink, fleet entry, tune handoff."""
+    say("\n[register]")
+    os.makedirs(FAST_DIR, exist_ok=True)
+    fast = os.path.join(FAST_DIR, os.path.basename(rad_path))
+    if not os.path.islink(fast):
+        os.symlink(rad_path, fast)
+        say(f"  fast symlink seeded: {fast}")
+    name = os.path.basename(rad_path)[:-4]
+    lines = register_fleet(name, rad_path, family)
+    backup = FLEET_YAML + f".bak-{int(time.time())}"
+    sh.copy2(FLEET_YAML, backup)
+    txt = open(FLEET_YAML).read()
+    insertion = "\n".join(lines) + "\n"
+    m = re.search(r"^  [\w.\-]+:\n", txt, re.M)
+    if m:
+        txt = txt[:m.start()] + insertion + txt[m.start():]
+    else:
+        txt += "\n" + insertion
+    open(FLEET_YAML, "w").write(txt)
+    check = subprocess.run(
+        [os.path.join(BUILD, "bin", "radiance"), "--check", "--config", FLEET_YAML],
+        capture_output=True, text=True,
+        env={**os.environ, "RADIANCE_DEPLOY_DIR": os.path.join(RADIANCE_ROOT, "deploy", "rx9060xt"),
+             "RADIANCE_STATE_DIR": os.path.expanduser("~/.local/share/radiance")})
+    if check.returncode == 0:
+        say(f"  fleet.yaml updated and engine-validated (backup: {os.path.basename(backup)})")
+    else:
+        sh.copy2(backup, FLEET_YAML)
+        say("  VALIDATION FAILED — fleet.yaml rolled back unchanged.")
+        say("  the raw complaint: " + "\n  ".join((check.stdout + check.stderr).strip().splitlines()[-4:]))
+        return 1
+    say("\n[tune] the last stage — measurement-driven, unattended:")
+    say(f"  python3 {os.path.join(RADIANCE_ROOT, 'scripts', 'rad-hillclimb')} \\")
+    say(f"    --model {fast} --model-name {name} --memory-cap-gib 10 --apply")
+    if args_tune:
+        say("  --tune given: chaining now (gpu monopolized until done)")
+        return subprocess.run(["python3", os.path.join(RADIANCE_ROOT, "scripts", "rad-hillclimb"),
+                               "--model", fast, "--model-name", name,
+                               "--memory-cap-gib", "10", "--apply"]).returncode
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target", nargs="?", help="hf repo, local file/dir, or model name")
@@ -576,9 +851,36 @@ def main():
                 return 0
             return execute_prebuilt(r["repo"], name, size)
         elif sts:
-            say("\noriginal checkpoint — this is conversion stock. the pipeline:")
-            say("  download -> convert with the right recipe -> tune -> register")
-            say("  (calibration needs are assessed per-recipe at plan time — some are heavy)")
+            say("\noriginal checkpoint — this is conversion stock.")
+            config = fetch_config_json(r["repo"])
+            mtype = (config or {}).get("model_type", "")
+            archs = (config or {}).get("architectures") or ["?"]
+            say(f"  architecture: {archs[0]} (model_type {mtype or 'unknown'})")
+            fam_hint = re.sub(r"[^a-z0-9]", "", mtype) if mtype else re.sub(r"[^a-z0-9]", "", r["repo"].split("/")[-1].lower().replace("qwen3.8", "q38"))
+            variant = variant_of(r["repo"])
+            recipes = recipes_for(fam_hint, variant)
+            if not recipes and variant:
+                say(f"  (nothing at variant {variant} — widening to the family)")
+                recipes = recipes_for(fam_hint)
+            free = [x for x in recipes if not x[1]]
+            if recipes:
+                say(f"  {len(recipes)} matching recipe(s), {len(free)} calibration-free")
+                for path, needs, head, *rest in recipes[:4]:
+                    tag = "needs calibration" if needs else "calibration-free"
+                    if rest and rest[0]:
+                        tag += ", needs a drafter checkpoint"
+                    say(f"    {os.path.basename(path)}  [{tag}]")
+                if free and not args.go:
+                    say("\nplan: download -> convert -> register -> tune.")
+                    say(f"to execute:  rad-prep {r['repo']} --go   (add --tune to chain the tuner)")
+            else:
+                say("  no matching recipe in data/recipes — conversion means writing one,")
+                say("  or picking a variant the recipes cover.")
+            if args.go:
+                if not free:
+                    say("\nno calibration-free recipe — refusing to pretend. see above.")
+                    return 1
+                return execute_convert(r["repo"], config or {}, fam_hint, args, variant)
         elif ggufs:
             say("\nonly gguf in this repo — see the gguf assessment: usually not conversion stock.")
             say("better: find the original safetensors repo (the same publisher often has one).")
