@@ -66,3 +66,35 @@ when done, game in between. Verified measurements on this box:
   operation only. checkpoint-dir was evaluated and rejected as unneeded here.
 - zswap+NVMe swapfile setup script at ~/memory-tuning-setup.sh (needs sudo) —
   the box had NO memory-pressure machinery: 1.9G swap 47% used, zswap off.
+
+## gfx1200 MES instability — the real cause of the 2026-12-15 session deaths
+
+NOT memory pressure: three full-chip GPU resets in one day (kernel counter
+reset(1)/(2)/(3)), each wedging on KFD compute-queue lifecycle operations —
+"MES failed to respond to msg=REMOVE_QUEUE / INVALIDATE_TLBS" — and each
+killing the desktop session collaterally (gnome-shell cannot survive losing
+its GL context even though gpu_recovery=1 successfully recovers the card).
+
+Root-cause model (upstream-corroborated: ROCm/TheRock #9861/#9279,
+mattbucci/2x-R9700 #64, Debian #1118658): host-memory migration (khugepaged,
+compaction) invalidating GPU-registered memory forces KFD queue evictions;
+long compute waves make MES preemption miss its timeout; on kernels before
+~7.3 there is no per-queue reset for gfx12, so every queue fault escalates
+to a whole-chip reset. Firmware verified byte-identical to upstream latest —
+not the problem. CWSR is on (correct — cwsr_enable=0 guarantees the wedges).
+
+Operational consequences for this fork:
+
+- compute-queue lifecycle is the exposure: server start/stop cycles are the
+  risk unit, not tokens. Normal load-use-stop daily use ran 4+ days clean;
+  heavy test cycling (ctest GPU torture + kill-testing) preceded all three
+  resets. Never run GPU-torture suites on this box while it is in use.
+- rad-hillclimb does ~25 load/unload cycles — run it only with the
+  mitigation package applied and the user away.
+- mitigations packaged in ~/gpu-stability-setup.sh (sudo, idempotent):
+  compaction off unevictable pages, numa_balancing off, khugepaged defrag
+  off, memlock unlimited (the 3.9 GiB default is under half of what one
+  resident qwen38 pins — engine docs already demand memlock=infinity).
+- containment arrives with kernel >=7.3 (per-queue reset): watch for it.
+- optional experiment if resets continue: HSA_ENABLE_SDMA=0 (the sdma0
+  timeout preceded reset 1).
