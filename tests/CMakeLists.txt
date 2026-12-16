@@ -43,8 +43,8 @@ set(RAD_SUITE_CORE_TESTS
     plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
-    precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
-    trigger_test wire_test)
+    precompiled_test readout_lodestar_test readout_test spark25_chat_test text_split_test text_test
+    tokenizer_regex_test trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
     checkpoint_test encoding_test format_test gen_config_test gen_lora_test hf_model_test
     lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test quant_test
