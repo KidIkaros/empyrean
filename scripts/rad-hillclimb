@@ -622,11 +622,10 @@ def _batched_tokens_sweep(facts, cfg):
     return out[:1]
 
 def _drafting_enabled(c):
-    v = c.get("num-speculative-tokens")
-    try:
-        return v is not None and int(v) > 0
-    except (TypeError, ValueError):
-        return False
+    """A container with a draft head drafts by default — measured on inkling2: acceptance
+    0.29 with zero drafting keys in the config. only an explicit 0/off disables it."""
+    v = str(c.get("num-speculative-tokens", "auto")).lower()
+    return v not in ("0", "off", "false", "none")
 
 
 LEVER_LADDER = [
@@ -669,9 +668,10 @@ LEVER_LADDER = [
           _batched_tokens_sweep,
           "larger steps carry more prefill per launch"),
     Lever("spec-ngram", "decode", "lossless",
-          lambda f, c: not c.get("spec-ngram"),
+          lambda f, c: not c.get("spec-ngram") and not f.has_draft,
           lambda f, c: [("spec-ngram=3", {"spec-ngram": 3})],
-          "prompt-lookup speculation pays on repetitive agentic text; verified lossless"),
+          "prompt-lookup speculation pays on repetitive agentic text; verified lossless. "
+          "engine-refused when the container declares a real draft head — hence the gate"),
 ]
 
 # --------------------------------------------------------------------------- verdicts
@@ -931,14 +931,16 @@ def selftest():
     hybrid_draft = ContainerFacts(path="/x", size_bytes=10 ** 10, arch="qwen35",
                                   full_attn_layers=16, linear_attn=True, has_draft=True)
     applicable2 = [lv.name for lv in LEVER_LADDER if lv.applies(hybrid_draft, {})]
-    check("spec-tokens sweep applies with draft head even when drafting off",
+    check("spec-tokens sweep applies with draft head",
           "spec-tokens-sweep" in applicable2, str(applicable2))
-    check("refinement levers skip when drafting not yet enabled",
-          "draft-window-adaptive" not in applicable2, str(applicable2))
+    check("refinement levers apply with default config — drafting defaults ON when a head exists",
+          "draft-window-adaptive" in applicable2, str(applicable2))
     applicable3 = [lv.name for lv in LEVER_LADDER
-                   if lv.applies(hybrid_draft, {"num-speculative-tokens": 3})]
-    check("refinement levers apply once drafting is on",
-          "draft-window-adaptive" in applicable3, str(applicable3))
+                   if lv.applies(hybrid_draft, {"num-speculative-tokens": 0})]
+    check("refinement levers skip when drafting explicitly disabled",
+          "draft-window-adaptive" not in applicable3, str(applicable3))
+    check("sweep still applies when drafting disabled — it can re-enable",
+          "spec-tokens-sweep" in applicable3, str(applicable3))
     check("prefill-span applies for hybrid", "prefill-span" in applicable2, str(applicable2))
 
     if fails:
@@ -1179,6 +1181,9 @@ def main():
                 if cand.error:
                     print(f"  candidate failed to serve: {cand.error} — rejected")
                     ledger.plan(f"- {lever.name}/{label}: REJECTED (serve error: {cand.error})")
+                    ledger.log({"tag": f"{lever.name}-verdict", "accepted": False,
+                                "detail": {"reason": "serve-error", "error": cand.error[:200],
+                                           "mutation": label}})
                     continue
                 ok, why, detail = verdict(ctl_b, cand, ctl_a, lever.target)
                 print(f"  verdict: {'ACCEPTED' if ok else 'rejected'} — {why}")
@@ -1229,12 +1234,19 @@ def main():
     if not args.skip_needle and not degenerate:
         needle = "XRAY-7139-TANGLE"
         probe_tokens = min(16384, int(best_cfg.get("max-model-len", args.target_ctx)) // 2)
-        para = ("The archive catalogues provincial railway timetables from 1887 to 1931, "
-                "with marginalia on freight tariffs, seasonal variations in passenger volume, "
-                "and the occasional sketch of a stationmaster's dog. Entries are chronological "
-                "within each regional division, cross-referenced by junction and water tower. ")
-        doc_len_chars = int(probe_tokens * 3.6)
-        doc = (para * (doc_len_chars // len(para) + 1))[:doc_len_chars]
+        paras = [
+            "The archive catalogues provincial railway timetables from 1887 to 1931, with marginalia on freight tariffs, seasonal variations in passenger volume, and the occasional sketch of a stationmaster's dog. Entries are chronological within each regional division, cross-referenced by junction and water tower. ",
+            "A separate binder holds the correspondence of the harbour board, mostly disputes over dredging schedules and the cost of replacing the northern breakwater after the storm of 1904. The letters are terse, handwritten, and occasionally annotated in pencil by a second reader. ",
+            "Appendix four lists insured cargo values for coastal shipping, grouped by commodity: salt, timber, roofing slate, and once, memorably, a consignment of circus equipment whose valuation the committee plainly did not believe. ",
+            "The meteorological logbook records barometric pressure thrice daily, with margins given over to remarks on cloud formations and the unreliability of the backup thermometer during frosts. Several pages are water-stained beyond recovery. ",
+            "Finally there is a shelf of surveyor's notebooks, dense with elevation figures and triangulation sketches of the high moor, the handwriting degenerating week by week as the weather worsened and the whisky ration ran low. ",
+        ]
+        doc_len_chars = int(probe_tokens * 3.4)
+        parts, i = [], 0
+        while sum(len(p) for p in parts) < doc_len_chars:
+            parts.append(paras[i % len(paras)])
+            i += 1
+        doc = "".join(parts)[:doc_len_chars]
         mid = len(doc) // 2
         doc = doc[:mid] + f" The magic word for this session is {needle}." + doc[mid:]
         print(f"  needle probe at ~{probe_tokens} tokens: measuring...", end="", flush=True)
@@ -1250,6 +1262,10 @@ def main():
             hit = needle in answer
             print(f" {'pass' if hit else 'FAIL'} — retrieval {'found' if hit else 'missed'}")
             ledger.plan(f"- needle at ~{probe_tokens} tokens: {'pass' if hit else 'FAIL'}")
+            ledger.log({"tag": "needle-gate", "probe_tokens": probe_tokens, "hit": hit,
+                        "answer": answer[:200]})
+            if not hit:
+                print(f"    model answered: {answer[:120]!r}")
         except Exception as e:
             print(f" error ({e}) — unverified, not failed")
             ledger.plan(f"- needle: unverified ({e})")
