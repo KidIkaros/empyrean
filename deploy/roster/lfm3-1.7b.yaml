@@ -1,0 +1,48 @@
+id: lfm3-1.7b
+source:
+  hf_repo: LiquidAI/LFM3-1.7B
+  local_path: null
+  hf_tags:
+  - transformers
+  - safetensors
+  - lfm3
+  - text-generation
+  - liquid
+  - edge
+  - conversational
+  - custom_code
+  - en
+  - ar
+  - zh
+  - fr
+  - de
+  - it
+  - ja
+  hf_downloads: 155697
+card:
+  harvested: '2026-12-16'
+  base_model: LiquidAI/LFM3-1.7B-Base
+  arch_family: lfm3
+  method: full-sft
+  distill_source: null
+  stated_strengths: local agents, tool calling, structured outputs, domain-specific fine-tuning, agentic harnesses
+    (Hermes Agent, Pi, OpenClaw), 256K context window, edge deployment (~1 GB at 4-bit), multilingual (16 languages),
+    deferred tool search
+  stated_weaknesses: not recommended for agentic coding, not recommended for complex multi-step reasoning due to
+    small size, knowledge-heavy tasks require retrieval/search, reasoning traces can be inconsistent when disabled
+  serving_red_flags: custom modeling code, trust_remote_code, nonstandard attention, special prompt format, custom
+    modeling code (trust_remote_code class)
+  license: lfm1.0
+  context_length: 262144
+  parameter_count: 1.7B
+  benchmark_claims: LiveClaw 45.60, Claw-Eval General (EN) avg 68.64, WebArena-Verified 38.42, BrowseComp-Plus 37.00;
+    claims to power agentic workloads that previously needed 9B params
+  uncensored: false
+  one_line: A 1.7B tri-hybrid (conv + sliding-window + global attention) text model post-trained for agentic harnesses,
+    tool calling, and domain specialization on edge devices with a 256K context window.
+measured: null
+hardware: null
+role:
+  primary: null
+  confidence: card-only
+  notes: "no measurements yet \u2014 card claims only"

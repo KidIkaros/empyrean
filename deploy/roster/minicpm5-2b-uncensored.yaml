@@ -1,0 +1,41 @@
+id: minicpm5-2b-uncensored
+measured:
+  workup_date: '2026-12-16'
+  fleet_alias: minicpm
+  coding:
+    passed: 3
+    of: 3
+    tasks:
+    - task: merge_sorted
+      pass: true
+      latency_s: 0.8
+      completion_tokens: 310
+      content_chars: 313
+    - task: fix_bug
+      pass: true
+      latency_s: 0.8
+      completion_tokens: 320
+      content_chars: 205
+    - task: snake_to_camel
+      pass: true
+      latency_s: 2.8
+      completion_tokens: 651
+      content_chars: 179
+    avg_latency_s: 1.5
+  tool_use:
+    correct_call: true
+    latency_s: 0.3
+    finish: tool_calls
+  instruction_following:
+    exact_compliance: true
+    tokens_spent: 39
+    output: ORANGE
+  throughput:
+    completion_tokens: 400
+    latency_s: 2.0
+    approx_tok_per_s: 198.6
+role:
+  primary: executor
+  confidence: measured
+  notes: 3/3 coding executed-and-passing, correct tool calls in 0.3s, exact instruction compliance, ~199 tok/s real.
+    Best measured delegation worker in the fleet. 0.8-2.8s per simple coding task.

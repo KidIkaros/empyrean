@@ -1,0 +1,65 @@
+id: lfm-3-coder-claude-distill
+source:
+  hf_repo: local
+  local_path: /media/mo/BUENO/ark/llm/LFM-3-Coder-Claude-Distill
+  hf_tags: []
+  hf_downloads: null
+card:
+  harvested: '2026-12-16'
+  base_model: LiquidAI/LFM3-1.7B
+  arch_family: lfm3
+  method: distillation
+  distill_source: Claude Sonnet, Claude Opus, Fable
+  stated_strengths: code performance, reasoning, step-by-step thinking, lightweight and efficient, multi-format
+    (FP16/BF16 safetensors + GGUF Q4_K_M)
+  stated_weaknesses: none stated
+  serving_red_flags: none
+  license: apache-2.0
+  context_length: 4096
+  parameter_count: 1.7B
+  benchmark_claims: null
+  uncensored: unknown
+  one_line: A lightweight 1.7B code-reasoning model fine-tuned and distilled from Claude Sonnet, Opus, and Fable
+    traces to better mimic their reasoning and answer style.
+measured:
+  workup_date: '2026-12-16'
+  fleet_alias: lfm3-coder
+  coding:
+    passed: 2
+    of: 3
+    tasks:
+    - task: merge_sorted
+      pass: true
+      latency_s: 2.3
+      completion_tokens: 111
+      content_chars: 392
+    - task: fix_bug
+      pass: true
+      latency_s: 0.3
+      completion_tokens: 62
+      content_chars: 203
+    - task: snake_to_camel
+      pass: false
+      latency_s: 0.3
+      completion_tokens: 38
+      content_chars: 120
+    avg_latency_s: 1.0
+  tool_use:
+    correct_call: true
+    latency_s: 0.5
+    finish: tool_calls
+  instruction_following:
+    exact_compliance: true
+    tokens_spent: 43
+    output: ORANGE
+  throughput:
+    completion_tokens: 142
+    latency_s: 1.2
+    approx_tok_per_s: 118.7
+hardware: null
+role:
+  primary: provisional-executor
+  confidence: measured
+  notes: "Claude-distilled but NO measured edge over minicpm: same snake_to_camel logic bug as base lfm3 (fast wrong\
+    \ answer, 0.3s). fix_bug in 0.3s is the highlight. Card's 4096 ctx claim is wrong \u2014 serves 64K. Bake-off\
+    \ on real tasks is the decider."

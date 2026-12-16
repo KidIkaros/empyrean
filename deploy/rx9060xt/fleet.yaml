@@ -78,6 +78,18 @@ models:
       display_name: LFM3 1.7B Uncensored (converted in-house)
       role: tiny-fast-uncensored
 
+  lfm3-coder-iq8r:
+    model: /home/mo/.local/share/radiance/fast/lfm3-coder-iq8r.rad
+    aliases: ["lfm3-coder", "coder-tiny"]
+    priority: 3
+    kv-cache-dtype: i8  # anatomy identical to the uncensored conversion — same recipe
+    max-model-len: 65536
+    max-num-seqs: 2
+    spec-ngram: 3
+    metadata:
+      display_name: LFM3 1.7B Coder — Claude-distilled (converted in-house)
+      role: tiny-fast-coder
+
   gemma4-e4b-uncensored-w4a8:
     model: /home/mo/.local/share/radiance/fast/gemma4-e4b-uncensored-w4a8.rad
     aliases: ["gemma4-uncensored"]
