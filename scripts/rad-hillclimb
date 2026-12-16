@@ -258,9 +258,17 @@ class Server:
     def _log_tail(self, n=30):
         try:
             with open(self.log_path) as f:
-                return "\n".join(f.read().splitlines()[-n:])
+                lines = f.read().splitlines()
         except OSError:
             return "(no log)"
+        # error-class lines first (radiance prints the fatal error BEFORE its long
+        # startup report, so a plain tail misses the cause entirely), then the tail
+        errors = [l for l in lines if l.startswith("E ") or "unsupported" in l.lower()
+                  or "out of memory" in l.lower() or "could not place" in l.lower()]
+        tail = lines[-n:]
+        seen = set(errors)
+        combined = errors + [l for l in tail if l not in seen]
+        return "\n".join(combined[:n + len(errors)])
 
     def request(self, payload, timeout=180):
         body = json.dumps(payload).encode()
@@ -497,24 +505,22 @@ def check_disk_space(path, need_mib=256):
     return usage.free
 
 def measure_storage_speed(path, probe_mib=256):
-    """Median read speed of the model's home in MiB/s. radiance reads O_DIRECT, so this
-    is the honest number for what a cold load pays — the page cache never helps it."""
-    times = []
-    probe = min(probe_mib * MIB, os.path.getsize(path))
-    chunk = 8 * 1024 * 1024
-    for _ in range(2):
-        n = 0
+    """Read speed of the model's home in MiB/s, measured with iflag=direct — the page
+    cache must never contaminate it, because radiance reads weights O_DIRECT and the
+    cache never helps a cold load either. This is the honest cold-load floor."""
+    size_mib = os.path.getsize(path) / MIB
+    count = max(1, int(min(probe_mib, size_mib) / 8))
+    try:
         t0 = time.time()
-        with open(path, "rb", buffering=0) as f:
-            while n < probe:
-                b = f.read(chunk)
-                if not b:
-                    break
-                n += len(b)
+        subprocess.run(["dd", f"if={path}", "of=/dev/null", "bs=8M", f"count={count}",
+                        "iflag=direct", "status=none"],
+                       capture_output=True, timeout=120)
         dt = time.time() - t0
-        if dt > 0 and n > 0:
-            times.append(n / dt / MIB)
-    return statistics.median(times) if times else None
+        if dt > 0:
+            return count * 8 / dt
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return None
 
 # --------------------------------------------------------------------------- ceilings
 
@@ -1020,7 +1026,23 @@ def main():
                                   host_headroom_mib=host_headroom)
         srv = Server(yaml_text, workdir, tag, args.port)
         t0 = time.time()
-        srv.start()
+        br = BenchResult()
+        try:
+            srv.start()
+        except ServerError as e:
+            # a config that does not serve is a measurement outcome, not a crash:
+            # the lever is rejected, the ledger carries the reason. the FULL error
+            # is kept — repair classification reads signatures deep in the log tail.
+            br.error = f"serve failed: {str(e)}"
+            load_s = time.time() - t0
+            rec = {"tag": tag, "config": cfg, "load_s": round(load_s, 1),
+                   "decode_tps": 0.0, "prefill_tps": 0.0, "ttft_ms": 0,
+                   "accept_rate": 0.0, "error": br.error[:600], "bench_wall_s": 0,
+                   "sigkill": srv.kill_reason}
+            ledger.log(rec)
+            print(f"    [{tag}] SERVE FAILURE — {br.error[:180]}")
+            srv.stop()
+            return br
         load_s = time.time() - t0
         br = bench_server(srv, model_name, samples=args.samples,
                           decode_tokens=args.decode_tokens, keep_outputs=True)
@@ -1040,8 +1062,30 @@ def main():
     try:
         print("\n[measuring baseline]")
         best_bench = measure(best_cfg, "baseline-ctl1")
+        # baseline repair ladder: the incumbent may not even serve — autotune's
+        # estimate can name capabilities the arch lacks (inkling2 + i4r, found in
+        # production 2026-12-15). Repair toward a servable control, loudly.
+        repairs = []
+        if best_bench.error and ("kv_cache_dtype" in best_bench.error or "kv-cache-dtype" in best_bench.error):
+            for fallback in ("i8", "bf16"):
+                if str(best_cfg.get("kv-cache-dtype", "")) in ("i4r", "i6r"):
+                    best_cfg["kv-cache-dtype"] = fallback
+                    repairs.append(f"kv-cache-dtype -> {fallback} (arch refused the incumbent's)")
+                    print(f"  baseline repair: kv-cache-dtype -> {fallback}, retrying")
+                    best_bench = measure(best_cfg, f"baseline-repair-{fallback}")
+                    if not best_bench.error:
+                        break
         if best_bench.error:
-            print(f"baseline measurement failed: {best_bench.error}")
+            minimal = {k: best_cfg[k] for k in ("max-model-len", "max-num-seqs") if k in best_cfg}
+            minimal["kv-cache-dtype"] = "bf16"
+            print("  baseline repair: stripping to minimal bf16 config")
+            best_cfg = minimal
+            repairs.append("stripped to minimal bf16 config")
+            best_bench = measure(best_cfg, "baseline-repair-minimal")
+        for r in repairs:
+            ledger.plan(f"- BASELINE REPAIR: {r}")
+        if best_bench.error:
+            print(f"baseline measurement failed after repairs: {best_bench.error}")
             return 1
         if args.baseline_only:
             print(f"\nbaseline: {best_bench.summary()}")
