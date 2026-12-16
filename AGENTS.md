@@ -174,3 +174,22 @@ Operational consequences for this fork:
   only for plugins emitting packed-triangle .safetensors (qwen35 family).
   GPTQ conversion is HEAVY CPU: ~8 cores pinned for hours on a 4B/36-layer
   model. Plan conversions as overnight-class jobs, GPU-free but CPU-bound.
+
+## Streaming tool-call emission (changed 2026-12-16 — do not regress)
+
+Chat-streaming tool calls emit WHOLE in one delta when the call closes;
+fragments are never streamed progressively. This is load-bearing: a
+truncated-at-ceiling reply (finish "length") must never put partial
+arguments on the wire, or any client persisting them bricks its own
+conversation at the next request ("arguments is not JSON"). Tests that
+assert progressive argument granularity are wrong by design now.
+The Anthropic stream (oai_anthropic.cpp input_json_delta) still leaks
+this way — same-class fix deferred (no client in this stack uses it).
+
+## Ceiling behavior verified live (2026-12-16)
+
+- prompt+completion == max_model_len EXACTLY when length-truncated (reproducible).
+- Upfront refusal fires only when the prompt leaves ZERO room: 400 with
+  code "context_length_exceeded" (the string hermes's classifier maps to
+  compress-not-failover) — the seam is deliberate, keep it.
+- finish=length mid-tool-call no longer emits the partial call (see above).
