@@ -98,3 +98,17 @@ Operational consequences for this fork:
 - containment arrives with kernel >=7.3 (per-queue reset): watch for it.
 - optional experiment if resets continue: HSA_ENABLE_SDMA=0 (the sdma0
   timeout preceded reset 1).
+
+## Engine truths discovered by rad-hillclimb validation (inkling2, 2026-12-15)
+
+- inkling2 supports ONLY bf16/i8 KV cache dtypes — i4r/i6r fail at load with
+  'unsupported kv_cache_dtype'. the fleet entry carried i4r for who knows how
+  long: it NEVER SERVED. estimation without measurement, caught by the first
+  hillclimb baseline probe.
+- drafting defaults ON when the container declares a head: inkling2's dflash2
+  runs at 'depth 7, this drafter's own operating point' with zero config keys,
+  measured accept-rate 0.29. num-speculative-tokens N overrides the depth.
+- --spec-ngram is engine-refused on head-carrying containers: 'drafts by prompt
+  lookup alone, and this container declares the draft head dflash2'.
+- radiance fatal errors print BEFORE the long startup report — a plain tail of
+  the log misses the cause. grep for E-lines first when diagnosing serve failures.
