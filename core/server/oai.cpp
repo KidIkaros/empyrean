@@ -4008,16 +4008,53 @@ void ChatDeltaStream::open_role(std::string& out) {
     out += "{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
 }
 
-/* One SSE chunk per increment, in reader order. A call is announced with its id, name and empty
- * arguments before its arguments flow, since clients cannot resolve an unnamed entry. */
+/* One SSE chunk per increment, in reader order. Call fragments (the begin, then the argument
+ * pieces) are held back until the call closes, and the whole call — id, name, full arguments —
+ * then goes out in one delta. Arguments are useless to a client until they parse, so progressive
+ * streaming of them buys nothing; and a reply cut short inside a call (finish "length", the
+ * context ceiling) would otherwise put truncated arguments on the wire. The client persists
+ * them, its next request fails validation ("arguments is not JSON"), and the conversation is
+ * bricked past any retry — the truncation has become corruption. Withheld, a call the reply ends
+ * inside simply never appears: the same rule the non-streaming path applies (server.cpp), and
+ * the Responses stream's "incomplete" item (oai_responses.cpp). */
 std::string ChatDeltaStream::emit(const std::vector<ReplyDelta>& ev) {
     std::string out;
     for (const ReplyDelta& d : ev) {
-        if (!absorb(d) || d.kind == ReplyDelta::CallEnd) continue;
-        /* The functions API has one call; any further call is not sent. */
-        if (legacy_ && (d.kind == ReplyDelta::CallBegin || d.kind == ReplyDelta::CallArgs) &&
-            (d.kind == ReplyDelta::CallBegin ? last_.tool_calls.size() - 1 : d.call) > 0)
+        if (!absorb(d)) continue;
+        if (d.kind == ReplyDelta::CallBegin || d.kind == ReplyDelta::CallArgs)
+            continue;   /* held until the call closes */
+        if (d.kind == ReplyDelta::CallEnd) {
+            /* The call closing now is the next unflushed one: calls close in open order, so the
+             * Nth CallEnd belongs to the Nth call however the closes batch. Emit it whole — but
+             * not if its arguments fail to parse even closed (calls_complete's standard), nor a
+             * second call for the legacy functions API, which has one. */
+            if (calls_flushed_ >= last_.tool_calls.size()) continue;
+            const size_t ci = calls_flushed_++;
+            const ToolCall& tc = last_.tool_calls[ci];
+            if (tc.name.empty() || !json_complete(tc.arguments)) continue;
+            if (legacy_ && ci > 0) continue;
+            open_role(out);
+            delta_open(out);
+            if (legacy_) {
+                out += "{\"function_call\":{\"name\":";
+                quote(out, tc.name);
+                out += ",\"arguments\":";
+                quote(out, tc.arguments);
+                out += "}}";
+            } else {
+                out += "{\"tool_calls\":[{\"index\":";
+                out += std::to_string((int64_t)ci);
+                out += ",\"id\":";
+                quote(out, tc.id);
+                out += ",\"type\":\"function\",\"function\":{\"name\":";
+                quote(out, tc.name);
+                out += ",\"arguments\":";
+                quote(out, tc.arguments);
+                out += "}}]}";
+            }
+            delta_close(out);
             continue;
+        }
         open_role(out);
         delta_open(out);
         switch (d.kind) {
@@ -4034,38 +4071,10 @@ std::string ChatDeltaStream::emit(const std::vector<ReplyDelta>& ev) {
             quote(out, d.text);
             out += '}';
             break;
-        case ReplyDelta::CallBegin: {
-            const ToolCall& tc = last_.tool_calls.back();
-            if (legacy_) {
-                out += "{\"function_call\":{\"name\":";
-                quote(out, tc.name);
-                out += ",\"arguments\":\"\"}}";
-                break;
-            }
-            out += "{\"tool_calls\":[{\"index\":";
-            out += std::to_string((int64_t)d.call);
-            out += ",\"id\":";
-            quote(out, tc.id);
-            out += ",\"type\":\"function\",\"function\":{\"name\":";
-            quote(out, tc.name);
-            out += ",\"arguments\":\"\"}}]}";
-            break;
-        }
+        case ReplyDelta::CallBegin:
         case ReplyDelta::CallArgs:
-            if (legacy_) {
-                out += "{\"function_call\":{\"arguments\":";
-                quote(out, d.text);
-                out += "}}";
-                break;
-            }
-            out += "{\"tool_calls\":[{\"index\":";
-            out += std::to_string((int64_t)d.call);
-            out += ",\"function\":{\"arguments\":";
-            quote(out, d.text);
-            out += "}}]}";
-            break;
         case ReplyDelta::CallEnd:
-            break;
+            break;   /* unreachable: handled above */
         }
         delta_close(out);
     }

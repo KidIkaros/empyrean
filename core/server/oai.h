@@ -697,6 +697,9 @@ private:
     std::string head_;     /* `data: {...,"choices":[{"index":N,"delta":`, built on first use */
     std::string timings_;  /* `"timings":{...}` for every delta chunk, or "" */
     bool        legacy_;   /* OaiRequest::legacy_functions */
+    /* Calls close in the order they opened (at most one is ever open); the Nth CallEnd flushes
+     * the Nth call, however the closes batch into events. */
+    size_t      calls_flushed_ = 0;
 };
 
 /* Anthropic's events: message_start once the first token exists (started); each content block
