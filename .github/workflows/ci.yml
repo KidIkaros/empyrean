@@ -32,3 +32,8 @@ jobs:
         run: |
           sudo apt-get install -y -qq shellcheck
           shellcheck -S warning scripts/*.sh
+
+      - name: rad-hillclimb selftest
+        # pure-logic tests: verdict math, yaml emission, fleet patching, ceilings.
+        # no GPU, no server — the measurement harness is validated on hardware.
+        run: python3 scripts/rad-hillclimb --selftest
