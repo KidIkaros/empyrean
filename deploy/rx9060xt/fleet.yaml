@@ -154,6 +154,17 @@ models:
       autotune-kv-tokens: 131072
       autotune-kv-mib: 6636
 
+  ming3-tts-bf16:
+    model: /home/mo/.local/share/radiance/fast/ming3-tts-bf16.rad
+    aliases: ["tts", "ming3"]
+    priority: 2
+    max-model-len: 8192
+    max-num-seqs: 1
+    kv-cache-dtype: bf16
+    metadata:
+      display_name: Ming 3.0 TTS 0.5B
+      role: tts
+
   inkling-2-mini-abliterated-iq4r-v4:
     model: /home/mo/.local/share/radiance/fast/inkling-2-mini-abliterated-iq4r-v4.rad
     max-model-len: 32768
