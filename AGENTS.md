@@ -112,3 +112,28 @@ Operational consequences for this fork:
   lookup alone, and this container declares the draft head dflash2'.
 - radiance fatal errors print BEFORE the long startup report — a plain tail of
   the log misses the cause. grep for E-lines first when diagnosing serve failures.
+
+## Conversion pipeline truths (measured 2026-12-16, do not re-derive)
+
+- hf CLI downloads leak memory at multiple GB per large repo (6.5 GB on a 55 GB
+  pull, xet or no xet). Always `HF_HUB_DISABLE_XET=1`, and never run big downloads
+  concurrently with big GPU jobs — the combination OOM-killed the engine twice.
+  Downloads are chunk-resumable: when in doubt, kill and restart; the leak resets.
+- safetensors integrity is provable cheaply: header layout end + 8 + header size
+  must equal the file's byte size. rad-prep does this; do it manually before any
+  conversion of a hand-downloaded checkpoint.
+- calibration Hessians cost ~750 MB/layer resident (fp32, hidden²). A 64-layer
+  trunk cannot calibrate in one pass on 32 GB — use `calib-layers: "A:B"` chunks,
+  grams write per-layer and union across passes. Corpus processing is fast
+  (~29K tokens in 57 s for qwen38) — load time dominates.
+- DOMAIN TRAP: Hessians captured from an int8-serving container (any production
+  iqr/w8a8 model) are int8-domain and st2gram REFUSES them. Calibration must run
+  on the bf16/absmax bootstrap container of the checkpoint being converted —
+  the documented flow is load-bearing, do not shortcut it.
+- rad-hillclimb memory cap: --memory-cap-gib 10 is right for small dense models;
+  tiered MoE incumbents with host pools need 20+ (the harness sanity-gates this
+  and prints the correction — believe it).
+- control vectors: proven working (inkling: refusals lift, controls unaffected,
+  1.7% throughput cost). Per-plugin support: qwen35, qwen4exp, gemma4, inkling2.
+  The engine consumes but does NOT derive vectors — derivation is external
+  torch-side work. Ships in data/vectors + StillDeadcode/radiance-vectors.
