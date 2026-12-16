@@ -137,3 +137,25 @@ Operational consequences for this fork:
   1.7% throughput cost). Per-plugin support: qwen35, qwen4exp, gemma4, inkling2.
   The engine consumes but does NOT derive vectors — derivation is external
   torch-side work. Ships in data/vectors + StillDeadcode/radiance-vectors.
+
+## Calibration mechanics detail (read before any calibrated conversion)
+
+- TWO channels must both be wired, they serve different layers: the config keys
+  calib-corpus/calib-dir/calib-layers feed the engine's corpus loop (calib-corpus
+  REPLACES the server — the engine self-feeds every document once, then exits
+  rc=0; no external prompt driver needed despite what old recipe headers imply),
+  while the arch plugin's tap reads ENV VARS ONLY: RADIANCE_CALIB_DIR,
+  RADIANCE_CALIB_TOKENS, RADIANCE_<ARCH>_CALIB_LAYERS (per-arch name, e.g.
+  RADIANCE_SPARK_CALIB_LAYERS). Set both channels consistently.
+- layer slicing: all slices write to the SAME grams dir — files are per-layer
+  and disjoint across slices, then ONE st2gram pass digests everything.
+- st2gram inflates ~2x: input is packed upper triangle, output is full k×k f32
+  per linear (hard-linked where linears share a matrix). Budget disk: spark-4b
+  36 layers ≈ 20 GB digested. Put grams on a big volume, not home.
+- hessian memory scales hidden²: qwen38 (hidden 5120) 750 MB/layer, spark
+  (2560) 533 MB/layer. Slice sizing = avail_ram / per-layer cost.
+- conversion recipes are ground truth: the in-tree recipes byte-match what
+  publishers (StillDeadcode) actually used, and recipe headers document exact
+  invocations including --draft-model repos. Read the header before converting.
+- a conversion whose log ends mid-progress is not necessarily failed — the
+  serve test is the only ground truth (seen twice now).
