@@ -157,5 +157,20 @@ Operational consequences for this fork:
 - conversion recipes are ground truth: the in-tree recipes byte-match what
   publishers (StillDeadcode) actually used, and recipe headers document exact
   invocations including --draft-model repos. Read the header before converting.
+  NOTE the spark recipe needs `--set quantization_config.quant_method=w8a8
+  --set quantization_config.fmt=fwht128` — without them the container declares
+  the wrong arch and the conversion fails at declare with a misleading
+  'output.weight declared bf16' error.
 - a conversion whose log ends mid-progress is not necessarily failed — the
   serve test is the only ground truth (seen twice now).
+- spark25 calibration capture is NONDETERMINISTIC: identical reruns can yield
+  all-zero Hessians for a contiguous tail of layers (0-3 fine/4 partial/5-11
+  zero in one run, all-fine in the next). Write path is synchronous; suspected
+  buffer-planner/tap interaction. MITIGATION IS CHEAP AND MANDATORY: scan the
+  diagonal of every gram file for nonzero before converting; recapture any
+  zeroed slice. libquant detects degenerate Hessians and falls back to RTN
+  honestly, so a bad capture degrades quality rather than failing loudly.
+- spark25 writes final RADGRAM2 .bin files directly from the tap — st2gram is
+  only for plugins emitting packed-triangle .safetensors (qwen35 family).
+  GPTQ conversion is HEAVY CPU: ~8 cores pinned for hours on a 4B/36-layer
+  model. Plan conversions as overnight-class jobs, GPU-free but CPU-bound.
