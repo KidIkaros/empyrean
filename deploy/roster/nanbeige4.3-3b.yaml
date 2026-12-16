@@ -1,0 +1,58 @@
+id: nanbeige4.3-3b
+source:
+  hf_repo: Nanbeige/Nanbeige4.3-3B
+  local_path: null
+  hf_tags:
+  - transformers
+  - safetensors
+  - nanbeige
+  - text-generation
+  - llm
+  - agent
+  - conversational
+  - custom_code
+  - en
+  - zh
+  - base_model:Nanbeige/Nanbeige4.2-3B
+  - base_model:finetune:Nanbeige/Nanbeige4.2-3B
+  - license:apache-2.0
+  - eval-results
+  - region:us
+  hf_downloads: 16770
+card:
+  harvested: '2026-12-16'
+  base_model: Nanbeige/Nanbeige4.2-3B
+  arch_family: nanbeige
+  method: distillation
+  distill_source: Nanbeige/Nanbeige4.3-33B
+  stated_strengths: coding, software engineering, terminal tasks, tool use, agent skills, professional office work,
+    deep research, web search, reasoning, long-horizon agentic tasks, cross-harness generalization, fast non-thinking
+    mode
+  stated_weaknesses: none stated
+  serving_red_flags: trust_remote_code, special prompt format (enable_thinking / preserve_thinking / tool_call_format),
+    nonstandard attention (Looped Transformer), custom modeling code (trust_remote_code class)
+  license: apache-2.0
+  context_length: 524288
+  parameter_count: 3B
+  benchmark_claims: "Avg 50.67 across 41 benchmarks; Terminal-Bench 2.1 68.57; SWE-bench Pro 67.85; GPQA Diamond\
+    \ 89.40; outperforms all \u22644B baselines and leads 9B\u201315B models"
+  uncensored: unknown
+  one_line: A compact 3B agentic LLM built on a Looped Transformer that uses On-Policy Distillation from a 33B teacher
+    to deliver coding, tool-use, office-work, deep-research, and reasoning performance beyond its size across diverse
+    agent harnesses.
+measured: null
+hardware: null
+role:
+  primary: null
+  confidence: blocked
+  notes: "card profile is the ideal executor (agentic specialist, distilled from 33B teacher, fast non-thinking\
+    \ mode) \u2014 revisit if arch support lands"
+status: scouted-blocked
+blocker:
+  kind: no-arch-support
+  detail: "Looped Transformer: 22 physical layers x num_loops=2 with per-loop NanbeigeLoopAttention modules and\
+    \ loop-scaled cache (total_cache_layers = loops x physical). Tensor names are llama-standard and shapes are\
+    \ vanilla (48h/8kv/hd128, RMSNorm+RoPE) BUT the forward pass is structurally nonstandard \u2014 serving it through\
+    \ the llama arch would run half the model's compute silently (same wrongness class as StartLux causal-read).\
+    \ Correct support = arch plugin work in the fork: implement looped execution with per-loop attention sharing."
+  conversion_attempted: false
