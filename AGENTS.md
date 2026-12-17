@@ -193,3 +193,28 @@ this way — same-class fix deferred (no client in this stack uses it).
   code "context_length_exceeded" (the string hermes's classifier maps to
   compress-not-failover) — the seam is deliberate, keep it.
 - finish=length mid-tool-call no longer emits the partial call (see above).
+
+## Nanbeige DFlash2 — SHELVED 2026-12-16 (branch `nanbeige-df2-wip`, commit d4099f50)
+
+The vendor's official drafter was integrated and is BROKEN in a narrow, well-mapped way.
+Resume from the branch, not from scratch. Containers on USB: `nanbeige-3b-iq8r-df2.rad`
+(u2 head — the broken first attempt) and `nanbeige-3b-iq8r-df2i8.rad` (i8 head, gemma idiom).
+Drafter checkpoint clone: /tmp/nanbeige-dflash2 (VOLATILE — re-clone Nanbeige/Nanbeige4.3-3B-Dflash2).
+
+Verified correct (do not re-verify): tap positions AND values vs HF reference (rms ~1% agreement,
+including the loop boundary); weight conversion bit-exact on all passthrough tensors, correct
+gate/up fusion; metadata; activation quantization error 0.22% rel (fwht rotation handles the
+30k-magnitude activation outliers fine); trunk output exactness (speculation verifies).
+
+The bug: draft proposals are rare-token noise ('inwon', 'yclerView', acceptance ~0.002), so the
+corruption is INSIDE the 5-layer draft compute, not its inputs. Dead ends already eliminated:
+the u2 draft head (50% error but fixing it changed nothing); fold semantics (killed all folding,
+no change); rope theta (matches); kernel-level w_thead direct mode hits an upstream
+kernel-selection bug (logits_gemm_i8 refuses at issue — "selected wrongly").
+
+The resume experiment, fully staged: compare radiance's df_c internal projection against the
+offline reference (reference hidden states at /tmp/ref_inputs.npy volatile — regenerate with
+/tmp/ref_hooks.py pattern: forward hooks on each physical layer, 44 captures in unrolled order).
+Authoritative implementation semantics: sglang python/sglang/srt/models/dflash.py — notably
+"DFlash uses hidden states AFTER each selected target layer (HF-style)" which confirmed the
+tap convention, and "the draft has no head of its own" (the copy is a conversion artifact).
