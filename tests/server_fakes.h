@@ -234,6 +234,8 @@ struct FakeChatTemplate : IChatTemplate {
         }
         void finish(std::vector<ReplyDelta>* out) override {
             step(out, true);
+            if (!msg_.tool_calls.empty() && json_complete(msg_.tool_calls[0].arguments))
+                emit(out, ReplyDelta::CallEnd, "");
             msg_.open_call = !msg_.tool_calls.empty() && !json_complete(msg_.tool_calls[0].arguments);
         }
         ParsedMessage message() const override { return msg_; }

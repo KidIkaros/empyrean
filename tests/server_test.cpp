@@ -1888,10 +1888,11 @@ TEST(a_reply_ending_inside_a_call_keeps_its_reasoning_and_earlier_calls) {
     CHECK_EQ(reasoning, std::string("Look first.\n"));
     CHECK_EQ(reasoning_alias, reasoning);
     REQUIRE(!args.empty());
+    CHECK_EQ(args.size(), size_t(1));   /* the still-open second call never reaches the wire */
     CHECK_EQ(args[0], std::string("{\"command\":\"ls\"}"));
 }
 
-TEST(a_streamed_tool_call_is_named_before_its_arguments_flow) {
+TEST(a_streamed_tool_call_arrives_whole_when_it_closes) {
     Fixture f;
     f.sched.reply = "TOOL:lookup:{\"q\":\"x\"}";
     HttpResponse r = chat_post(f, 
@@ -1900,6 +1901,7 @@ TEST(a_streamed_tool_call_is_named_before_its_arguments_flow) {
     CHECK_EQ(r.status, 200);
     auto p = drain_sse(r);
 
+    size_t chunks = 0;
     bool named = false;
     std::string args;
     std::string finish;
@@ -1910,21 +1912,21 @@ TEST(a_streamed_tool_call_is_named_before_its_arguments_flow) {
         if (!j["choices"][0]["finish_reason"].is_null())
             finish = j["choices"][0]["finish_reason"].get<std::string>();
         if (!d.contains("tool_calls")) continue;
+        ++chunks;
         const auto& tc = d["tool_calls"][0];
-        if (tc.contains("function") && tc["function"].contains("name")) {
-            /* The name arrives with the entry, before any arguments; an entry with no name is an
-             * index the client can never resolve. */
-            CHECK(!named);
-            CHECK(args.empty());
-            CHECK_EQ(tc["function"]["name"].get<std::string>(), std::string("lookup"));
-            CHECK(tc.contains("id"));
-            CHECK_EQ(tc["type"].get<std::string>(), std::string("function"));
-            named = true;
-        }
-        if (tc.contains("function") && tc["function"].contains("arguments"))
-            args += tc["function"]["arguments"].get<std::string>();
+        REQUIRE(tc.contains("function"));
+        /* The whole call is one delta: a client never has to reconcile a name here with argument
+         * fragments there, and a truncated reply never puts partial arguments on the wire. */
+        CHECK(!named);
+        CHECK_EQ(tc["function"]["name"].get<std::string>(), std::string("lookup"));
+        CHECK_EQ(tc["function"]["arguments"].get<std::string>(), std::string("{\"q\":\"x\"}"));
+        CHECK(tc.contains("id"));
+        CHECK_EQ(tc["type"].get<std::string>(), std::string("function"));
+        named = true;
+        args += tc["function"]["arguments"].get<std::string>();
     }
     CHECK(named);
+    CHECK_EQ(chunks, size_t(1));
     CHECK_EQ(args, std::string("{\"q\":\"x\"}"));
     CHECK_EQ(finish, std::string("tool_calls"));
 }
@@ -4839,21 +4841,50 @@ TEST(messages_stream_a_tool_call_as_blocks) {
         CHECK_EQ(blk["input"], json::object());
     }
     std::string args;
+    size_t arg_deltas = 0;
     size_t i = 2;
     for (; i + 3 < evs.size(); ++i) {
         CHECK_EQ(evs[i].name, std::string("content_block_delta"));
         const auto j = json::parse(evs[i].payload);
         CHECK_EQ(j["index"].get<int>(), 0);
         CHECK_EQ(j["delta"]["type"].get<std::string>(), std::string("input_json_delta"));
+        ++arg_deltas;
         args += j["delta"]["partial_json"].get<std::string>();
     }
     CHECK(i > 2);
+    CHECK_EQ(arg_deltas, size_t(1));   /* whole on close, never progressive fragments */
     CHECK_EQ(args, std::string(R"({"city":"Paris"})"));
     CHECK_EQ(evs[i].name, std::string("content_block_stop"));
     CHECK_EQ(evs[i + 1].name, std::string("message_delta"));
     CHECK_EQ(json::parse(evs[i + 1].payload)["delta"]["stop_reason"].get<std::string>(),
              std::string("tool_use"));
     CHECK_EQ(evs[i + 2].name, std::string("message_stop"));
+}
+
+TEST(messages_stream_never_streams_a_tool_call_the_ceiling_cuts) {
+    Fixture f;
+    f.sched.reply = "TOOL:get_weather:{\"city\":\"Paris\"}";
+    HttpResponse r = messages_post(f,
+                                  std::string(R"({"model":"test-model","max_tokens":24,"stream":true,
+                                      "tools":[)") + kMsgTool + R"(],
+                                      "messages":[{"role":"user","content":"weather in Paris?"}]})");
+    CHECK_EQ(r.status, 200);
+    const std::vector<AnthEvent> evs = drain_anth(r);
+    int tool_blocks = 0, arg_deltas = 0;
+    bool max_tokens = false;
+    for (const auto& e : evs) {
+        if (e.name == "content_block_start" &&
+            json::parse(e.payload)["content_block"].value("type", "") == "tool_use")
+            ++tool_blocks;
+        if (e.name == "content_block_delta" &&
+            json::parse(e.payload)["delta"].value("type", "") == "input_json_delta")
+            ++arg_deltas;
+        if (e.name == "message_delta")
+            max_tokens = json::parse(e.payload)["delta"].value("stop_reason", "") == "max_tokens";
+    }
+    CHECK(max_tokens);
+    CHECK_EQ(tool_blocks, 0);
+    CHECK_EQ(arg_deltas, 0);
 }
 
 TEST(messages_stream_a_thinking_reply_as_blocks) {
@@ -5409,7 +5440,20 @@ TEST(the_functions_api_answers_and_continues_in_its_own_shape) {
     HttpResponse s = chat_post(f, 
                             "{" + fns + R"("stream":true,"messages":[{"role":"user","content":"w"}]})");
     const std::string body = drain(s);
-    CHECK(has(body, R"("delta":{"function_call":{"name":"get","arguments":""}})"));
+    size_t chunks = 0;
+    std::string args;
+    for (const std::string& p : parse_sse_ok(body)) {
+        if (p == "[DONE]") continue;
+        const json j = json::parse(p);
+        if (j["choices"].empty() || !j["choices"][0]["delta"].contains("function_call")) continue;
+        ++chunks;
+        const json& fc = j["choices"][0]["delta"]["function_call"];
+        CHECK_EQ(fc["name"].get<std::string>(), std::string("get"));
+        CHECK_EQ(fc["arguments"].get<std::string>(), std::string(R"({"c":"P"})"));
+        args += fc["arguments"].get<std::string>();
+    }
+    CHECK_EQ(chunks, size_t(1));
+    CHECK_EQ(args, std::string(R"({"c":"P"})"));
     CHECK(has(body, R"("finish_reason":"function_call")"));
     CHECK(!has(body, "tool_calls"));
     f.sched.join_all();

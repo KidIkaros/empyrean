@@ -1504,6 +1504,11 @@ struct Config {
     /* --api-key-env: the environment variable api_key was read from, recorded so the config
      * report can say where the key came from. Empty when the key came from the command line. */
     std::string api_key_env;
+    /* --memory-url: a rad-memory sidecar's loopback base URL (e.g. http://127.0.0.1:18100).
+     * Chat requests are augmented with retrieved long-term memory before serving and their
+     * answers archived back; an unreachable sidecar never breaks serving -- the request is
+     * served without memory. Empty serves stateless, as before. */
+    std::string memory_url;
     /* --allow-host, repeatable: Host names the keyless loopback-only routes accept beside the
      * loopback names themselves, for operators who reach the box by another name. */
     std::vector<std::string> allow_hosts;

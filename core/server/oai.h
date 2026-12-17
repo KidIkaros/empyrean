@@ -95,6 +95,12 @@ struct OaiRequest {
     /* The client's conversation name (OpenRouter's `session_id`), "" if none; only a label on
      * /sessions. */
     std::string session_label;
+    /* rad-memory routing, set when the sidecar augmented this request (--memory-url): the answer
+     * is archived back under this namespace and conversation when it completes. Empty when the
+     * sidecar was not involved -- stateless serving, an opted-out request, or a degradation. */
+    bool        memory_active = false;
+    std::string memory_namespace;
+    std::string memory_conversation;
     /* The build, as OpenAI's and llama.cpp's `system_fingerprint`. */
     std::string system_fingerprint;
 
@@ -704,8 +710,10 @@ private:
 
 /* Anthropic's events: message_start once the first token exists (started); each content block
  * (thinking, text, each tool_use) opened, filled by deltas and stopped; then message_delta with
- * the stop reason and usage, and message_stop. message_start precedes every other event, an
- * error included. The prefill of a continued conversation is not repeated (`continued`). */
+ * the stop reason and usage, and message_stop. A tool_use block waits for its call to close and
+ * then carries the whole arguments object in one delta, the chat stream's rule (oai.cpp): a
+ * truncated reply never puts partial arguments on the wire. message_start precedes every other
+ * event, an error included. The prefill of a continued conversation is not repeated (`continued`). */
 class AnthropicStream final : public ReplyStream {
 public:
     AnthropicStream(const OaiRequest& r, int index, const IReplyParser* parser);
@@ -736,6 +744,8 @@ private:
     std::string stop_word_;
     Block       block_ = Block::None;
     int         n_blocks_ = 0;   /* blocks opened so far: the next one's index */
+    /* As ChatDeltaStream: the Nth CallEnd flushes the Nth call, however the closes batch. */
+    size_t      calls_flushed_ = 0;
     bool        started_ = false;   /* message_start sent */
 };
 

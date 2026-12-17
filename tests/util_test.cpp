@@ -513,24 +513,26 @@ TEST(a_quiet_phase_names_the_wait_and_the_stack_of_the_thread_in_it) {
 }
 
 /* A phase that keeps logging is not quiet, however long it runs: logging every 5 ms for twice the
- * 150 ms quiet interval (a 30x margin on each gap) is never reported. */
+ * 500 ms quiet interval (a 100x margin on each gap) is never reported. The margin is large because
+ * the fast tier runs beside OpenMP-heavy tests; a 150 ms watch can otherwise mistake scheduler
+ * delay for silence on a loaded machine. */
 TEST(a_phase_that_logs_is_never_reported) {
     const std::string out = stderr_of([] {
-        StallWatch w("probe", 150);
-        for (int i = 0; i < 60; ++i) {
+        StallWatch w("probe", 500);
+        for (int i = 0; i < 200; ++i) {
             RAD_INFO("probe: step %d", i);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     });
     CHECK(out.find("nothing has been logged") == std::string::npos);
-    CHECK(out.find("probe: step 59") != std::string::npos);
+    CHECK(out.find("probe: step 199") != std::string::npos);
 }
 
 /* Progress marked without a log line keeps a phase from being reported the same way. */
 TEST(a_phase_that_marks_progress_is_never_reported) {
     const std::string out = stderr_of([] {
-        StallWatch w("probe", 150);
-        for (int i = 0; i < 60; ++i) {
+        StallWatch w("probe", 500);
+        for (int i = 0; i < 200; ++i) {
             w.progress();
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }

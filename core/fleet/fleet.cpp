@@ -3794,8 +3794,38 @@ json Fleet::status(bool probe_idle_cards) {
             if (m->engine && m->parked && m->filled >= 0) fill += dev_page_fillable(m->engine->owner());
         warm["drive_only_bytes"] = fill;
     }
-    return json{ { "version", RAD_VERSION }, { "uptime_s", secs_since(started_) }, { "models", models },
-                { "cards", cards }, { "groups", groups }, { "host", host }, { "warm_up", warm } };
+    json out{ { "version", RAD_VERSION }, { "uptime_s", secs_since(started_) }, { "models", models },
+              { "cards", cards }, { "groups", groups }, { "host", host }, { "warm_up", warm } };
+    /* rad-memory integration (--memory-url): the static truth an operator needs in the fleet
+     * view -- whether chat requests are being memory-augmented at all, and where. The live
+     * archive figures (entries, namespaces, compaction) are the sidecar's own /memory/status,
+     * deliberately not proxied here: the fleet answers from what it knows, not by calling out. */
+    const std::string& mu = fc_.models.front().cfg.memory_url;
+    out["memory"] = json{ { "configured", !mu.empty() } };
+    if (!mu.empty()) out["memory"]["url"] = mu;
+    return out;
+}
+
+/* /admin/memory's answer cache. The memoizer owns its locking: reads under the mutex, the fetch
+ * outside it (never hold a lock across a network call), the write-back under it again. At most
+ * one fetch per 15 s fleet-wide; the last good answer is served stale when the sidecar cannot be
+ * reached, so the route neither probes per dashboard poll nor blinds the operator because memory
+ * stopped. File scope, not lambda scope: a static local inside a lambda compiles to a malformed
+ * empty-named undefined symbol with this toolchain (the fleet_guard_test link failure of
+ * 2026-12-17), and the cache is the process's one fleet answering one sidecar anyway. */
+struct MemoryStatusMemo {
+    std::mutex mu;
+    json body;
+    std::string url;          /* the cache is this sidecar's; a reload naming another resets it */
+    int64_t attempt_at = 0;   /* last fetch try, success or not -- the re-dial rate limit */
+    int64_t content_at = 0;   /* last success -- what `stale` measures */
+    bool have = false;
+    bool last_ok = false;
+};
+
+MemoryStatusMemo& memory_status_memo() {
+    static MemoryStatusMemo memo;
+    return memo;
 }
 
 bool Fleet::operator_ok(const server::HttpRequest& q) const {
@@ -3849,6 +3879,67 @@ void Fleet::add_routes() {
             return { false, "still running" };
         return { true, fu.get() };
     };
+    front_.route("GET", "/admin/memory", [this, guard](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const std::string& mu = fc_.models.front().cfg.memory_url;
+        if (mu.empty())
+            return server::HttpResponse::json_body(200, R"({"configured":false})");
+        /* The URL was loopback-validated at config parse; split host:port the same way the
+         * Server does. */
+        std::string rest = mu.rfind("http://", 0) == 0 ? mu.substr(7) : mu;
+        const size_t slash = rest.find('/');
+        std::string authority = rest.substr(0, slash);
+        const size_t colon = authority.rfind(':');
+        const std::string host = colon == std::string::npos ? authority : authority.substr(0, colon);
+        const int port = colon == std::string::npos ? 80 : std::atoi(authority.c_str() + colon + 1);
+
+        static MemoryStatusMemo& memo = memory_status_memo();
+        const int64_t now = (int64_t)time(nullptr);
+        bool need = false;
+        {
+            std::lock_guard<std::mutex> lk(memo.mu);
+            if (memo.url != mu) {
+                /* A mutex does not move, so the reset is field-wise; the lock this scope holds
+                 * is what makes resetting safe at all. */
+                memo.body = json();
+                memo.attempt_at = 0;
+                memo.content_at = 0;
+                memo.have = false;
+                memo.last_ok = false;
+                memo.url = mu;
+            }
+            need = now - memo.attempt_at >= 15;
+        }
+        if (need) {
+            std::string body;
+            const bool okfetch = server::loopback_get(host, port, "/memory/status", 400,
+                                                      nullptr, &body);
+            json st = okfetch ? json::parse(body, nullptr, false) : json();
+            std::lock_guard<std::mutex> lk(memo.mu);
+            memo.attempt_at = now;
+            if (st.is_object() && !st.empty()) {
+                memo.body = st;
+                memo.content_at = now;
+                memo.have = true;
+                memo.last_ok = true;
+            } else {
+                memo.last_ok = false;
+            }
+        }
+        json out;
+        bool reachable, fresh;
+        {
+            std::lock_guard<std::mutex> lk(memo.mu);
+            out = memo.have ? memo.body : json::object();
+            reachable = memo.last_ok;
+            fresh = memo.have && now - memo.content_at < 15;
+        }
+        out["configured"] = true;
+        out["url"] = mu;
+        out["reachable"] = reachable;
+        out["stale"] = !fresh && memo.have;
+        return server::HttpResponse::json_body(200, out.dump());
+    });
     front_.route("POST", "/admin/models/:name/:action",
                  [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;

@@ -25,7 +25,7 @@ function thirdPartyLicenses(): Plugin {
         }
       }
       const parts = [...names].sort().map((name) => {
-        const dir = path.resolve(__dirname, "node_modules", name)
+        const dir = path.resolve(import.meta.dirname, "node_modules", name)
         const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"))
         const file = fs.readdirSync(dir).find((f) => /^(licen[sc]e|copying)/i.test(f))
         const text = file ? fs.readFileSync(path.join(dir, file), "utf8").trim() : "(the package ships no licence file; its package.json names the licence above)"
@@ -43,7 +43,7 @@ function thirdPartyLicenses(): Plugin {
 // requests, nothing fetched from another origin.
 export default defineConfig({
   plugins: [react(), tailwindcss(), viteSingleFile(), thirdPartyLicenses()],
-  resolve: { alias: { "@": path.resolve(__dirname, "./src") } },
+  resolve: { alias: { "@": path.resolve(import.meta.dirname, "./src") } },
   build: { target: "es2022", cssCodeSplit: false, assetsInlineLimit: 100000000, chunkSizeWarningLimit: 4000 },
   server: { port: 5199, proxy: Object.fromEntries(["/stats", "/history", "/sessions", "/graph", "/server_info", "/admin", "/v1"].map((p) => [p, process.env.RADIANCE_ORIGIN ?? "http://127.0.0.1:8102"])) },
 })

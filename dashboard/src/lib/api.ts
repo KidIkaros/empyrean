@@ -23,17 +23,18 @@ export interface HistoryBody<Live> {
 
 export interface FleetModel {
   id: string; state: string; file?: string; aliases?: string[]
-  priority?: number; pinned?: boolean; tp?: number; ttl_ms?: number
+  priority?: number; pinned?: boolean; tp?: number
   parks?: number; restores?: number; loads?: number; unloads?: number
   in_flight?: number; waiting?: number
   cards?: number[]; vram_bytes_per_card?: number; parked_bytes_per_card?: number
   /** What the model holds on each accelerator now, in any state (loading and partly parked too). */
   vram_bytes_by_card?: Record<string, number>
-  host_bytes?: number; host_pinned_bytes?: number; drive_bytes?: number; last_restore_s?: number; load_s?: number
+  host_bytes?: number; host_pinned_bytes?: number; drive_bytes?: number
+  park_seconds?: number; restore_seconds?: number; load_seconds?: number; ttl_seconds?: number
   doing?: string; waiting_for?: string; error?: string; warm?: boolean; in_place?: boolean
   park?: { ram?: string; restore?: string; vram?: string }
   capabilities?: Record<string, unknown>
-  [k: string]: unknown
+  parent?: string; adapter?: boolean
 }
 export interface FleetCard {
   card: number; name?: string; vram_bytes?: number; free_bytes?: number; busy?: number; power_w?: number; temp_c?: number; queues?: number; queues_idle?: number; queue_bytes?: number

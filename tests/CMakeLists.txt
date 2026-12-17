@@ -54,8 +54,8 @@ set(RAD_SUITE_MISC_TESTS
     projection_test spechub_accept_test spechub_cooperative_test spechub_couple_test
     spechub_dflash_couple_test)
 set(RAD_SUITE_SERVER_TESTS
-    dashboard_test documents_test front_test images_test lifecycle_test server_test shapes_test
-    speech_stream_test speech_test stream_test transport_test videos_test)
+    dashboard_test documents_test front_test images_test lifecycle_test memory_test server_test
+    shapes_test speech_stream_test speech_test stream_test transport_test videos_test)
 set(RAD_SUITE_SCHED_TESTS
     audio_gen_test gen_test sched_test shape_test video_gen_test)
 set(RAD_SUITE_E2E_TESTS
@@ -174,10 +174,13 @@ add_executable(harness_fixture ${CMAKE_CURRENT_SOURCE_DIR}/harness_fixture.cpp)
 set_target_properties(harness_fixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 
 # Binaries registered as several entries, <bin>_shard<k> running `<bin> --shard k/n`, so their
-# cases run in parallel and no entry is the fast tier's long pole.
+# cases run in parallel and no entry is its tier's long pole.
 set(RAD_TEST_SHARDS_gbnf_test 4)
 set(RAD_TEST_SHARDS_mtp_block_test 4)
 set(RAD_TEST_SHARDS_mtp_rrs_test 14)  # chi-square statistics: ~5 CPU minutes in all (unit;slow)
+# engine_e2e_test is 70+ subprocess cases, several minutes in one process even on a quiet host;
+# four shards keep each entry inside the e2e timeout and let the long poles overlap.
+set(RAD_TEST_SHARDS_engine_e2e_test 4)
 
 # ------------------------------------------------------------------ the environment of every test
 #
@@ -822,7 +825,14 @@ if(TARGET generator_lora_engine_test)
 endif()
 foreach(_e2e engine_e2e_test convert_test spark25_convert_test
              clef_decision_test laya_decision_test readout_decision_test modernbert_e2e_test)
-  if(TEST ${_e2e})
+  if(DEFINED RAD_TEST_SHARDS_${_e2e})
+    math(EXPR _e2e_last "${RAD_TEST_SHARDS_${_e2e}} - 1")
+    foreach(_shard RANGE ${_e2e_last})
+      if(TEST ${_e2e}_shard${_shard})
+        set_tests_properties(${_e2e}_shard${_shard} PROPERTIES LABELS "e2e" TIMEOUT 300)
+      endif()
+    endforeach()
+  elseif(TEST ${_e2e})
     set_tests_properties(${_e2e} PROPERTIES LABELS "e2e" TIMEOUT 300)
   endif()
 endforeach()
@@ -1315,7 +1325,8 @@ foreach(t ${RAD_ALL_TESTS})
   endif()
 endforeach()
 foreach(cost IN ITEMS kbench_ref:500 r4d_selftest:350 halo_selftest:350 r3d_selftest:200
-                      kbench:20 kbench_moe:15 engine_e2e_test:12
+                      kbench:20 kbench_moe:15 engine_e2e_test_shard0:100 engine_e2e_test_shard1:100
+                      engine_e2e_test_shard2:100 engine_e2e_test_shard3:100
                       device_test:25 quant_ggml_test:20 arch_test:15 tokenizer_test:15
                       glm5next_test:15 ref_test:12 mem_test:12 sched_test:10 checkpoint_test:10
                       mtp_block_test_shard0:10 mtp_block_test_shard1:10

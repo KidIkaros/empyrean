@@ -1331,6 +1331,44 @@ const std::vector<ConfigOpt>& config_opts() {
                 "read the API key from the named environment variable; keeps it off the\n"
                 "                                    command line, where every process on the machine can read it",
                 parse_api_key_env, [](const Config& c) { return or_none(c.api_key_env, "not used"); }),
+        opt_custom("--memory-url", "URL",
+                "a rad-memory sidecar's loopback base URL (e.g. http://127.0.0.1:18100).\n"
+                "                                    Chat requests are augmented with retrieved long-term memory\n"
+                "                                    and their answers archived back; when the sidecar cannot be\n"
+                "                                    reached the request is served without memory, never refused",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (!*v) { RAD_ERR("--memory-url takes a non-empty URL"); return false; }
+                    std::string u = v;
+                    if (u.find("://") == std::string::npos) u = "http://" + u;
+                    if (u.rfind("http://", 0) != 0) {
+                        RAD_ERR("--memory-url must be plain http: the sidecar is a loopback service, "
+                                "and the engine carries no TLS client; got '%s'", v);
+                        return false;
+                    }
+                    /* Loopback only: memory content is the operator's private corpus, the sidecar
+                     * authenticates by the kernel's loopback guarantee, and there is no TLS client
+                     * here. A remote memory service is a misconfiguration, not a feature. */
+                    std::string rest = u.substr(7);
+                    std::string authority = rest.substr(0, rest.find('/'));
+                    std::string host = authority;
+                    if (!host.empty() && host.front() == '[') {
+                        const size_t close = host.find(']');
+                        host = close == std::string::npos ? host : host.substr(1, close - 1);
+                    } else {
+                        host = host.substr(0, host.rfind(':'));
+                    }
+                    /* The whole 127/8 block is loopback (RFC 1122); a malformed octet in it
+                     * fails to connect rather than reaching anywhere else. */
+                    bool loopback = host == "localhost" || host == "::1" || host == "ip6-localhost" ||
+                                    host.rfind("127.", 0) == 0;
+                    if (!loopback) {
+                        RAD_ERR("--memory-url must name a loopback service (127.x, localhost or ::1); "
+                                "memory content is private and crosses the wire unencrypted, got '%s'", v);
+                        return false;
+                    }
+                    c->memory_url = u; return true;
+                },
+                [](const Config& c) { return or_none(c.memory_url, "stateless (no memory sidecar)"); }),
         opt_custom("--allow-host", "NAME",
                 "a Host name the keyless loopback-only routes (/diagnostics,\n"
                 "                                    /admin/control-vector, the LoRA and session admin) accept besides\n"

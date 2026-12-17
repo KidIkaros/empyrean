@@ -179,6 +179,40 @@ int idle_workers(int n_threads) {
     return std::max(n, 4);
 }
 
+bool loopback_post_json(const std::string& host, int port, const std::string& path,
+                        const std::string& body, int timeout_ms, int* status, std::string* out) {
+    if (out) out->clear();
+    if (status) *status = 0;
+    if (host.empty() || port <= 0 || path.empty() || timeout_ms <= 0) return false;
+    /* One client per call: httplib's Client is not for concurrent sharing, and a loopback
+     * connect costs microseconds beside the service's own work. */
+    httplib::Client cli(host, port);
+    cli.set_connection_timeout(0, timeout_ms * 1000);
+    cli.set_read_timeout(0, timeout_ms * 1000);
+    cli.set_write_timeout(0, timeout_ms * 1000);
+    httplib::Result r = cli.Post(path, body, "application/json");
+    if (!r) return false;
+    if (status) *status = r->status;
+    if (out) *out = r->body;
+    return r->status >= 200 && r->status < 300;
+}
+
+bool loopback_get(const std::string& host, int port, const std::string& path,
+                  int timeout_ms, int* status, std::string* out) {
+    if (out) out->clear();
+    if (status) *status = 0;
+    if (host.empty() || port <= 0 || path.empty() || timeout_ms <= 0) return false;
+    httplib::Client cli(host, port);
+    cli.set_connection_timeout(0, timeout_ms * 1000);
+    cli.set_read_timeout(0, timeout_ms * 1000);
+    cli.set_write_timeout(0, timeout_ms * 1000);
+    httplib::Result r = cli.Get(path);
+    if (!r) return false;
+    if (status) *status = r->status;
+    if (out) *out = r->body;
+    return r->status >= 200 && r->status < 300;
+}
+
 HttpResponse HttpResponse::json_body(int status, std::string body) {
     HttpResponse r;
     r.status = status;

@@ -508,6 +508,7 @@ int Engine::run_server() {
     o.host     = cfg_.host;
     o.port     = cfg_.port;
     o.api_key  = cfg_.api_key;
+    o.memory_url = cfg_.memory_url;
     o.local_hosts = cfg_.allow_hosts;
     o.keyless_remote_access = cfg_.keyless_remote_access;
     o.trusted_proxies = cfg_.trusted_proxies;

@@ -1,7 +1,7 @@
 // The shell: the models down the side, the chosen view beside them, and the controls that apply
 // to every view (the charts' window, the theme, the key of a server that asks for one).
 import { useEffect, useState } from "react"
-import { KeyRound, LayoutDashboard, Moon, Sun } from "lucide-react"
+import { KeyRound, LayoutDashboard, Moon, Settings2, Sun } from "lucide-react"
 import { Logo } from "@/components/logo"
 import { StateDot, stateOf } from "@/components/bits"
 import { Button } from "@/components/ui/button"
@@ -14,9 +14,10 @@ import { auth, type FleetModel } from "@/lib/api"
 import { useFetched } from "@/lib/fetched"
 import { fDur } from "@/lib/format"
 import { fleet, useScope } from "@/lib/store"
-import { RANGES, hrefOf, setRange, setTheme, useRange, useRoute, useTheme } from "@/lib/ui"
+import { RANGES, hrefOf, setRange, setTheme, settingsHref, useRange, useRoute, useTheme } from "@/lib/ui"
 import { ModelPage } from "@/pages/model"
 import { Overview } from "@/pages/overview"
+import { Settings } from "@/pages/settings"
 
 export default function App() {
   const scope = useScope(fleet)
@@ -40,7 +41,7 @@ export default function App() {
   return (
     <TooltipProvider delay={150}>
       <SidebarProvider>
-        <Sidebar>
+        <Sidebar role="navigation" aria-label="Dashboard">
           <SidebarHeader>
             <a href={hrefOf(null)} className="flex items-center gap-2.5 px-2 py-1.5">
               <Logo className="size-7 text-primary" />
@@ -53,7 +54,10 @@ export default function App() {
                 <SidebarGroupContent>
                   <SidebarMenu>
                     <SidebarMenuItem>
-                      <SidebarMenuButton isActive={route.model === null} render={<a href={hrefOf(null)} />}><LayoutDashboard />Overview</SidebarMenuButton>
+                      <SidebarMenuButton isActive={route.model === null && !route.settings} render={<a href={hrefOf(null)} />}><LayoutDashboard />Overview</SidebarMenuButton>
+                    </SidebarMenuItem>
+                    <SidebarMenuItem>
+                      <SidebarMenuButton isActive={route.settings} render={<a href={settingsHref} />}><Settings2 />Settings</SidebarMenuButton>
                     </SidebarMenuItem>
                   </SidebarMenu>
                 </SidebarGroupContent>
@@ -67,6 +71,7 @@ export default function App() {
                     <SidebarMenuItem key={m.id}>
                       <SidebarMenuButton isActive={shown === m.id} tooltip={m.error ?? stateOf(m.state).label} render={<a href={hrefOf(m.id, route.model ? route.tab : "performance")} />}>
                         <span className="grid size-4 place-items-center"><StateDot state={m.state} busy={(m.in_flight ?? 0) > 0} /></span>
+                        <span className="sr-only">{stateOf(m.state).label}</span>{" "}
                         <span className="truncate">{m.id}</span>
                       </SidebarMenuButton>
                       {(m.in_flight ?? 0) > 0 && <SidebarMenuBadge className="num">{m.in_flight}</SidebarMenuBadge>}
@@ -86,16 +91,19 @@ export default function App() {
         <SidebarInset className="min-w-0">
           <header className="sticky top-0 z-20 flex h-13 shrink-0 items-center gap-2 border-b bg-background/85 px-3 backdrop-blur md:px-5">
             <SidebarTrigger className="-ml-1" />
-            <span className="truncate text-sm font-medium">{shown ?? "Overview"}</span>
+            {shown
+              ? <span className="truncate text-sm font-medium">{shown}</span>
+              : <h1 className="truncate text-sm font-medium">{route.settings ? "Settings" : "Overview"}</h1>}
             <div className="ml-auto flex items-center gap-1.5">
               <ToggleGroup value={[String(range)]} onValueChange={(v) => { if (v.length) setRange(Number(v[v.length - 1])) }} variant="outline" size="sm" aria-label="Time range">
                 {RANGES.map(([s, label]) => <ToggleGroupItem key={s} value={String(s)} className="num px-2.5 text-xs">{label}</ToggleGroupItem>)}
               </ToggleGroup>
-              <Button variant="ghost" size="icon-sm" aria-label="Switch theme" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun /> : <Moon />}</Button>
+              <Button variant="ghost" size="icon-sm" aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"} onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun /> : <Moon />}</Button>
             </div>
           </header>
-          <main className="min-w-0">
-            {shown !== null ? <ModelPage key={shown} id={shown} tab={route.tab} model={model} />
+          <div className="min-w-0">
+            {route.settings ? <Settings />
+              : shown !== null ? <ModelPage key={shown} id={shown} tab={route.tab} model={model} readonly={scope.refused} />
               : scope.refused ? (
                   // A server of several models without a key names no model to show from elsewhere.
                   <div className="max-w-prose p-6 text-sm text-muted-foreground">
@@ -103,7 +111,7 @@ export default function App() {
                   </div>
                 )
               : <Overview />}
-          </main>
+          </div>
         </SidebarInset>
       </SidebarProvider>
       <KeyDialog />

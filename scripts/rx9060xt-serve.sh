@@ -88,7 +88,15 @@ sync_tune_cache() {
 
 is_alive() {
   local pid="$1"
-  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+  # a pid file outlives its process and pids get recycled: aliveness alone would let `stop`
+  # sigterm whatever innocent process now owns the number. only the real binary counts.
+  local exe
+  exe="$(readlink "/proc/$pid/exe" 2>/dev/null)" || return 1
+  # a binary rebuilt underneath a running server reads as "radiance (deleted)" — that is
+  # still radiance, and refusing to see it leaves duplicates sharing the port
+  exe="${exe% (deleted)}"
+  [[ "${exe##*/}" == "radiance" ]]
 }
 
 read_pid() {

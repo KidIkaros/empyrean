@@ -291,6 +291,12 @@ struct ServerOptions {
     std::function<int(const std::vector<std::pair<std::string, double>>&, std::string*)> gen_lora_validate;
 
     std::string api_key;
+    /* --memory-url: a rad-memory sidecar's loopback base URL. Chat completions are augmented
+     * with retrieved memory before parsing and their answers archived back after completion;
+     * every failure degrades to serving without memory, never to a refusal. Empty: stateless. */
+    std::string memory_url;
+    /* Bounds the augment call on the request path and the fire-and-forget archive posts. */
+    int         memory_timeout_ms = 2000;
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an
      * operator reaches the box by that the loopback IP check cannot know. Case-insensitive. */
     std::vector<std::string> local_hosts;
@@ -401,6 +407,25 @@ private:
     static UsageOut usage_of(const OaiRequest& r, const std::vector<Generation>& gens);
     static TimingsOut timings_of(const Sink* const* sinks, size_t n, int64_t received_ns);
     static TimingsOut timings_of(const std::vector<Generation>& gens, int64_t received_ns);
+
+    /* rad-memory (--memory-url): the parsed loopback endpoint, the augment call on chat's
+     * request path, and the fire-and-forget archive post at completion. `memory_configured`
+     * is false both when no URL was given and when it failed to parse, and the request path
+     * then costs nothing. */
+    struct MemoryEnd {
+        std::string host;
+        int         port = 0;
+        std::string base;    /* path prefix the URL carried, "" or "/x" without a trailing slash */
+    };
+    MemoryEnd memory_;
+    bool      memory_configured_ = false;
+    /* Shared, not a member the detached archive threads touch through `this`: the Server may be
+     * evicted and destroyed while a fire-and-forget post is still open, and the threads must
+     * own everything they use. */
+    std::shared_ptr<std::atomic<int64_t>> memory_inflight_ = std::make_shared<std::atomic<int64_t>>(0);
+    void memory_augment(const HttpRequest& req, std::string* body, bool* active,
+                        std::string* ns, std::string* conv) const;
+    void memory_archive(const OaiRequest& r, const std::string& text) const;
 
     void register_routes();
 

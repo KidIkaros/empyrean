@@ -55,6 +55,37 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.reasoning_effort_map = opt_.reasoning_effort_map;
     lim_.reasoning_format = opt_.reasoning_format;
 
+    /* --memory-url, already scheme- and loopback-validated by the flag parser: split into the
+     * pieces the augment/archive posts need. A URL that still fails to parse leaves the server
+     * stateless rather than refusing to serve. */
+    if (!opt_.memory_url.empty()) {
+        std::string rest = opt_.memory_url.rfind("http://", 0) == 0 ? opt_.memory_url.substr(7)
+                                                                    : opt_.memory_url;
+        const size_t slash = rest.find('/');
+        std::string authority = rest.substr(0, slash);
+        memory_.base = slash == std::string::npos ? "" : rest.substr(slash);
+        while (memory_.base.size() > 1 && memory_.base.back() == '/') memory_.base.pop_back();
+        if (!authority.empty() && authority.front() == '[') {
+            const size_t close = authority.find(']');
+            memory_.host = authority.substr(1, close - 1);
+            const std::string tail = authority.substr(close + 1);
+            if (tail.size() > 1 && tail.front() == ':') memory_.port = std::atoi(tail.c_str() + 1);
+        } else {
+            const size_t colon = authority.rfind(':');
+            if (colon == std::string::npos) {
+                memory_.host = authority;
+                memory_.port = 80;
+            } else {
+                memory_.host = authority.substr(0, colon);
+                memory_.port = std::atoi(authority.c_str() + colon + 1);
+            }
+        }
+        memory_configured_ = !memory_.host.empty() && memory_.port > 0;
+        if (!memory_configured_)
+            RAD_WARN("server: --memory-url '%s' did not parse to host:port; serving without memory",
+                     opt_.memory_url.c_str());
+    }
+
     odeps_.tok = deps_.tok;
     odeps_.chat = deps_.chat;
     odeps_.grammar = deps_.grammar;
@@ -1269,6 +1300,19 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
                r.id.c_str(), from_peer(r.peer).c_str(), finish_reason_oai(overall),
                (long long)n_prompt, (long long)(t.valid ? t.cache_n : 0), (long long)n_gen,
                reason, ttft_s, rate_s, e2e);
+
+    /* rad-memory: a finished chat answer joins the archive. Choice 0 only, as the proxy-side
+     * integration did -- which of n parallel answers the user kept is unknowable here -- and
+     * only answers the client actually received whole: a cancelled or errored generation is
+     * nobody's memory of the conversation. */
+    if (r.memory_active && (overall == Finish::Stop || overall == Finish::Length)) {
+        for (const auto& g : gens) {
+            if (g.index == 0 && !g.text.empty()) {
+                memory_archive(r, g.text);
+                break;
+            }
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ non-streaming */
@@ -1826,11 +1870,97 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
 
 HttpResponse Server::handle_chat(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
+    std::string body = req.body;
+    bool memory_active = false;
+    std::string memory_ns, memory_conv;
+    if (memory_configured_ && req.method == "POST" && !req.body.empty())
+        memory_augment(req, &body, &memory_active, &memory_ns, &memory_conv);
     OaiRequest r;
     ApiError err;
-    if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
+    if (parse_chat_request(body, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
+    r.memory_active = memory_active;
+    r.memory_namespace = std::move(memory_ns);
+    r.memory_conversation = std::move(memory_conv);
     return serve(req, r);
+}
+
+/* The augment half of the rad-memory contract: the sidecar rewrites the chat body with the
+ * memory it retrieved (and archives the user's side of the conversation itself), answering the
+ * rewrite and the routing facts the archive post needs. Every failure -- unreachable, timeout,
+ * non-2xx, malformed answer -- degrades to serving the body as sent; memory must never break
+ * serving. */
+void Server::memory_augment(const HttpRequest& req, std::string* body, bool* active,
+                            std::string* ns, std::string* conv) const {
+    json chat = json::parse(*body, nullptr, false);
+    if (!chat.is_object() || !chat.contains("messages")) return;
+    json envelope;
+    envelope["body"] = std::move(chat);
+    json headers = json::object();
+    for (const auto& [k, v] : req.headers) {
+        if (k.rfind("x-radiance-memory", 0) == 0) headers[k] = v;
+    }
+    envelope["headers"] = std::move(headers);
+    /* The sidecar's own context discovery would ask this server /v1/models for what the engine
+     * already knows exactly; pass it and save the round trip. */
+    if (opt_.max_ctx > 0) envelope["context_tokens"] = opt_.max_ctx;
+
+    std::string out;
+    int status = 0;
+    static std::atomic<int64_t> failures{0};
+    if (!loopback_post_json(memory_.host, memory_.port, memory_.base + "/memory/augment",
+                            envelope.dump(), opt_.memory_timeout_ms, &status, &out)) {
+        const int64_t n = ++failures;
+        if (n == 1 || n % 100 == 0)
+            RAD_WARN("server: memory sidecar at %s unreachable or refusing (status %d); serving "
+                     "without memory%s", opt_.memory_url.c_str(), status,
+                     n == 1 ? "" : " (still down)");
+        return;
+    }
+    json answer = json::parse(out, nullptr, false);
+    json rewritten = answer.is_object() ? answer["body"] : json();
+    json info = answer.is_object() ? answer["info"] : json();
+    if (!rewritten.is_object() || !rewritten.contains("messages")) {
+        RAD_WARN("server: memory sidecar answered augment without a rewritten body; serving without memory");
+        return;
+    }
+    if (info.value("enabled", false)) {
+        *active = true;
+        *ns = info.value("namespace", "");
+        *conv = info.value("conversation", "");
+    }
+    *body = rewritten.dump();
+}
+
+/* The archive half: the completed answer goes back to the sidecar, which stores it and decides
+ * whether the conversation has grown enough to compact. Fire-and-forget on a detached thread,
+ * bounded by memory_inflight_: a wedged sidecar must neither block the response nor pile up
+ * threads, and a dropped archive loses one turn, not the serving path. The endpoint is copied
+ * by value -- the Server may be gone (an eviction) while the post is still open. */
+void Server::memory_archive(const OaiRequest& r, const std::string& text) const {
+    if (text.empty() || !memory_configured_) return;
+    constexpr int64_t kMaxInFlight = 16;
+    if (memory_inflight_->fetch_add(1) >= kMaxInFlight) {
+        memory_inflight_->fetch_sub(1);
+        return;
+    }
+    const MemoryEnd end = memory_;
+    const int timeout_ms = opt_.memory_timeout_ms;
+    json payload;
+    payload["namespace"] = r.memory_namespace;
+    payload["conversation"] = r.memory_conversation;
+    payload["assistant"] = text;
+    payload["model"] = r.model;
+    const std::string body = payload.dump();
+    const std::string url = opt_.memory_url;
+    const std::shared_ptr<std::atomic<int64_t>> inflight = memory_inflight_;
+    std::thread([end, timeout_ms, body, url, inflight]() {
+        std::string out;
+        if (!loopback_post_json(end.host, end.port, end.base + "/memory/archive",
+                                body, timeout_ms, nullptr, &out))
+            RAD_WARN("server: memory archive post to %s failed; one turn is not in the archive", url.c_str());
+        inflight->fetch_sub(1);
+    }).detach();
 }
 
 /* llama-server's /apply-template and its token count. Both parse exactly as /v1/chat/completions

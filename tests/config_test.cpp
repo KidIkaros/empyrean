@@ -788,6 +788,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kld-lora", { "a", "--lora", "a=/adapters/a", "--kld-ref", "/r" } },
         { "--kld-lora-sources", { "doc/", "--kld-lora", "a", "--lora", "a=/adapters/a",
                                   "--kld-ref", "/r" } },
+        { "--memory-url", { "http://127.0.0.1:18100" } },
         { "--diagnose", { "/d" } },
         { "--diagnose-tokens", { "64", "--diagnose", "/d" } },
         { "--diagnose-runs", { "1", "--diagnose", "/d" } },

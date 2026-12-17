@@ -76,7 +76,7 @@ const METRICS: Metric[] = [
   { id: "prefill", kinds: "chat", label: "Prefill", unit: "tok/s", show: (_s, h) => { const c = h.col("prefill") ?? []; if (!c.length) return [DASH]; const v = c[c.length - 1]; return [fin(v) ? fTps(v) : fTps(0)] }, lines: one("prefill", "tokens a second"), fmt: fTps, joinGap: BUSY },
   // Time in the vision encoder. A model reading an image can sit here for seconds with its cards
   // busy and nothing stepping, which the decode and prefill lines alone show as idle.
-  { id: "encode", kinds: "chat", label: "Vision encode", unit: "%",
+  { id: "encode", kinds: "chat", label: "Vision", unit: "%",
     // An encode takes well under a second, so a per-second rate only blinks; the count since the
     // model started and the mean time an image took hold still, and a queue is named only while
     // there is one.
@@ -102,7 +102,7 @@ const METRICS: Metric[] = [
     fmt: (v) => fNum(v), integer: true },
   // Context the server gave up, tokens a second (the section at the page's foot explains each band).
   // The figure is what was lost; an offload loses nothing and is named apart.
-  { id: "drops", kinds: "chat", label: "KV dropped", unit: "tok/s",
+  { id: "drops", kinds: "chat", label: "KV drops", unit: "tok/s",
     show: (_s, h) => {
       const v = (k: string) => h.last(k) ?? 0
       const moved = v("dropToHost")
@@ -110,9 +110,9 @@ const METRICS: Metric[] = [
         moved > 0 ? fTps(moved) + " tok/s offloaded" : ""]
     },
     lines: DROPS, fmt: fTps, stack: true },
-  { id: "hit", kinds: "chat", label: "Prefix cache hits", unit: "%", show: (s) => [fin(s.prefix_hit_rate) ? fPct(s.prefix_hit_rate) : DASH], lines: one("hit", "of prompt tokens"), fmt: fPc, max: 1 },
-  { id: "accept", kinds: "chat", label: "Acceptance", unit: "%", draft: true, show: (_s, h) => [fPct(h.last("accept"))], lines: one("accept", "of drafted tokens"), fmt: fPc, max: 1, joinGap: JOIN_ALL },
-  { id: "tok", kinds: "chat", label: "Tokens per step", draft: true, show: (_s, h) => { const v = h.last("tokStep"); return [fin(v) ? v.toFixed(2) : DASH] }, lines: one("tokStep", "tokens"), fmt: (v) => v.toFixed(2), tight: true, joinGap: JOIN_ALL },
+  { id: "hit", kinds: "chat", label: "Hit rate", unit: "%", show: (s) => [fin(s.prefix_hit_rate) ? fPct(s.prefix_hit_rate) : DASH], lines: one("hit", "of prompt tokens"), fmt: fPc, max: 1 },
+  { id: "accept", kinds: "chat", label: "Accept", unit: "%", draft: true, show: (_s, h) => [fPct(h.last("accept"))], lines: one("accept", "of drafted tokens"), fmt: fPc, max: 1, joinGap: JOIN_ALL },
+  { id: "tok", kinds: "chat", label: "Tok/step", draft: true, show: (_s, h) => { const v = h.last("tokStep"); return [fin(v) ? v.toFixed(2) : DASH] }, lines: one("tokStep", "tokens"), fmt: (v) => v.toFixed(2), tight: true, joinGap: JOIN_ALL },
   { id: "ethru", kinds: "embed", always: true, label: "Throughput", unit: "tok/s", show: (s) => [fin(s.prefill_tps) ? fTps(s.prefill_tps) : DASH], lines: one("prefill", "tokens a second"), fmt: fTps },
   { id: "erate", kinds: "embed", always: true, label: "Inputs", unit: "/s", show: (_s, h) => { const v = h.last("reqRate"); return [fin(v) ? fTps(v) : DASH] }, lines: one("reqRate", "inputs a second"), fmt: fTps },
   { id: "estep", kinds: "embed", always: true, label: "Step", unit: "ms", show: (_s, h) => { const c = h.col("stepAny") ?? []; const v = c.length ? c[c.length - 1] : null; return [fin(v) ? v.toFixed(2) : DASH] }, lines: one("stepAny", "step"), fmt: fMs, tight: true },
@@ -209,13 +209,25 @@ export function Performance({ scope, kind, slots, noun, model, cards }: { scope:
         </div>
       )}
       <div className="overflow-hidden rounded-xl border bg-card">
-        <div role="tablist" className="grid grid-cols-2 border-b sm:grid-cols-4 xl:grid-flow-col xl:auto-cols-fr xl:grid-cols-none">
+        <div role="tablist" aria-label="Performance metric" className="grid grid-cols-2 border-b sm:grid-cols-4 xl:grid-flow-col xl:auto-cols-fr xl:grid-cols-none"
+          onKeyDown={(e) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return
+            const tabs = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+            const at = tabs.indexOf(document.activeElement as HTMLButtonElement)
+            if (at < 0) return
+            e.preventDefault()
+            const next = e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1
+              : (at + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length
+            tabs[next].focus()
+            tabs[next].click()
+          }}>
           {tiles.map((m) => {
             const [v, det, unit] = s ? m.show(s, h, slots, noun) : [DASH]
             const on = m === metric
             return (
-              <button key={m.id} role="tab" aria-selected={on} onClick={() => setChosen(m.id)}
-                className={cn("relative -mb-px flex min-w-0 flex-col gap-1 border-r border-b px-4 py-3 text-left transition-colors outline-none last:border-r-0 hover:bg-accent/50 focus-visible:bg-accent/60", on && "bg-accent/40")}>
+              <button key={m.id} role="tab" id={`metric-tab-${m.id}`} aria-selected={on} aria-controls="metric-panel"
+                tabIndex={on ? 0 : -1} onClick={() => setChosen(m.id)}
+                className={cn("relative -mb-px flex min-w-0 flex-col gap-1 border-r border-b px-4 py-3 text-left transition-colors outline-none last:border-r-0 hover:bg-accent/50 focus-visible:z-10 focus-visible:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring", on && "bg-accent/40")}>
                 <span className="truncate text-xs font-medium text-muted-foreground">{m.id === "jdone" && noun ? noun : m.label}</span>
                 <span className="num flex items-baseline gap-1 text-xl leading-none font-semibold tracking-tight">
                   {/* Not `truncate`: a flex child with it shrinks before its unit sibling, so a five-character
@@ -230,7 +242,7 @@ export function Performance({ scope, kind, slots, noun, model, cards }: { scope:
             )
           })}
         </div>
-        <div className="flex flex-col gap-2 p-4">
+        <div id="metric-panel" role="tabpanel" aria-labelledby={`metric-tab-${metric.id}`} className="flex flex-col gap-2 p-4">
           {metric.lines.length > 1 && <Legend lines={metric.lines} />}
           {shownOverlay && <Legend lines={shownOverlay.lines} />}
           <Chart key={metric.id} data={h} version={scope.version} lines={metric.lines} range={range} fmt={metric.fmt} height={300}

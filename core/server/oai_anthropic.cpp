@@ -910,15 +910,22 @@ std::string AnthropicStream::emit(const std::vector<ReplyDelta>& ev) {
             break;
         }
         case ReplyDelta::CallBegin:
-            release_held(out);
-            open(out, Block::Tool, &last_.tool_calls.back());
-            break;
         case ReplyDelta::CallArgs:
-            delta(out, "input_json_delta", "partial_json", d.text);
-            break;
-        case ReplyDelta::CallEnd:
+            break;   /* held until the call closes */
+        case ReplyDelta::CallEnd: {
+            /* Emit the closing call whole: its block opens once its id and name are final, one
+             * input_json_delta carries the complete arguments, and the block stops. A call the
+             * reply ends inside never opens, so no truncated partial_json reaches a client. */
+            if (calls_flushed_ >= last_.tool_calls.size()) break;
+            const size_t ci = calls_flushed_++;
+            const ToolCall& tc = last_.tool_calls[ci];
+            if (tc.name.empty() || !json_complete(tc.arguments)) break;
+            release_held(out);
+            open(out, Block::Tool, &tc);
+            delta(out, "input_json_delta", "partial_json", tc.arguments);
             close(out);
             break;
+        }
         }
     }
     return out;

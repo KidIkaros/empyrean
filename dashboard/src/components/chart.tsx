@@ -245,7 +245,8 @@ export function Chart({ data, version, lines, range, fmt, height = 220, stack, m
   }, [frame, range, theme, shape, oShape, stack, max, tight, integer, bytes, join, height, bands])
 
   return (
-    <div className={cn("relative", className)} style={{ height }}>
+    <div className={cn("relative", className)} style={{ height }} role="img"
+      aria-label={`Time chart of ${lines.map((l) => l.label).join(", ")} over the selected time range`}>
       <div ref={host} className="absolute inset-0" />
       {empty && <div className="pointer-events-none absolute inset-0 grid place-items-center text-xs text-muted-foreground">No data in this time range</div>}
       <div ref={tip} className="pointer-events-none absolute top-2 z-10 min-w-36 rounded-md border bg-popover px-2.5 py-2 text-xs text-popover-foreground opacity-0 shadow-md transition-opacity" />

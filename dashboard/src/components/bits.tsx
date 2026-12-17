@@ -49,7 +49,7 @@ export const STATE_OF_CODE: Record<number, string> = { 0: "cold", 1: "parked", 2
 export function StateDot({ state, busy, className }: { state?: string; busy?: boolean; className?: string }) {
   const s = stateOf(state)
   return (
-    <span className={cn("relative inline-flex size-2 shrink-0", className)} aria-label={s.label}>
+    <span className={cn("relative inline-flex size-2 shrink-0", className)} aria-hidden="true">
       {busy && <span className="absolute inline-flex size-full animate-ping rounded-full opacity-60" style={{ background: s.tone }} />}
       <span className="relative inline-flex size-2 rounded-full" style={{ background: s.tone }} />
     </span>

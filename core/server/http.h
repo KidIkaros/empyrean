@@ -280,6 +280,19 @@ struct TransportOptions {
  * never fewer than 4. Shared so the startup report states what the transport runs. */
 int idle_workers(int n_threads);
 
+/* POSTs `body` as JSON to a loopback service (`host`, `port`, `path`), bounded by timeout_ms.
+ * True with the response body in `out` when the service answered 2xx; false on any connect,
+ * timeout, write or non-2xx outcome, with the response body still in `out` when there was one.
+ * This is the engine's whole outbound HTTP: loopback services it owns (rad-memory), never the
+ * network -- the transport unit is the only unit that may include httplib, and plain HTTP is
+ * correct for a peer the kernel authenticates as loopback. */
+bool loopback_post_json(const std::string& host, int port, const std::string& path,
+                        const std::string& body, int timeout_ms, int* status, std::string* out);
+/* Same shape for reads: the memory-status probe is a GET, and a POST was a silent
+ * contract mismatch with the sidecar (answered nothing, reachable stayed false forever). */
+bool loopback_get(const std::string& host, int port, const std::string& path,
+                  int timeout_ms, int* status, std::string* out);
+
 class HttpTransport {
 public:
     HttpTransport();

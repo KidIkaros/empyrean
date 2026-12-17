@@ -24,9 +24,20 @@ Quality posture:
   - levers are tagged lossless / lossy. Lossy levers (kv dtype below bf16, checkpoint
     dtype, state dtype) are only tried with --quality labeled, and every lossy acceptance
     is reported with its measured output divergence.
-  - the winner must pass the greedy-equivalence gate (lossless levers: token-identical
-    output to baseline at temperature 0) and the coherence gate (no degenerate loops).
+  - the winner is checked for greedy equivalence (lossless levers: token-identical output
+    to baseline at temperature 0) and coherence (no degenerate loops). Failures are
+    reported in plain terms rather than hidden; treat them as a reason not to apply.
+  - chosen-token logprobs are recorded as fidelity evidence up to the first divergence;
+    they are evidence, not a numeric tolerance gate.
   - optional final needle probe at ~50% context.
+
+Provenance and memory:
+  - measurement runs write SCENARIO.json and BASELINE_REFERENCE.json atomically; a full
+    hillclimb adds WINNER_FIDELITY.json. They carry machine/model/runtime/workload identity,
+    exact configs, gate outputs, token ids/logprobs where exposed, and the baseline/winner diff.
+  - verdicts append to a scenario-scoped memory file. Memory never generalizes across
+    machine, model, runtime or workload. A prior deterministic engine refusal skips only
+    the same exact mutation in the same base configuration; capacity failures never skip.
 
 Space awareness:
   - measures the model's storage read speed; if the model sits on slow storage and the
@@ -82,6 +93,133 @@ PERF_KEYS = {
     "placement", "host-pool-mib", "expert-pin-top", "expert-profile", "weights-disk-tier",
     "kv-resident", "kv-host-tokens",
 }
+
+# ------------------------------------------------------------------ provenance helpers
+
+def canonical_json(obj):
+    """One byte-stable spelling of a measurement record: hashes mean the same thing
+    every run, however Python happened to order the source dict."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def sha256_file(path, chunk=1024 * 1024):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def stat_identity(path):
+    st = os.stat(path)
+    return {"path": os.path.abspath(path), "size_bytes": st.st_size,
+            "mtime_ns": st.st_mtime_ns, "ino": st.st_ino}
+
+
+def write_json_atomic(path, payload):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def artifact_sha256(payload):
+    return sha256_text(canonical_json(payload))
+
+
+def mutation_key(mutation):
+    return sha256_text(canonical_json(mutation))[:16]
+
+
+def bench_metrics(br):
+    return {
+        "decode_tps": br.decode_tps,
+        "decode_samples": br.decode_samples,
+        "prefill_tps": br.prefill_tps,
+        "prefill_samples": br.prefill_samples,
+        "ttft_ms": br.ttft_ms,
+        "ttft_samples": br.ttft_samples,
+        "draft_accept_rate": br.draft_accept_rate,
+        "wall_s": br.wall_s,
+        "error": br.error,
+    }
+
+
+def gate_evidence(br, include_output=True):
+    out = {
+        "output_sha256": sha256_text(br.gate_output) if br.gate_output else None,
+        "logprob_status": br.gate_logprob_status,
+        "token_count": len(br.gate_tokens),
+        "tokens": br.gate_tokens,
+        "token_ids": br.gate_token_ids,
+        "logprobs": br.gate_logprobs,
+    }
+    if include_output:
+        out["output"] = br.gate_output
+    return out
+
+
+def first_difference(a, b):
+    n = min(len(a), len(b))
+    for i in range(n):
+        if a[i] != b[i]:
+            return i
+    return n if len(a) != len(b) else -1
+
+
+def compare_gate_fidelity(base, cand):
+    """Compare the fixed greedy gate probe. Token logprobs are comparable only up to
+    the first token divergence: after that the two continuations answer different prefixes.
+    This is evidence, not a hard tolerance gate — reordering reductions can move the last
+    bits even when a lever is mathematically lossless."""
+    out = {
+        "output_identical": bool(base.gate_output) and base.gate_output == cand.gate_output,
+        "output_first_difference_char": first_difference(base.gate_output, cand.gate_output),
+        "logprob_status": "unavailable",
+    }
+    if not base.gate_tokens or not cand.gate_tokens or not base.gate_logprobs or not cand.gate_logprobs:
+        return out
+    same = 0
+    deltas = []
+    n = min(len(base.gate_tokens), len(cand.gate_tokens),
+            len(base.gate_logprobs), len(cand.gate_logprobs))
+    use_ids = (len(base.gate_token_ids) >= n and len(cand.gate_token_ids) >= n
+               and all(x is not None for x in base.gate_token_ids[:n])
+               and all(x is not None for x in cand.gate_token_ids[:n]))
+    for i in range(n):
+        if use_ids:
+            different = base.gate_token_ids[i] != cand.gate_token_ids[i]
+        else:
+            different = base.gate_tokens[i] != cand.gate_tokens[i]
+        if different:
+            break
+        same += 1
+        try:
+            deltas.append(abs(float(cand.gate_logprobs[i]) - float(base.gate_logprobs[i])))
+        except (TypeError, ValueError):
+            pass
+    max_token_positions = max(len(base.gate_tokens), len(cand.gate_tokens))
+    out.update({
+        "logprob_status": "ok",
+        "token_comparison": "id" if use_ids else "text",
+        "compared_token_positions": same,
+        "logprob_positions_compared": len(deltas),
+        "first_token_divergence": same if same < max_token_positions else -1,
+        "mean_abs_logprob_delta_before_divergence": statistics.mean(deltas) if deltas else 0.0,
+        "max_abs_logprob_delta_before_divergence": max(deltas) if deltas else 0.0,
+    })
+    return out
 
 # ------------------------------------------------------------------ container profile
 
@@ -311,6 +449,8 @@ GATE_PROMPT = (
     "of a task better suited to each. Answer in plain prose."
 )
 
+PREFILL_LEN = 4096
+
 
 def unique_prompt(nonce):
     return [
@@ -329,6 +469,10 @@ class BenchResult:
     draft_accept_rate: float = 0.0  # accepted / proposed, when drafting
     wall_s: float = 0.0
     gate_output: str = ""            # fixed-prompt greedy output — comparable across configs
+    gate_tokens: list = field(default_factory=list)      # gate output token strings, when available
+    gate_token_ids: list = field(default_factory=list)   # token ids beside those strings
+    gate_logprobs: list = field(default_factory=list)    # chosen-token logprobs for those tokens
+    gate_logprob_status: str = "off"
     decode_texts: list = field(default_factory=list)  # sample bodies for coherence checks
     error: str = ""
 
@@ -337,7 +481,7 @@ class BenchResult:
         return (f"decode {self.decode_tps:.1f} tok/s (n={len(self.decode_samples)}), "
                 f"prefill {self.prefill_tps:.0f} tok/s, ttft {self.ttft_ms:.0f} ms{acc}")
 
-def bench_server(srv, model_name, samples=6, decode_tokens=192, prefill_len=4096,
+def bench_server(srv, model_name, samples=6, decode_tokens=192, prefill_len=PREFILL_LEN,
                  keep_outputs=False):
     """The measurement protocol. Every request carries a fresh nonce so the prefix cache
     can never contaminate a measurement. Numbers come from the server's own timings:
@@ -376,15 +520,42 @@ def bench_server(srv, model_name, samples=6, decode_tokens=192, prefill_len=4096
         except (KeyError, IndexError):
             pass
 
-    # the gate probe: fixed prompt, greedy — its output is the equivalence witness
+    # the gate probe: fixed prompt, greedy — its output is the equivalence witness. Ask for
+    # chosen-token logprobs as fidelity evidence; they are a raw-distribution readout and do
+    # not change sampling. Some kernel sets cannot produce them, so unsupported logprobs fall
+    # back to the text-only witness rather than failing the measurement.
     if keep_outputs:
-        try:
-            r = srv.request({"model": model_name, "messages": [
+        def gate_request(with_logprobs):
+            payload = {"model": model_name, "messages": [
                 {"role": "user", "content": GATE_PROMPT}],
-                "max_tokens": 96, "temperature": 0}, timeout=240)
-            res.gate_output = r["choices"][0]["message"]["content"]
-        except Exception as e:
-            res.error = f"gate probe failed: {e}"
+                "max_tokens": 96, "temperature": 0}
+            if with_logprobs:
+                payload["logprobs"] = True
+            return srv.request(payload, timeout=240)
+
+        r = None
+        try:
+            r = gate_request(True)
+            res.gate_logprob_status = "ok"
+        except Exception:
+            try:
+                r = gate_request(False)
+                res.gate_logprob_status = "unavailable"
+            except Exception as e:
+                res.error = f"gate probe failed: {e}"
+                return res
+        try:
+            msg = r["choices"][0]["message"]
+            res.gate_output = msg.get("content") or ""
+            lp = r["choices"][0].get("logprobs") or {}
+            for ent in lp.get("content") or []:
+                res.gate_tokens.append(str(ent.get("token", "")))
+                res.gate_token_ids.append(ent.get("id"))
+                res.gate_logprobs.append(ent.get("logprob"))
+            if res.gate_logprob_status == "ok" and not res.gate_tokens:
+                res.gate_logprob_status = "empty"
+        except (KeyError, IndexError, TypeError) as e:
+            res.error = f"gate probe parse failed: {e}"
             return res
 
     # prefill probe: a long unique prompt; the nonce makes it cache-proof
@@ -756,6 +927,24 @@ def verdict(ctl_before: BenchResult, cand: BenchResult, ctl_after: BenchResult,
         return True, f"+{detail['gain_pct']}% {metric} vs both controls, regression {detail['other_regression_pct']}%", detail
     return False, f"gain {detail['gain_pct']}% (need >3% vs both controls), regression {detail['other_regression_pct']}%", detail
 
+
+def needle_report_line(result):
+    """The final report must say what the probe actually did. In particular a pass is
+    verification, while a probe error is only an unverified result — never a model failure."""
+    status = result.get("status", "not-run")
+    tokens = result.get("probe_tokens")
+    at = f" at ~{tokens} tokens" if tokens else ""
+    if status == "pass":
+        return f"  verified: long-context needle retrieval{at}"
+    if status == "fail":
+        return f"  FAILED: long-context needle retrieval{at}"
+    why = {
+        "skipped": "skipped by flag",
+        "unverified": "probe error",
+        "not-run": result.get("reason", "not run"),
+    }.get(status, f"status {status}")
+    return f"  not verified: long-context needle retrieval ({why})"
+
 # ------------------------------------------------------------------------- the ledger
 
 class Ledger:
@@ -771,6 +960,346 @@ class Ledger:
     def plan(self, text):
         with open(self.plan_path, "a") as f:
             f.write(text + "\n")
+
+# ------------------------------------------------------- scenario identity and memory
+
+def machine_identity():
+    """The machine facts a performance answer depends on. This is provenance, not a
+    stable hardware serial number: missing sysfs fields simply omit themselves."""
+    cpu = ""
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    cpu = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    cards = []
+    try:
+        for name in sorted(os.listdir("/sys/class/drm")):
+            if not re.match(r"^card\d+$", name):
+                continue
+            uevent = os.path.join("/sys/class/drm", name, "device", "uevent")
+            vals = {}
+            try:
+                with open(uevent) as f:
+                    for line in f:
+                        if "=" in line:
+                            k, v = line.strip().split("=", 1)
+                            vals[k] = v
+            except OSError:
+                continue
+            entry = {k: vals[k] for k in ("DRIVER", "PCI_ID", "PCI_SUBSYS_ID", "PCI_SLOT_NAME") if k in vals}
+            try:
+                with open(os.path.join("/sys/class/drm", name, "device", "mem_info_vram_total")) as f:
+                    entry["vram_bytes"] = int(f.read().strip())
+            except (OSError, ValueError):
+                pass
+            if entry and entry not in cards:
+                cards.append(entry)
+    except OSError:
+        pass
+    return {
+        "kernel": os.uname().release,
+        "machine": os.uname().machine,
+        "cpu": cpu,
+        "ram_mib": round(total_ram_mib()),
+        "drm_cards": cards,
+    }
+
+
+def _content_key(ent):
+    """The part of a file identity that should key memory: content when we have it,
+    stat identity only as a fallback. Paths remain key material because placement can
+    affect serving performance (especially disk-tiered weights)."""
+    if ent.get("sha256"):
+        return {"path": ent.get("path"), "sha256": ent["sha256"]}
+    return dict(ent)
+
+
+def runtime_key_manifest(runtime):
+    return {
+        "schema": "radiance-runtime-key/v1",
+        "radiance": _content_key(runtime.get("radiance") or {}),
+        "hillclimb_script": _content_key(runtime.get("hillclimb_script") or {}),
+        "plugins": [_content_key(p) for p in sorted(runtime.get("plugins") or [],
+                                                    key=lambda p: p.get("path", ""))],
+        "kernel_bundles": [_content_key(p) for p in sorted(runtime.get("kernel_bundles") or [],
+                                                           key=lambda p: p.get("path", ""))],
+        "tune_caches": [_content_key(p) for p in sorted(runtime.get("tune_caches") or [],
+                                                        key=lambda p: p.get("path", ""))],
+    }
+
+
+def runtime_identity():
+    """The serving stack whose performance is being remembered. The core binary, plugins,
+    kernel bundles and tune caches are content-hashed because all of them can change kernel
+    selection or generated-code behavior. Stat fields stay in the artifact as provenance,
+    but the scenario key uses content identity so a rebuild/copy of identical bytes does not
+    needlessly erase memory."""
+    out = {"radiance": stat_identity(RADIANCE_BIN)}
+    try:
+        out["radiance"]["sha256"] = sha256_file(RADIANCE_BIN)
+    except OSError:
+        pass
+    try:
+        script = stat_identity(os.path.abspath(__file__))
+        script["sha256"] = sha256_file(os.path.abspath(__file__))
+        out["hillclimb_script"] = script
+    except OSError:
+        pass
+    try:
+        out["git_head"] = subprocess.run(
+            ["git", "-C", REPO, "rev-parse", "HEAD"], capture_output=True,
+            text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    plugins = []
+    for subdir in ("architectures", "kernels", "quantizers"):
+        root = os.path.join(RADIANCE_HOME, subdir)
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            for name in sorted(filenames):
+                if not name.endswith(".so"):
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    ent = stat_identity(path)
+                    ent["path"] = os.path.relpath(path, RADIANCE_HOME)
+                    ent["sha256"] = sha256_file(path)
+                    plugins.append(ent)
+                except OSError:
+                    continue
+    out["plugins"] = plugins
+    bundles = []
+    for name in sorted(os.listdir(RADIANCE_HOME)) if os.path.isdir(RADIANCE_HOME) else []:
+        if not name.endswith(".rkb"):
+            continue
+        path = os.path.join(RADIANCE_HOME, name)
+        try:
+            ent = stat_identity(path)
+            ent["path"] = os.path.relpath(path, RADIANCE_HOME)
+            ent["sha256"] = sha256_file(path)
+            bundles.append(ent)
+        except OSError:
+            continue
+    out["kernel_bundles"] = bundles
+    tunes = []
+    tune_root = os.path.join(RADIANCE_HOME, "tune")
+    if os.path.isdir(tune_root):
+        for name in sorted(os.listdir(tune_root)):
+            path = os.path.join(tune_root, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                ent = stat_identity(path)
+                ent["path"] = os.path.relpath(path, RADIANCE_HOME)
+                ent["sha256"] = sha256_file(path)
+                tunes.append(ent)
+            except OSError:
+                continue
+    out["tune_caches"] = tunes
+    out["key_manifest"] = runtime_key_manifest(out)
+    out["manifest_sha256"] = artifact_sha256(out["key_manifest"])
+    return out
+
+
+def container_identity(facts, full_hash=False):
+    ent = stat_identity(facts.path)
+    ent.update({
+        "arch": facts.arch,
+        "n_layers": facts.n_layers,
+        "n_embd": facts.n_embd,
+        "n_head_kv": facts.n_head_kv,
+        "head_dim": facts.head_dim,
+        "n_ctx_train": facts.n_ctx_train,
+        "n_expert": facts.n_expert,
+        "n_expert_used": facts.n_expert_used,
+        "full_attn_layers": facts.full_attn_layers,
+        "linear_attn": facts.linear_attn,
+        "has_draft": facts.has_draft,
+        "content_hash": None,
+        "identity_note": "stat identity unless content_hash is set; .rad containers are treated as immutable",
+    })
+    if full_hash:
+        ent["content_hash"] = "sha256:" + sha256_file(facts.path)
+    return ent
+
+
+def container_key(ent):
+    """Model identity for memory keying. A full content hash makes inode/mtime irrelevant;
+    without one the conservative immutable-stat identity is the key."""
+    if ent.get("content_hash"):
+        return {k: v for k, v in ent.items() if k not in ("mtime_ns", "ino")}
+    return dict(ent)
+
+
+def workload_contract(args):
+    """The fixed measurement contract. Prompts are included verbatim so a reference pack
+    is self-contained rather than a hash of text the reader no longer has."""
+    return {
+        "decode_prompt": DECODE_PROMPT,
+        "decode_prompt_sha256": sha256_text(DECODE_PROMPT),
+        "gate_prompt": GATE_PROMPT,
+        "gate_prompt_sha256": sha256_text(GATE_PROMPT),
+        "samples": args.samples,
+        "decode_tokens": args.decode_tokens,
+        "prefill_len": PREFILL_LEN,
+        "temperature": 0,
+        "ignore_eos": True,
+        "cache_isolation": "every timed request carries a fresh system nonce",
+        "target_ctx": args.target_ctx,
+        "memory_cap_gib": args.memory_cap_gib,
+        "quality_mode": args.quality,
+    }
+
+
+def make_scenario(args, facts):
+    runtime = runtime_identity()
+    model = container_identity(facts, full_hash=args.hash_model)
+    workload = workload_contract(args)
+    scenario = {
+        "schema": "radiance-hillclimb-scenario/v1",
+        "machine": machine_identity(),
+        "model": container_key(model),
+        "runtime_sha256": runtime.get("manifest_sha256"),
+        "workload": workload,
+    }
+    return artifact_sha256(scenario), scenario, runtime
+
+
+def refusal_class(error):
+    """A deterministic engine refusal is reusable negative memory; capacity failures and
+    benchmark noise are not. Conservative on purpose: anything smelling of memory/space is
+    never treated as a permanent property of the mutation."""
+    text = (error or "").lower()
+    if not text:
+        return ""
+    if any(w in text for w in ("out of memory", "host memory", "headroom", "no room",
+                               "could not place", "vram", "memory pressure")):
+        return ""
+    if "unsupported" in text or "not supported" in text:
+        return "unsupported"
+    if "drafts by prompt lookup alone" in text:
+        return "incompatible"
+    if "refused" in text or "refuses" in text:
+        return "refused"
+    if "not one of" in text or "unrecognised" in text or "unrecognized" in text:
+        return "invalid"
+    return ""
+
+
+class ExperimentMemory:
+    """Append-only scenario-scoped measurement memory. Positive and negative outcomes are
+    evidence for the operator and ordering hints for future runs; the only automatic skip
+    is an exact mutation the same engine/model previously refused deterministically."""
+
+    def __init__(self, path, scenario_key, enabled=True):
+        self.path = path
+        self.scenario_key = scenario_key
+        self.enabled = enabled
+        self.records = []
+        if not enabled or not path or not os.path.exists(path):
+            return
+        try:
+            with open(path) as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if rec.get("schema") == "radiance-hillclimb-memory/v1" and \
+                       rec.get("scenario") == scenario_key:
+                        self.records.append(rec)
+        except OSError:
+            pass
+
+    def append(self, kind, record):
+        if not self.enabled or not self.path:
+            return
+        rec = dict(record)
+        rec.update({
+            "schema": "radiance-hillclimb-memory/v1",
+            "scenario": self.scenario_key,
+            "kind": kind,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        })
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            with open(self.path, "a") as f:
+                f.write(json.dumps(rec, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            return
+        self.records.append(rec)
+
+    def lookup(self, lever_name, mutation, base_cfg=None):
+        """Summarize every prior outcome for this exact mutation. A hard refusal becomes
+        skip-worthy only in the same base configuration: a refusal in another configuration
+        may have been an interaction, and interactions are exactly what the controls exist
+        to measure."""
+        key = mutation_key(mutation)
+        base_hash = artifact_sha256(base_cfg) if base_cfg is not None else None
+        st = {"total": 0, "accepted": 0, "rejected": 0, "best_gain_pct": None,
+              "hard_refusal": False, "refusal_class": "", "last_reason": ""}
+        saw_context_accept = False
+        hard = ""
+        for rec in self.records:
+            if rec.get("kind") != "verdict" or rec.get("lever") != lever_name or \
+               rec.get("mutation_key") != key:
+                continue
+            st["total"] += 1
+            detail = rec.get("detail") or {}
+            same_context = base_hash is not None and rec.get("base_config_sha256") == base_hash
+            if rec.get("accepted"):
+                st["accepted"] += 1
+                if same_context:
+                    saw_context_accept = True
+                gain = detail.get("gain_pct")
+                if gain is not None and (st["best_gain_pct"] is None or gain > st["best_gain_pct"]):
+                    st["best_gain_pct"] = gain
+            else:
+                st["rejected"] += 1
+                rc = rec.get("refusal_class") or refusal_class(detail.get("error", ""))
+                if same_context and rc:
+                    hard = hard or rc
+                reason = detail.get("reason") or detail.get("error") or ""
+                if reason:
+                    st["last_reason"] = str(reason)[:160]
+        if saw_context_accept:
+            hard = ""
+        st["hard_refusal"] = bool(hard)
+        st["refusal_class"] = hard
+        return st if st["total"] else None
+
+    def verdict_record(self, lever, mutation, accepted, detail, base_cfg, cand_cfg):
+        return {
+            "lever": lever.name,
+            "target": lever.target,
+            "quality": lever.quality,
+            "mutation": mutation,
+            "mutation_key": mutation_key(mutation),
+            "accepted": bool(accepted),
+            "detail": detail,
+            "refusal_class": refusal_class((detail or {}).get("error", "")),
+            "base_config": dict(base_cfg),
+            "base_config_sha256": artifact_sha256(base_cfg),
+            "candidate_config": dict(cand_cfg),
+            "candidate_config_sha256": artifact_sha256(cand_cfg),
+        }
+
+
+def memory_note(stats):
+    if not stats:
+        return ""
+    parts = [f"{stats['accepted']} accepted/{stats['rejected']} rejected before"]
+    if stats.get("best_gain_pct") is not None:
+        parts.append(f"best gain {stats['best_gain_pct']}%")
+    if stats.get("last_reason"):
+        parts.append(f"last rejection: {stats['last_reason']}")
+    return "; ".join(parts)
 
 def _resolve_rad_dir():
     """The same probe order as rx9060xt-serve.sh."""
@@ -909,6 +1438,18 @@ def selftest():
     ok, why, _ = verdict(ctl_weak, cand_win, ctl_strong)
     check("verdict uses max control", not ok, f"55 vs 54 is <3%: {why}")
 
+    # the final report is truthful about whether the needle gate actually ran
+    line = needle_report_line({"status": "pass", "probe_tokens": 8192})
+    check("needle report marks pass verified",
+          line == "  verified: long-context needle retrieval at ~8192 tokens", line)
+    line = needle_report_line({"status": "fail", "probe_tokens": 8192})
+    check("needle report marks fail failed", line.startswith("  FAILED:"), line)
+    line = needle_report_line({"status": "unverified"})
+    check("needle report marks probe error unverified",
+          line == "  not verified: long-context needle retrieval (probe error)", line)
+    line = needle_report_line({"status": "skipped"})
+    check("needle report marks skip", "skipped by flag" in line, line)
+
     # yaml emission round trip
     y = render_config("m", "/x.rad", {"kv-cache-dtype": "i4r", "max-model-len": 65536,
                                       "draft-depth0": True, "checkpoint-draft-window": "true"},
@@ -998,6 +1539,173 @@ def selftest():
           "spec-tokens-sweep" in applicable3, str(applicable3))
     check("prefill-span applies for hybrid", "prefill-span" in applicable2, str(applicable2))
 
+    # provenance helpers: canonical hashes are order-insensitive, value-sensitive, and artifacts
+    # appear atomically as valid JSON.
+    a = {"x": 1, "nested": {"b": 2, "a": [3, 4]}}
+    b = {"nested": {"a": [3, 4], "b": 2}, "x": 1}
+    check("canonical hash order-insensitive", artifact_sha256(a) == artifact_sha256(b))
+    b2 = copy.deepcopy(b)
+    b2["x"] = 2
+    check("canonical hash value-sensitive", artifact_sha256(a) != artifact_sha256(b2))
+    check("mutation key insensitive to dict order",
+          mutation_key({"a": 1, "b": 2}) == mutation_key({"b": 2, "a": 1}))
+    check("mutation key sensitive to values",
+          mutation_key({"a": 1}) != mutation_key({"a": 2}))
+    with tempfile.TemporaryDirectory() as td:
+        apath = os.path.join(td, "nested", "artifact.json")
+        write_json_atomic(apath, {"z": 1, "a": [2, 3]})
+        with open(apath) as f:
+            check("atomic artifact is valid json", json.load(f)["a"] == [2, 3])
+        check("atomic artifact leaves no tmp", not os.path.exists(apath + ".tmp"))
+
+    # basename-only artifact and memory paths are valid relative paths, not silent no-ops.
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            os.chdir(td)
+            write_json_atomic("artifact.json", {"ok": True})
+            check("basename artifact path writes", os.path.exists("artifact.json"))
+            mem = ExperimentMemory("memory.jsonl", "scenario-a", enabled=True)
+            mem.append("verdict", {"lever": "x", "mutation_key": "k", "accepted": True,
+                                   "detail": {}})
+            reread = ExperimentMemory("memory.jsonl", "scenario-a", enabled=True)
+            check("basename memory path appends", len(reread.records) == 1, str(reread.records))
+        finally:
+            os.chdir(cwd)
+
+    # runtime keying: stat churn on byte-identical rebuilds does not invalidate memory,
+    # while a content change does. Plugin order is normalized before hashing.
+    runtime_a = {
+        "radiance": {"path": "/r/bin/radiance", "sha256": "radhash", "mtime_ns": 1, "ino": 2},
+        "hillclimb_script": {"path": "/r/scripts/rad-hillclimb", "sha256": "scripthash",
+                             "mtime_ns": 1, "ino": 3},
+        "plugins": [
+            {"path": "architectures/b.so", "sha256": "bhash", "mtime_ns": 1, "ino": 4},
+            {"path": "architectures/a.so", "sha256": "ahash", "mtime_ns": 1, "ino": 5},
+        ],
+        "kernel_bundles": [{"path": "k.rkb", "sha256": "khash", "mtime_ns": 1, "ino": 6}],
+        "tune_caches": [{"path": "tune/t.json", "sha256": "thash", "mtime_ns": 1, "ino": 7}],
+    }
+    runtime_b = copy.deepcopy(runtime_a)
+    runtime_b["radiance"]["mtime_ns"] = 99
+    runtime_b["plugins"][0]["ino"] = 42
+    runtime_b["plugins"].reverse()
+    check("runtime key ignores stat churn and ordering",
+          artifact_sha256(runtime_key_manifest(runtime_a)) == artifact_sha256(runtime_key_manifest(runtime_b)))
+    runtime_b["plugins"][0]["sha256"] = "changed"
+    check("runtime key sees plugin content change",
+          artifact_sha256(runtime_key_manifest(runtime_a)) != artifact_sha256(runtime_key_manifest(runtime_b)))
+
+    # model keying: conservative stat identity changes when the file is replaced; an explicit
+    # content hash intentionally makes inode/mtime irrelevant but keeps path and shape facts.
+    model_a = {"path": "/m.rad", "mtime_ns": 1, "ino": 2, "arch": "x", "content_hash": None}
+    model_b = dict(model_a, mtime_ns=3, ino=4)
+    check("stat model key sees replacement",
+          artifact_sha256(container_key(model_a)) != artifact_sha256(container_key(model_b)))
+    model_a["content_hash"] = "sha256:mhash"
+    model_b["content_hash"] = "sha256:mhash"
+    check("hashed model key ignores inode and mtime",
+          artifact_sha256(container_key(model_a)) == artifact_sha256(container_key(model_b)))
+
+    # the workload contract is self-contained: exact prompts as well as their hashes.
+    wc_args = argparse.Namespace(samples=6, decode_tokens=192, target_ctx=65536,
+                                 memory_cap_gib=10.0, quality="labeled")
+    contract = workload_contract(wc_args)
+    check("workload embeds decode prompt", contract["decode_prompt"] == DECODE_PROMPT)
+    check("workload embeds gate prompt", contract["gate_prompt"] == GATE_PROMPT)
+    check("workload prompt hashes match",
+          contract["decode_prompt_sha256"] == sha256_text(DECODE_PROMPT)
+          and contract["gate_prompt_sha256"] == sha256_text(GATE_PROMPT), str(contract))
+
+    # gate fidelity: identical outputs compare every token position; divergent continuations only
+    # compare before the first differing token, because afterwards the prefixes differ.
+    base_gate = BenchResult(gate_output="alpha beta", gate_tokens=["alpha", " beta"],
+                            gate_logprobs=[-0.1, -0.2], gate_logprob_status="ok")
+    same_gate = BenchResult(gate_output="alpha beta", gate_tokens=["alpha", " beta"],
+                            gate_logprobs=[-0.15, -0.25], gate_logprob_status="ok")
+    fid = compare_gate_fidelity(base_gate, same_gate)
+    check("fidelity sees identical output", fid["output_identical"], str(fid))
+    check("fidelity compares all tokens", fid["compared_token_positions"] == 2, str(fid))
+    check("fidelity mean delta", abs(fid["mean_abs_logprob_delta_before_divergence"] - 0.05) < 1e-9,
+          str(fid))
+    div_gate = BenchResult(gate_output="alpha gamma", gate_tokens=["alpha", " gamma"],
+                           gate_logprobs=[-0.1, -0.7], gate_logprob_status="ok")
+    fid = compare_gate_fidelity(base_gate, div_gate)
+    check("fidelity first token divergence", fid["first_token_divergence"] == 1, str(fid))
+    check("fidelity stops at divergence", fid["compared_token_positions"] == 1, str(fid))
+    longer_gate = BenchResult(gate_output="alpha beta extra", gate_tokens=["alpha", " beta", " extra"],
+                              gate_logprobs=[-0.1, -0.2, -0.3], gate_logprob_status="ok")
+    fid = compare_gate_fidelity(base_gate, longer_gate)
+    check("fidelity length divergence is a token divergence", fid["first_token_divergence"] == 2,
+          str(fid))
+
+    # gate-probe parsing: the OpenAI chat shape carries entries at choices[0].logprobs.content;
+    # unsupported logprobs fall back to the text-only witness instead of failing the bench.
+    class FakeGateServer:
+        def __init__(self, unsupported=False):
+            self.unsupported = unsupported
+            self.gate_payloads = []
+
+        def request(self, payload, timeout=180):
+            if payload.get("max_tokens") == 96:
+                self.gate_payloads.append(dict(payload))
+                if payload.get("logprobs") and self.unsupported:
+                    raise RuntimeError("logprobs unsupported")
+                lp = {"content": [{"token": "hello", "id": 11, "logprob": -0.25},
+                                  {"token": " world", "id": 12, "logprob": -0.5}]}
+                return {"choices": [{"message": {"content": "hello world"},
+                                     "logprobs": lp if payload.get("logprobs") else None}]}
+            if payload.get("max_tokens") == 8:
+                return {"timings": {"prompt_per_second": 1000.0}}
+            return {}
+
+    fake = FakeGateServer()
+    got = bench_server(fake, "m", samples=0, decode_tokens=1, keep_outputs=True)
+    check("gate collects token strings", got.gate_tokens == ["hello", " world"], str(got.gate_tokens))
+    check("gate collects token ids", got.gate_token_ids == [11, 12], str(got.gate_token_ids))
+    check("gate collects chosen logprobs", got.gate_logprobs == [-0.25, -0.5], str(got.gate_logprobs))
+    check("gate logprob status ok", got.gate_logprob_status == "ok", got.gate_logprob_status)
+    fake = FakeGateServer(unsupported=True)
+    got = bench_server(fake, "m", samples=0, decode_tokens=1, keep_outputs=True)
+    check("gate falls back without logprobs", got.gate_output == "hello world" and not got.error,
+          got.error)
+    check("gate fallback status", got.gate_logprob_status == "unavailable", got.gate_logprob_status)
+    check("gate retried without logprobs",
+          len(fake.gate_payloads) == 2 and fake.gate_payloads[0].get("logprobs") is True
+          and "logprobs" not in fake.gate_payloads[1], str(fake.gate_payloads))
+
+    # scenario memory: deterministic refusals are reusable, capacity failures are not, and an
+    # acceptance clears an older refusal because the same exact mutation evidently can serve.
+    with tempfile.TemporaryDirectory() as td:
+        mpath = os.path.join(td, "memory.jsonl")
+        mem = ExperimentMemory(mpath, "scenario-a", enabled=True)
+        lever = LEVER_LADDER[0]
+        mutation = {"spec-ngram": 3}
+        detail = {"reason": "serve-error",
+                  "error": "serve failed: unsupported kv_cache_dtype for this architecture"}
+        mem.append("verdict", mem.verdict_record(lever, mutation, False, detail,
+                                                 {"max-num-seqs": 1}, {"max-num-seqs": 1, **mutation}))
+        reread = ExperimentMemory(mpath, "scenario-a", enabled=True)
+        st = reread.lookup(lever.name, mutation, {"max-num-seqs": 1})
+        check("memory records exact mutation", st and st["total"] == 1, str(st))
+        check("memory treats deterministic refusal as hard", st and st["hard_refusal"], str(st))
+        st_other_base = reread.lookup(lever.name, mutation, {"max-num-seqs": 2})
+        check("memory refusal is base-config scoped",
+              st_other_base and not st_other_base["hard_refusal"], str(st_other_base))
+        cap_mutation = {"host-pool-mib": 32768}
+        cap_detail = {"reason": "serve-error", "error": "serve failed: out of memory"}
+        reread.append("verdict", reread.verdict_record(lever, cap_mutation, False, cap_detail,
+                                                       {"max-num-seqs": 1}, cap_mutation))
+        st = reread.lookup(lever.name, cap_mutation, {"max-num-seqs": 1})
+        check("memory does not hard-skip capacity failure", st and not st["hard_refusal"], str(st))
+        reread.append("verdict", reread.verdict_record(lever, mutation, True,
+                                                       {"gain_pct": 5.0}, {"max-num-seqs": 1},
+                                                       {"max-num-seqs": 1, **mutation}))
+        st = reread.lookup(lever.name, mutation, {"max-num-seqs": 1})
+        check("acceptance clears older refusal", st and not st["hard_refusal"], str(st))
+        other = ExperimentMemory(mpath, "scenario-b", enabled=True)
+        check("memory is scenario-scoped", other.lookup(lever.name, mutation) is None)
+
     if fails:
         print("SELFTEST FAILURES:")
         for f in fails:
@@ -1029,6 +1737,13 @@ def main():
     ap.add_argument("--levers", default=None,
                     help="comma-separated lever names to run (default: all applicable)")
     ap.add_argument("--workdir", default=None)
+    ap.add_argument("--memory-file", "--memory", dest="memory",
+                    default=os.path.join(os.path.expanduser("~/.cache/radiance"),
+                                         "hillclimb-memory.jsonl"),
+                    help="append-only scenario memory file (default: ~/.cache/radiance/hillclimb-memory.jsonl)")
+    ap.add_argument("--no-memory", action="store_true", help="do not read or write scenario memory")
+    ap.add_argument("--hash-model", action="store_true",
+                    help="hash the whole .rad into the scenario identity (slow on USB-backed models)")
     ap.add_argument("--skip-needle", action="store_true", help="skip the final long-context retrieval gate")
     ap.add_argument("--apply", action="store_true", help="patch the winner into fleet.yaml")
     ap.add_argument("--fleet-yaml", default=os.path.join(DEPLOY_DIR, "fleet.yaml"))
@@ -1070,6 +1785,24 @@ def main():
     if facts.n_expert > 1:
         print(f"  MoE: {facts.n_expert} experts, {facts.n_expert_used} active — "
               f"decode reads ~{active_weight_gb(facts):.1f} GB/token, not the full container")
+    print("  scenario identity: hashing runtime provenance"
+          + (" and the model container" if args.hash_model else " (model by immutable-stat identity)"))
+    scenario_key, scenario, runtime = make_scenario(args, facts)
+    exp_memory = ExperimentMemory(args.memory, scenario_key, enabled=not args.no_memory)
+    print(f"  scenario: {scenario_key[:16]}  memory: "
+          + (f"{len(exp_memory.records)} prior record(s) in {args.memory}"
+             if exp_memory.enabled else "disabled"))
+    scenario_artifact = {
+        "schema": "radiance-hillclimb-scenario-artifact/v1",
+        "created": datetime.now(timezone.utc).isoformat(),
+        "scenario_key": scenario_key,
+        "scenario": scenario,
+        "runtime": runtime,
+    }
+    scenario_path = os.path.join(workdir, "SCENARIO.json")
+    write_json_atomic(scenario_path, scenario_artifact)
+    scenario_sha = artifact_sha256(scenario_artifact)
+    ledger.log({"tag": "scenario", "path": scenario_path, "sha256": scenario_sha})
     speed = measure_storage_speed(args.model)
     print(f"  storage read: {speed:.0f} MiB/s"
           + ("  — SLOW: cold loads will dominate; consider the NVMe hot tier"
@@ -1164,6 +1897,7 @@ def main():
             rec = {"tag": tag, "config": cfg, "load_s": round(load_s, 1),
                    "decode_tps": 0.0, "prefill_tps": 0.0, "ttft_ms": 0,
                    "accept_rate": 0.0, "error": br.error[:600], "bench_wall_s": 0,
+                   "gate_output_sha256": None, "gate_logprob_status": br.gate_logprob_status,
                    "sigkill": srv.kill_reason}
             ledger.log(rec)
             print(f"    [{tag}] SERVE FAILURE — {br.error[:180]}")
@@ -1181,6 +1915,8 @@ def main():
                "decode_tps": br.decode_tps, "prefill_tps": br.prefill_tps,
                "ttft_ms": br.ttft_ms, "accept_rate": br.draft_accept_rate,
                "error": br.error, "bench_wall_s": round(br.wall_s, 1),
+               "gate_output_sha256": sha256_text(br.gate_output) if br.gate_output else None,
+               "gate_logprob_status": br.gate_logprob_status,
                "sigkill": srv.kill_reason}
         ledger.log(rec)
         print(f"    [{tag}] load {load_s:.0f}s, {br.summary()}"
@@ -1251,6 +1987,44 @@ def main():
         if best_bench.error:
             print(f"baseline measurement failed after repairs: {best_bench.error}")
             return 1
+
+        # The frozen reference for every later comparison: workload contract, exact scenario,
+        # baseline config, greedy output and chosen-token logprobs when the kernels expose them.
+        # Written before any lever runs, so an interrupted experiment still has its control.
+        baseline_reference = {
+            "schema": "radiance-hillclimb-baseline-reference/v1",
+            "created": datetime.now(timezone.utc).isoformat(),
+            "scenario_key": scenario_key,
+            "scenario_artifact": {"path": scenario_path, "sha256": scenario_sha},
+            "scenario": scenario,
+            "runtime": runtime,
+            "workload_contract": workload_contract(args),
+            "measurement_environment": {
+                "storage_read_mib_s": speed,
+                "gpu_vram_baseline_mib": vram_baseline,
+                "host_available_baseline_mib": host_baseline,
+                "host_headroom_mib": host_headroom,
+            },
+            "baseline_config": best_cfg,
+            "baseline_config_sha256": artifact_sha256(best_cfg),
+            "baseline_metrics": bench_metrics(best_bench),
+            "gate": gate_evidence(best_bench, include_output=True),
+        }
+        baseline_reference_path = os.path.join(workdir, "BASELINE_REFERENCE.json")
+        write_json_atomic(baseline_reference_path, baseline_reference)
+        baseline_reference_sha = artifact_sha256(baseline_reference)
+        ledger.log({"tag": "baseline-reference", "path": baseline_reference_path,
+                    "sha256": baseline_reference_sha})
+        print(f"  reference pack: {baseline_reference_path} ({baseline_reference_sha[:16]})")
+        baseline_bench = best_bench
+        exp_memory.append("baseline", {
+            "model_name": model_name,
+            "baseline_config": best_cfg,
+            "baseline_config_sha256": artifact_sha256(best_cfg),
+            "baseline_metrics": bench_metrics(best_bench),
+            "reference_sha256": baseline_reference_sha,
+        })
+
         if args.baseline_only:
             print(f"\nbaseline: {best_bench.summary()}")
             print("(--baseline-only: stopping here)")
@@ -1258,6 +2032,7 @@ def main():
 
         experiments = 0
         accepted_qualities = []
+        accepted_levers = []
         baseline_gate_output = best_bench.gate_output
         lever_filter = set(args.levers.split(",")) if args.levers else None
         for lever in LEVER_LADDER:
@@ -1280,6 +2055,19 @@ def main():
                 cand_cfg.update(mutation)
                 print(f"\n[lever: {lever.name}] trying {label}  ({lever.quality})")
                 print(f"  rationale: {lever.note}")
+                mem_stats = exp_memory.lookup(lever.name, mutation, best_cfg)
+                if mem_stats and mem_stats.get("hard_refusal"):
+                    print(f"  memory: exact mutation was {mem_stats['refusal_class']} by this "
+                          "engine/model in this base configuration — skipping the three load cycles")
+                    ledger.plan(f"- {lever.name}/{label}: SKIPPED (memory: deterministic "
+                                f"{mem_stats['refusal_class']} refusal)")
+                    ledger.log({"tag": f"{lever.name}-memory-skip", "mutation": label,
+                                "mutation_key": mutation_key(mutation),
+                                "refusal_class": mem_stats["refusal_class"]})
+                    continue
+                if mem_stats:
+                    print(f"  memory: {memory_note(mem_stats)} — retesting because config "
+                          "interactions are not reusable evidence")
                 ctl_b = measure(best_cfg, f"{lever.name}-ctl-a")
                 cand = measure(cand_cfg, f"{lever.name}-cand")
                 ctl_a = measure(best_cfg, f"{lever.name}-ctl-b")
@@ -1287,19 +2075,33 @@ def main():
                 if cand.error:
                     print(f"  candidate failed to serve: {cand.error} — rejected")
                     ledger.plan(f"- {lever.name}/{label}: REJECTED (serve error: {cand.error})")
+                    detail = {"reason": "serve-error", "error": cand.error[:600], "mutation": label}
                     ledger.log({"tag": f"{lever.name}-verdict", "accepted": False,
-                                "detail": {"reason": "serve-error", "error": cand.error[:200],
-                                           "mutation": label}})
+                                "detail": detail})
+                    exp_memory.append("verdict", exp_memory.verdict_record(
+                        lever, mutation, False, detail, best_cfg, cand_cfg))
                     continue
                 ok, why, detail = verdict(ctl_b, cand, ctl_a, lever.target)
                 print(f"  verdict: {'ACCEPTED' if ok else 'rejected'} — {why}")
+                fidelity_step = compare_gate_fidelity(ctl_b, cand)
+                if fidelity_step.get("logprob_status") == "ok":
+                    print(f"  fidelity vs control: output "
+                          f"{'identical' if fidelity_step['output_identical'] else 'diverged'}, "
+                          f"max |Δlogprob| before divergence "
+                          f"{fidelity_step['max_abs_logprob_delta_before_divergence']:.4g}")
                 ledger.plan(f"- {lever.name}/{label}: {'ACCEPTED' if ok else 'rejected'} — {why}")
                 detail["mutation"] = label
+                detail["gate_fidelity_vs_control"] = fidelity_step
                 ledger.log({"tag": f"{lever.name}-verdict", "accepted": ok, "detail": detail})
+                exp_memory.append("verdict", exp_memory.verdict_record(
+                    lever, mutation, ok, detail, best_cfg, cand_cfg))
                 if ok:
                     best_cfg = cand_cfg
                     best_bench = cand
                     accepted_qualities.append(lever.quality)
+                    accepted_levers.append({"name": lever.name, "label": label,
+                                            "quality": lever.quality,
+                                            "gain_pct": detail.get("gain_pct")})
     finally:
         watchdog.stop()
 
@@ -1322,6 +2124,14 @@ def main():
     # greedy equivalence: if every accepted lever is lossless, the winner's fixed-prompt
     # output must be byte-identical to the baseline's. Divergence means a lever lied
     # about being lossless — a finding, not a disaster: it is reported, not hidden.
+    fidelity = compare_gate_fidelity(baseline_bench, best_bench)
+    if fidelity.get("logprob_status") == "ok":
+        print(f"  fidelity evidence: {fidelity['compared_token_positions']} comparable token "
+              f"positions before divergence, mean |Δlogprob| "
+              f"{fidelity['mean_abs_logprob_delta_before_divergence']:.4g}, max "
+              f"{fidelity['max_abs_logprob_delta_before_divergence']:.4g}")
+    else:
+        print("  fidelity evidence: token logprobs unavailable — text witness only")
     if accepted_qualities and all(q == "lossless" for q in accepted_qualities):
         if baseline_gate_output and best_bench.gate_output:
             identical = baseline_gate_output == best_bench.gate_output
@@ -1338,6 +2148,7 @@ def main():
 
     # needle probe: the winner must retrieve a fact buried at ~50% of a long document.
     # One fresh server, one big prefill — the cost is paid once, at the end.
+    needle_result = {"status": "not-run"}
     if not args.skip_needle and not degenerate:
         needle = "XRAY-7139-TANGLE"
         probe_tokens = min(16384, int(best_cfg.get("max-model-len", args.target_ctx)) // 2)
@@ -1368,6 +2179,8 @@ def main():
             msg = r["choices"][0]["message"]
             answer = (msg.get("content") or "") + " " + (msg.get("reasoning_content") or "")
             hit = needle in answer
+            needle_result = {"status": "pass" if hit else "fail",
+                             "probe_tokens": probe_tokens, "answer": answer[:200]}
             print(f" {'pass' if hit else 'FAIL'} — retrieval {'found' if hit else 'missed'}")
             ledger.plan(f"- needle at ~{probe_tokens} tokens: {'pass' if hit else 'FAIL'}")
             ledger.log({"tag": "needle-gate", "probe_tokens": probe_tokens, "hit": hit,
@@ -1375,12 +2188,50 @@ def main():
             if not hit:
                 print(f"    model answered: {answer[:120]!r}")
         except Exception as e:
+            needle_result = {"status": "unverified", "error": str(e)[:200]}
             print(f" error ({e}) — unverified, not failed")
             ledger.plan(f"- needle: unverified ({e})")
         finally:
             srv.stop()
     elif args.skip_needle:
+        needle_result = {"status": "skipped"}
         ledger.plan("- needle: skipped by flag")
+    elif degenerate:
+        needle_result = {"status": "not-run", "reason": "coherence gate failed"}
+
+    # The winner's half of the reference pair. The baseline pack is immutable; this artifact
+    # names its hash rather than rewriting it, and records how far the winner's greedy output
+    # and raw chosen-token logprobs moved before the first token divergence.
+    winner_pack = {
+        "schema": "radiance-hillclimb-winner-fidelity/v1",
+        "created": datetime.now(timezone.utc).isoformat(),
+        "scenario_key": scenario_key,
+        "baseline_reference": {"path": baseline_reference_path, "sha256": baseline_reference_sha},
+        "baseline_config_sha256": baseline_reference["baseline_config_sha256"],
+        "winner_config": best_cfg,
+        "winner_config_sha256": artifact_sha256(best_cfg),
+        "winner_metrics": bench_metrics(best_bench),
+        "winner_gate": gate_evidence(best_bench, include_output=True),
+        "fidelity_vs_baseline": fidelity,
+        "accepted_levers": accepted_levers,
+        "baseline_repairs": repairs,
+        "coherence_degenerate": degenerate,
+        "needle": needle_result,
+    }
+    winner_pack_path = os.path.join(workdir, "WINNER_FIDELITY.json")
+    write_json_atomic(winner_pack_path, winner_pack)
+    winner_pack_sha = artifact_sha256(winner_pack)
+    ledger.log({"tag": "winner-fidelity", "path": winner_pack_path, "sha256": winner_pack_sha})
+    exp_memory.append("final", {
+        "model_name": model_name,
+        "winner_config": best_cfg,
+        "winner_config_sha256": artifact_sha256(best_cfg),
+        "winner_metrics": bench_metrics(best_bench),
+        "accepted_levers": accepted_levers,
+        "fidelity_vs_baseline": fidelity,
+        "baseline_reference_sha256": baseline_reference_sha,
+        "winner_pack_sha256": winner_pack_sha,
+    })
 
     # ---- report
     print("\n" + "=" * 60)
@@ -1390,8 +2241,10 @@ def main():
           f"({best_bench.decode_tps / ceil_nospec:.1f}x the no-speculation ceiling of {ceil_nospec:.0f} tok/s)"
           + (f", draft acceptance rate {best_bench.draft_accept_rate:.2f}" if best_bench.draft_accept_rate else ""))
     print(f"  final config: {json.dumps(best_cfg)}")
+    print(f"  fidelity pack: {winner_pack_path} ({winner_pack_sha[:16]})")
     print(f"  ledger: {workdir}")
-    print("  not verified: long-context needle retrieval, concurrent-load soak")
+    print(needle_report_line(needle_result))
+    print("  not verified: concurrent-load soak")
     if args.apply:
         perf = {k: v for k, v in best_cfg.items() if k in PERF_KEYS}
         backup = patch_fleet_yaml(args.fleet_yaml, model_name, perf)

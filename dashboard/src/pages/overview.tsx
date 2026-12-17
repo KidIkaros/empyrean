@@ -4,6 +4,7 @@ import { Chart, Legend, type Line } from "@/components/chart"
 import { Empty, Kpi, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_CODE, stateOf, type Part } from "@/components/bits"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { ModelActions } from "@/components/model-actions"
 import type { Fleet, FleetModel } from "@/lib/api"
 import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
 import { fleet as fleetScope, useScope, type Series } from "@/lib/store"
@@ -49,10 +50,10 @@ export function Overview() {
   // the copies of parked ones. A server that does not say counts the copies alone.
   const copies = f.models.reduce((a, m) => a + (m.host_bytes ?? 0), 0)
   const hostBytes = f.host?.held_bytes ?? copies
-  // LoRA children are rows too, and a child's in-flight is part of its parent's: counting both
-  // twice would make one request look like two active ones. The KPI counts the work, in parents.
-  const flight = f.models.filter((m) => !m.parent).reduce((a, m) => a + (m.in_flight ?? 0), 0)
-  const waiting = f.models.filter((m) => !m.parent).reduce((a, m) => a + (m.waiting ?? 0), 0)
+  // Front counts every adapter lease in its parent's in-flight total as well as on the child
+  // row, and a child's waiting count only mirrors the parent's queue. Count the parents once.
+  const flight = live.models.filter((m) => m.adapter !== true).reduce((a, m) => a + (m.in_flight ?? 0), 0)
+  const waiting = live.models.filter((m) => m.adapter !== true).reduce((a, m) => a + (m.waiting ?? 0), 0)
   const returns = f.models.reduce((a, m) => a + (m.restores ?? 0), 0)
   const power = f.cards.reduce((a, c) => a + (fin(c.power_w) ? c.power_w : 0), 0)
   const [cv, cu] = bytesParts(onCards)
@@ -76,7 +77,7 @@ export function Overview() {
       </div>
 
       <div className="grid gap-3 xl:grid-cols-2">
-        {f.cards.map((c) => <CardPanel key={c.card} fleet={f} card={c.card} hueOf={hueOf} data={scope.series} version={scope.version} range={range} />)}
+        {f.cards.map((c) => <CardPanel key={c.card} fleet={f} card={c.card} hueOf={hueOf} data={scope.series} version={scope.version} range={range} className={f.cards.length === 1 ? "xl:col-span-2" : undefined} />)}
       </div>
 
       <Panel title="State over time" description="Each model's state across the time range">
@@ -97,7 +98,8 @@ export function Overview() {
               <TableHead className="text-right">Active</TableHead>
               <TableHead className="text-right">Loads</TableHead>
               <TableHead className="text-right">Parks</TableHead>
-              <TableHead className="pr-4 text-right">Last load</TableHead>
+              <TableHead className="text-right">Last load</TableHead>
+              <TableHead className="pr-4">Operate</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -144,7 +146,8 @@ export function Overview() {
                 <TableCell className="num text-right">{m.in_flight ? fNum(m.in_flight) : "–"}{m.waiting ? ` +${m.waiting}` : ""}</TableCell>
                 <TableCell className="num text-right">{fNum(m.loads)}</TableCell>
                 <TableCell className="num text-right">{fNum(m.parks)}</TableCell>
-                <TableCell className="num pr-4 text-right">{fin(m.load_seconds as number) ? fDur(m.load_seconds as number) : "–"}</TableCell>
+                <TableCell className="num text-right">{fin(m.load_seconds as number) ? fDur(m.load_seconds as number) : "–"}</TableCell>
+                <TableCell className="pr-4"><ModelActions model={m} /></TableCell>
               </TableRow>
             ))}
           </TableBody>
@@ -154,7 +157,7 @@ export function Overview() {
   )
 }
 
-function CardPanel({ fleet: f, card, hueOf, data, version, range }: { fleet: Fleet; card: number; hueOf: Map<string, string>; data: Series; version: number; range: number }) {
+function CardPanel({ fleet: f, card, hueOf, data, version, range, className }: { fleet: Fleet; card: number; hueOf: Map<string, string>; data: Series; version: number; range: number; className?: string }) {
   const c = f.cards.find((x) => x.card === card)!
   const parts: Part[] = f.models.map((m) => ({ key: m.id, label: m.id, value: onCard(m, card), color: hueOf.get(m.id)!, text: fBytes(onCard(m, card)) }))
   const used = (c.vram_bytes ?? 0) - (c.free_bytes ?? 0)
@@ -167,12 +170,12 @@ function CardPanel({ fleet: f, card, hueOf, data, version, range }: { fleet: Fle
   if (rest > 64 << 20) parts.push({ key: "~other", label: "Model buffers and driver", value: rest, color: "var(--muted-foreground)", text: fBytes(rest) })
   const lines: Line[] = f.models.map((m, i) => ({ key: `c${card}:${m.id}`, label: m.id, color: i + 1 }))
   return (
-    <Panel title={<span className="flex items-baseline gap-2">Accelerator {card}<span className="text-xs font-normal text-muted-foreground">{c.name}</span></span>}
-      action={<span className="num text-xs text-muted-foreground">{fBytes(c.free_bytes)} free of {fBytes(c.vram_bytes)}</span>}>
+    <Panel title={<span className="flex min-w-0 items-baseline gap-2"><span className="whitespace-nowrap">Accelerator {card}</span><span className="truncate text-xs font-normal text-muted-foreground">{c.name}</span></span>}
+      action={<span className="num text-xs text-muted-foreground">{fBytes(c.free_bytes)} free of {fBytes(c.vram_bytes)}</span>} className={className}>
       <div className="flex flex-col gap-3">
         <PartBar parts={parts} total={c.vram_bytes} className="h-3" />
         <PartLegend parts={parts} className="content-start xl:min-h-10" />
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <Gauge label="Busy" value={fin(c.busy) ? Math.round(c.busy * 100) + "%" : "–"} data={data} k={`busy${card}`} max={1} />
           <Gauge label="Power" value={fin(c.power_w) ? Math.round(c.power_w) + " W" : "–"} data={data} k={`power${card}`} />
           <Gauge label="Temperature" value={fin(c.temp_c) ? Math.round(c.temp_c) + " °C" : "–"} data={data} k={`temp${card}`} />

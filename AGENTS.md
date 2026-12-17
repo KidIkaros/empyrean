@@ -2,11 +2,19 @@
 
 ## Verify
 
-- Engine test suite: `cd build && ctest` (177/177 as of the phase-2 work) — or the project's
-  documented test runner if one exists; check before assuming.
+- Engine test suite: `ctest --preset fast` for the inner loop, `ctest --preset host` for
+  CPU/host coverage. Do NOT run bare `ctest`/`ctest --preset full` on this box while it is
+  in use: the full tier includes GPU-torture tests, and gfx1200 queue-lifecycle resets are
+  a known session killer here.
 - `rad-autotune` behavior is NOT covered by the engine suite — test it manually against a
   scratch copy of fleet.yaml (`--apply` writes in place!). Merge mode is the default;
   `--force` restores full replacement.
+- Dashboard dependency updates: use npm's release-age gate (`npm install --min-release-age 7`)
+  so security updates do not pull hours-old transitive tarballs. Afterward verify `npm audit`,
+  `npm run lint`, and `npm run embed` in `dashboard/`; `embed` rewrites the committed header but
+  does NOT re-record its outer hash. If the header bytes change, run
+  `tests/artifact_sums.sh "$PWD" --record core/server/dashboard_page.h` from the repo root, then
+  `ctest -R '^(dashboard_page|artifact_sums|dashboard_test)$'` in `build/`.
 - Validate config changes with the real engine: `radiance --check --config <yaml>` plus a
   live fleet start when memory behavior changes. The server's own startup log prints the
   real memory budget table — calibrate estimators against it, never against assumptions.
@@ -183,8 +191,11 @@ truncated-at-ceiling reply (finish "length") must never put partial
 arguments on the wire, or any client persisting them bricks its own
 conversation at the next request ("arguments is not JSON"). Tests that
 assert progressive argument granularity are wrong by design now.
-The Anthropic stream (oai_anthropic.cpp input_json_delta) still leaks
-this way — same-class fix deferred (no client in this stack uses it).
+The Anthropic stream now follows the same rule: its tool_use block
+opens only when the call closes and carries the whole arguments object
+in one input_json_delta. The Responses stream keeps its own contract:
+progressive function_call_arguments.delta events, with a truncated call
+marked as an incomplete item in the terminal response.
 
 ## Ceiling behavior verified live (2026-12-16)
 
@@ -193,6 +204,27 @@ this way — same-class fix deferred (no client in this stack uses it).
   code "context_length_exceeded" (the string hermes's classifier maps to
   compress-not-failover) — the seam is deliberate, keep it.
 - finish=length mid-tool-call no longer emits the partial call (see above).
+
+## Memory subsystem — LIVE IN PRODUCTION (verified end-to-end 2026-12-17)
+
+- fleet.yaml carries `memory-url: "http://127.0.0.1:18100"` in the server block; the sidecar
+  runs as systemd user service `rad-memory.service` (scripts/rad-memory serve) against the
+  durable USB store at /mnt/usb-*/radiance-memory/memory.sqlite. Verified: fact planted in
+  one conversation recalled verbatim in a fresh conversation (codeword test), foreign
+  namespaces answer UNKNOWN (isolation holds).
+- Integration bug found by live verification, fixed: the engine's status probe used
+  loopback_post_json against the sidecar's GET-only endpoint — in-process tests never covered
+  the probe, only augment/archive. loopback_get exists now; the probe contract is pinned by
+  memory_test.cpp::memory_status_probe_is_a_get (run via rad_suite_server, ctest -R memory).
+- pid-identity checks must strip the " (deleted)" readlink suffix: rebuilding the engine
+  binary while the fleet runs makes the running server read as "radiance (deleted)", an
+  exact-match check hides it, and a second server duplicated port 8098 in production. Fixed
+  in rx9060xt-serve.sh is_alive and radtui isPidAlive, regression-tested in radtui.
+- qwen38 probes: reasoning tokens consume max_tokens — a 30-token probe with reasoning on
+  returns EMPTY content. For short programmatic probes always pass reasoning_effort: none.
+- the memory store is a sqlite file — verification/test pollution is cleaned with
+  `rad-memory forget <namespace> --yes`; check `SELECT namespace, content FROM entries`
+  before assuming any entry is real user data.
 
 ## Nanbeige DFlash2 — SHELVED 2026-12-16 (branch `nanbeige-df2-wip`, commit d4099f50)
 
@@ -218,3 +250,37 @@ offline reference (reference hidden states at /tmp/ref_inputs.npy volatile — r
 Authoritative implementation semantics: sglang python/sglang/srt/models/dflash.py — notably
 "DFlash uses hidden states AFTER each selected target layer (HF-style)" which confirmed the
 tap convention, and "the draft has no head of its own" (the copy is a conversion artifact).
+
+## rad-hillclimb scenario memory and fidelity packs (added 2026-12-16)
+
+- Measurement runs write `SCENARIO.json` immediately and `BASELINE_REFERENCE.json` once a
+  servable baseline exists; full hillclimbs add `WINNER_FIDELITY.json`. Writes are atomic
+  tmp+fsync+replace. Do not edit them post hoc — they are evidence artifacts, not reports.
+- Scenario memory lives in `~/.cache/radiance/hillclimb-memory.jsonl` by default
+  (`--memory-file`, `--no-memory` to disable). It is scoped to machine + model identity +
+  content-hashed runtime + exact workload. Runtime hashing covers the radiance binary,
+  plugins, `.rkb` bundles, tune caches, and the hillclimb script itself; expect roughly a
+  second of preflight hashing on NVMe.
+- Memory never skips merely because a mutation was slow. The only automatic skip is a
+  deterministic engine refusal for the exact mutation in the same exact base config.
+  Capacity/OOM-looking failures are deliberately never hard negative memory.
+- Gate logprob deltas are diagnostic fidelity evidence only, not a numeric tolerance gate:
+  mathematically lossless reduction reordering can move low bits. Token-id equality and
+  byte equality remain the hard witnesses.
+
+## Dashboard operator GUI (added 2026-12-17)
+
+- The dashboard is now a control surface, not just observability: load/park/unload/pin/unpin
+  run through POST /admin/models/:name/:action from the overview table and the model page header
+  (components/model-actions.tsx is the single implementation — keep both surfaces on it).
+- After ANY dashboard rebuild, BOTH artifacts must be re-recorded in the same commit or ctest fails:
+  `npm run embed` (writes core/server/dashboard_page.h) then
+  `tests/artifact_sums.sh . --record core/server/dashboard_page.h` (tests/ARTIFACTS).
+  `dashboard_page` checks source-vs-header drift; `artifact_sums` hashes the header itself.
+- Write-action safety rules are deliberate: load/pin/unpin no confirm; park/unload always confirm
+  with in-flight counts; unload disabled while pinned (server would 409); everything disabled
+  while the model is transitional or a local action is in flight; actions hidden entirely when
+  the fleet scope is refused (keyless remote view is read-only by engine rule).
+- Engine already enforces the browser-write security posture: mutating admin routes are
+  loopback-or-key always, foreign-Origin is refused on every route even keyless-remote —
+  do not weaken either leg for convenience.

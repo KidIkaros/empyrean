@@ -3,10 +3,13 @@
  * A streaming client assembles the reply a buffered client receives. OpenAI's chunks, Anthropic's
  * content blocks and the Responses API's output items are three state machines over one shared
  * reader (ReplyStream), and the server holds back bytes that may still turn out to be a stop
- * string or half a character. Each stream here runs with the scheduler in manual mode
- * (server_fakes.h): the test hands the reply over in pieces, one drain per piece, so it decides
- * every boundary a drain ends on. Each reply is cut in two at every byte and also sent one byte at
- * a time, and the assembly must equal the buffered body built by the same server.
+ * string or half a character. Tool calls are the one deliberate wire-shape rule: chat and
+ * Anthropic streams emit a call whole when it closes, never progressive argument fragments, so a
+ * truncated reply cannot put partial arguments on the wire. Each stream here runs with the
+ * scheduler in manual mode (server_fakes.h): the test hands the reply over in pieces, one drain
+ * per piece, so it decides every boundary a drain ends on. Each reply is cut in two at every byte
+ * and also sent one byte at a time, and the assembly must equal the buffered body built by the
+ * same server apart from a call that never became runnable.
  */
 #include "server_fakes.h"
 #include "work_counter.h"
@@ -337,10 +340,11 @@ int64_t cap_for(const Reply& r) { return r.fin == Finish::Length ? (int64_t)r.te
 /* ================================================================== OpenAI's chat stream */
 
 /* The chat stream assembles to the buffered message at every drain boundary: reasoning, content,
- * each call's name and arguments, and the finish reason. A reply ending inside a call is the one
- * difference the API has: its call's deltas went out before the reply ended, so the stream shows
- * them under tool_calls and the buffered body as text; both finish "stop", which is what tells a
- * client not to run it. */
+ * each closed call's name and arguments, and the finish reason. A reply ending inside a call is
+ * the one difference the API has: the unfinished call never goes on the wire, while the buffered
+ * body restores its bytes as text; both finish "stop", which is what tells a client not to run
+ * it. Closed calls still assemble exactly, but they crossed the stream whole rather than in
+ * progressive argument fragments. */
 TEST(the_chat_stream_assembles_to_the_buffered_message_at_every_boundary) {
     Fixture f;
     f.tmpl.real_parser = qwen_reply_parser(bash_tools());
@@ -362,11 +366,9 @@ TEST(the_chat_stream_assembles_to_the_buffered_message_at_every_boundary) {
             ChatReply got = chat_stream(stream_pieces(
                 f, "/v1/chat/completions", body + ",\"stream\":true}", rp.text, cuts, rp.fin));
             if (rp.open_call) {
-                /* The open call went out named, with arguments that are no whole JSON value. */
-                const bool open = !got.calls.empty() && got.calls.back().first == "bash" &&
-                                  !json::accept(got.calls.back().second);
-                CHECK(open);
-                if (open) got.calls.pop_back();
+                /* The closed call is present; the open one never went out, partially or whole. */
+                REQUIRE(got.calls.size() <= 1);
+                if (!got.calls.empty()) CHECK(json::accept(got.calls.back().second));
             }
             if (got == want) continue;
             CHECK(got == want);
@@ -382,8 +384,9 @@ TEST(the_chat_stream_assembles_to_the_buffered_message_at_every_boundary) {
 
 /* Anthropic's stream folds into the buffered message's blocks (thinking, text, tool_use with its
  * input), stop_reason and stop_sequence, at every drain boundary. A reply ending inside a call
- * leaves a tool_use block whose input does not parse where the buffered body has text; both say
- * end_turn, so neither asks the client to run a tool. */
+ * opens no tool_use block where the buffered body has the call's bytes as text; both say
+ * end_turn, so neither asks the client to run a tool. A closed tool_use block opens only when the
+ * call closes and carries its whole input in one delta. */
 TEST(the_messages_stream_assembles_to_the_buffered_message_at_every_boundary) {
     Fixture f;
     f.tmpl.real_parser = qwen_reply_parser(bash_tools());
@@ -412,12 +415,9 @@ TEST(the_messages_stream_assembles_to_the_buffered_message_at_every_boundary) {
             AnthropicReply got = anthropic_stream(stream_pieces(
                 f, "/v1/messages", body + ",\"stream\":true}", rp.text, cuts, rp.fin));
             if (rp.open_call) {
-                /* The open call's block went out, named, with input that does not parse. */
-                const bool open = !got.blocks.empty() && got.blocks.back().type == "tool_use" &&
-                                  got.blocks.back().name == "bash" &&
-                                  !json::accept(got.blocks.back().text);
-                CHECK(open);
-                if (open) got.blocks.pop_back();
+                /* Every tool block that went out is runnable; the open one never went out. */
+                for (const Block& b : got.blocks)
+                    if (b.type == "tool_use") CHECK(json::accept(b.text));
             }
             const bool same = got.blocks == want.blocks && got.stop_reason == want.stop_reason &&
                               got.stop_sequence == want.stop_sequence;

@@ -1862,9 +1862,11 @@ TEST(a_tool_name_holding_the_format_delimiter_is_refused_at_admission) {
 
 /* ================================================================== the wire
  *
- * What a streaming client assembles from the SSE chunks (content, reasoning, each call's id, name
- * and arguments) equals the buffered answer, for every reply cut a byte at a time. Delta chunks
- * are written directly rather than through a JSON tree, and must match the DOM writer's bytes. */
+ * What a streaming client assembles from the SSE chunks (content, reasoning, each runnable
+ * call's id, name and arguments) equals the buffered answer, for every reply cut a byte at a
+ * time. The server emits a call whole when it closes; one that does not close with a name and
+ * complete JSON never goes on the wire. Delta chunks are written directly rather than through a
+ * JSON tree, and must match the DOM writer's bytes. */
 TEST(what_a_streaming_client_assembles_is_the_buffered_answer) {
     for (const Model& m : models()) {
         Bench* b = bench(m, ChatRequest{});
@@ -1921,15 +1923,25 @@ TEST(what_a_streaming_client_assembles_is_the_buffered_answer) {
             CHECK_EQ(content, want.content);
             CHECK_EQ(reasoning, want.reasoning);
             CHECK_EQ(p.content, want.content);
-            REQUIRE_EQ(names.size(), want.calls.size());
-            for (size_t k = 0; k < std::min(names.size(), want.calls.size()); ++k) {
-                CHECK_EQ(names[k], want.calls[k].name);
-                CHECK_EQ(args[k], want.calls[k].arguments);
-                CHECK_EQ(p.tool_calls[k].id, ids[k]);
+            /* The wire carries only the calls a client may run: closed, named and complete JSON.
+             * The one-shot parse still describes malformed or unfinished calls so the buffered
+             * path can recover their bytes as text. */
+            std::vector<size_t> runnable;
+            for (size_t i = 0; i < want.calls.size(); ++i) {
+                const ReplyCall& c = want.calls[i];
+                if (c.closed && !c.name.empty() && server::json_complete(c.arguments))
+                    runnable.push_back(i);
             }
-            /* A call is reported only when it closed and its arguments parse. */
-            bool complete = !want.calls.empty() && want.calls.back().closed;
-            for (const ReplyCall& c : want.calls) complete = complete && server::json_complete(c.arguments);
+            REQUIRE_EQ(names.size(), runnable.size());
+            REQUIRE(p.tool_calls.size() == want.calls.size());
+            for (size_t k = 0; k < std::min(names.size(), runnable.size()); ++k) {
+                const size_t wi = runnable[k];
+                CHECK_EQ(names[k], want.calls[wi].name);
+                CHECK_EQ(args[k], want.calls[wi].arguments);
+                CHECK_EQ(p.tool_calls[wi].id, ids[k]);
+            }
+            /* The finish says tool_calls only when every call is runnable. */
+            bool complete = !want.calls.empty() && runnable.size() == want.calls.size();
             CHECK_EQ(finish, std::string(complete ? "tool_calls" : "stop"));
         }
     }

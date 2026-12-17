@@ -1,5 +1,6 @@
 // One model: what it is and how it is doing, in four views.
 import { Empty, StateBadge } from "@/components/bits"
+import { ModelActions } from "@/components/model-actions"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { FleetModel } from "@/lib/api"
 import { fBytes, fDur } from "@/lib/format"
@@ -20,7 +21,7 @@ function kindOf(c: Record<string, unknown> | undefined): [Kind, string] {
 const DOES: [string, string][] = [["chat", "Chat"], ["tools", "Tools"], ["reasoning", "Reasoning"], ["image", "Reads images"], ["video", "Reads video"], ["audio", "Reads audio"], ["embedding", "Embeddings"],
   ["image_generation", "Makes images"], ["image_edit", "Edits images"], ["audio_generation", "Makes audio"], ["video_generation", "Makes video"], ["shape_generation", "Makes meshes"]]
 
-export function ModelPage({ id, tab, model }: { id: string; tab: Tab; model: FleetModel | undefined }) {
+export function ModelPage({ id, tab, model, readonly = false }: { id: string; tab: Tab; model: FleetModel | undefined; readonly?: boolean }) {
   const scope = useScope(modelScope(id))
   const [kind, noun] = kindOf(model?.capabilities)
   const tabs: [Tab, string][] = kind === "chat" ? [["performance", "Performance"], ["requests", "Requests"], ["sessions", "Sessions"], ["details", "Details"]] : [["performance", "Performance"], ["details", "Details"]]
@@ -35,6 +36,7 @@ export function ModelPage({ id, tab, model }: { id: string; tab: Tab; model: Fle
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <h1 className="text-xl font-semibold tracking-tight">{id}</h1>
           <StateBadge state={model?.state} doing={model?.doing} />
+          {model && !readonly && <ModelActions model={model} />}
           <span className="text-sm text-muted-foreground">
             {[model?.file, where, model?.state === "resident" && model.vram_bytes_per_card ? fBytes(model.vram_bytes_per_card) + " per accelerator" : null, s?.uptime_s ? "up " + fDur(s.uptime_s) : null].filter(Boolean).join(" · ")}
           </span>
