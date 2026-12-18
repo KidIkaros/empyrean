@@ -330,7 +330,10 @@ function isPidAlive(pid: number): boolean {
     /* a binary rebuilt underneath a running server reads as "radiance (deleted)" — still
      * radiance; an exact match here once hid a live server and duplicated the port */
     const exe = readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, "")
-    return basename(exe) === "radiance"
+    /* "empyrean" alongside "radiance": the fork's rebrand renames the engine binary, and a
+     * server started from a build either side of that rename is equally the serving fleet. */
+    const base = basename(exe)
+    return base === "radiance" || base === "empyrean"
   } catch {
     return false
   }

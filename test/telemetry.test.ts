@@ -323,6 +323,29 @@ test("a radiance binary deleted underneath a running server still counts as a se
   }
 })
 
+test("an empyrean-named binary equally counts as the serving fleet", async () => {
+  /* the fork's rebrand renames the engine binary radiance -> empyrean; a server started from
+   * a build either side of the rename must read as the fleet, or the TUI hides a live server
+   * and duplicates the port — the same incident class as the deleted-exe case above. */
+  const { copyFileSync, unlinkSync, mkdtempSync, writeFileSync: wf } = await import("node:fs")
+  const { spawn } = await import("node:child_process")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "radtui-empyrean-exe-"))
+  const fakeBin = join(dir, "empyrean")
+  copyFileSync("/bin/sleep", fakeBin)
+  const child = spawn(fakeBin, ["30"], { stdio: "ignore" })
+  try {
+    await new Promise((r) => setTimeout(r, 150))
+    wf(PATHS.pidFile, String(child.pid))
+    const tel = await pollTelemetry(1, "", "vallum-demo", "radiance", { includeApi: false })
+    assert.equal(tel.serverRunning, true, "an empyrean binary is the serving fleet")
+    assert.equal(tel.serverPid, child.pid)
+  } finally {
+    child.kill()
+  }
+})
+
 test("parseMemoryStatus carries the compactor failure ring — the silent degradation mode", () => {
   const healthy = parseMemoryStatus({
     configured: true, reachable: true, entries: 21, messages: 40, summaries: 4,
