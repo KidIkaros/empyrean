@@ -163,35 +163,33 @@ export class ActionRegistry<C> {
     return Boolean(action && (!action.when || action.when(ctx)))
   }
 
-  /** Id of the danger action currently awaiting its second activation, if any. */
-  pendingActionId(now = Date.now()): string | null {
+  /** The armed confirm if it is still live at `now` — clears and reports null once expired.
+   * The one expiry gate every pending-* reader shares, so the timeout rule lives in one place. */
+  private livePending(now: number): { actionId: string; armedAt: number; expiresAt: number } | null {
     if (!this.pending) return null
     if (now > this.pending.expiresAt) {
       this.pending = null
       return null
     }
-    return this.pending.actionId
+    return this.pending
+  }
+
+  /** Id of the danger action currently awaiting its second activation, if any. */
+  pendingActionId(now = Date.now()): string | null {
+    return this.livePending(now)?.actionId ?? null
   }
 
   /** When the current confirm was armed — mouse confirm clicks use this to ignore
    * the second half of an accidental double-click that both armed and confirmed. */
   pendingArmedAt(now = Date.now()): number | null {
-    if (!this.pending) return null
-    if (now > this.pending.expiresAt) {
-      this.pending = null
-      return null
-    }
-    return this.pending.armedAt
+    return this.livePending(now)?.armedAt ?? null
   }
 
   /** Confirm prompt currently armed, if any (for rendering a persistent indicator). */
   pendingConfirm(ctx: C, now = Date.now()): string | null {
-    if (!this.pending) return null
-    if (now > this.pending.expiresAt) {
-      this.pending = null
-      return null
-    }
-    const action = this.actions.find((a) => a.id === this.pending!.actionId)
+    const pending = this.livePending(now)
+    if (!pending) return null
+    const action = this.actions.find((a) => a.id === pending.actionId)
     return action?.danger ? this.resolve(action.danger.confirm, ctx) : null
   }
 

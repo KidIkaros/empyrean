@@ -177,3 +177,25 @@ test("runAction preserves danger two-step semantics for mouse activation", () =>
   assert.deepEqual(ctx.log, ["stop"])
   assert.equal(reg.pendingActionId(), null)
 })
+
+test("pendingConfirm resolves the armed action's own confirm text", () => {
+  /* Mutation-test gap: inverting the find predicate (=== to !==) survived the suite — the
+   * wrong action's danger (or none) would resolve, and nothing pinned the correct one. The
+   * armed action is deliberately not the first registered, so a wrong-action resolution
+   * reads as null here rather than as a coincidental match. */
+  const reg = mkRegistry()
+  const ctx: Ctx = { running: true, log: [] }
+  const armed = reg.dispatch(key({ text: "x" }), "models", ctx)
+  assert.equal(armed.confirmPrompt, "press x again to stop the server")
+  assert.equal(reg.pendingConfirm(ctx), "press x again to stop the server")
+})
+
+test("pending-* accessors read null with nothing armed", () => {
+  /* Pins the null paths: replacing ?. with . survives only while no test reads these
+   * accessors unarmed — the throw that mutant causes never happens. */
+  const reg = mkRegistry()
+  const ctx: Ctx = { running: false, log: [] }
+  assert.equal(reg.pendingActionId(), null)
+  assert.equal(reg.pendingArmedAt(), null)
+  assert.equal(reg.pendingConfirm(ctx), null)
+})
