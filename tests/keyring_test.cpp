@@ -181,7 +181,7 @@ TEST(keyring_revoking_the_last_key_is_refused_so_the_ring_never_empties_open) {
     /* The invariant: keyed-ness is read off the ring's contents, so an emptied ring is an
      * OPEN deployment — revocation must never move in that direction. */
     CHECK(ring.revoke("only-key", &err) == Keyring::RevokeOutcome::invariant_refused);
-    CHECK(has(err, "last key"));
+    CHECK(has(err, "last credential"));
     /* ...and the key still answers: nothing about the refusal was half-applied. */
     CHECK(ring.authenticate(made->plaintext).has_value());
 
@@ -244,7 +244,7 @@ TEST(keyring_first_key_is_operator_and_the_last_operator_never_leaves) {
     /* A service-first ring is a remote lockout minted by the API meant to prevent one:
      * refused, with the remedy in the message. */
     CHECK(!ring.create("ci-runner", KeyScope::service, &err).has_value());
-    CHECK(has(err, "first key must be operator"));
+    CHECK(has(err, "first credential must be operator"));
     CHECK_EQ(ring.size(), size_t(0));
 
     /* Operator first, then service keys are welcome. */
@@ -255,7 +255,7 @@ TEST(keyring_first_key_is_operator_and_the_last_operator_never_leaves) {
      * scope cannot administer. The flow is create-then-revoke. */
     err.clear();
     CHECK(ring.revoke("operator-main", &err) == Keyring::RevokeOutcome::invariant_refused);
-    CHECK(has(err, "last operator key"));
+    CHECK(has(err, "last operator credential"));
     CHECK(ring.create("operator-two", KeyScope::operator_, &err).has_value());
     CHECK(ring.revoke("operator-main", &err) == Keyring::RevokeOutcome::ok);
     /* Service keys face no such rule: scope membership is theirs to end. */
@@ -358,3 +358,148 @@ TEST(keyring_list_reports_metadata_without_key_material) {
 }
 
 RAD_TEST_MAIN()
+
+/* --------------------------------------------------------------- pins (ADR-0076) */
+
+/* A syntactically valid pin for tests: 64 lowercase hex characters. Not a real peer's
+ * fingerprint — shape is all the ring validates. */
+static const std::string kPinA =
+    "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4";
+static const std::string kPinB =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+/* Every box establishes operator authority before service credentials exist — the ring's
+ * first-credential rule demands it, and these tests honor the same shape. */
+static void establish_operator(Keyring& ring) {
+    std::string err;
+    ring.create("test-operator", KeyScope::operator_, &err);
+}
+
+TEST(pin_registration_stores_plaintext_public_material_and_resolves_scope) {
+    Keyring ring(tmp_path("ring-pin-basic.json"));
+    establish_operator(ring);
+    std::string err;
+    CHECK(ring.register_pin("skygyard", kPinA, KeyScope::service, &err));
+    CHECK(err.empty());
+
+    const auto info = ring.pin_scope(kPinA);
+    CHECK(info.has_value());
+    if (info) {
+        CHECK_EQ(info->name, std::string("skygyard"));
+        CHECK(info->scope == KeyScope::service);
+        CHECK_EQ(info->pin, kPinA);
+        CHECK(info->created_unix > 0);
+        CHECK(info->last_used_unix > 0);
+    }
+    /* The pin is public: the file carries it verbatim, no hashing, no secrecy theater. */
+    CHECK(read_all(tmp_path("ring-pin-basic.json")).find(kPinA) != std::string::npos);
+}
+
+TEST(pin_shape_validation_rejects_typos_at_registration) {
+    Keyring ring(tmp_path("ring-pin-shape.json"));
+    std::string err;
+    CHECK(!ring.register_pin("short", "abcd", KeyScope::service, &err));
+    CHECK(err.find("64-character") != std::string::npos);
+    err.clear();
+    CHECK(!ring.register_pin("upper", "A1B2C3D4E5F60718293A4B5C6D7E8F90123456789ABCDEF0123456789ABCDEF012",
+                             KeyScope::service, &err));
+    CHECK(!err.empty());
+    err.clear();
+    CHECK(!ring.register_pin("nothex", "g1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef012",
+                             KeyScope::service, &err));
+    CHECK(!err.empty());
+    CHECK(!ring.pin_scope("abcd").has_value());
+}
+
+TEST(one_identity_one_entry_and_one_name_one_credential) {
+    Keyring ring(tmp_path("ring-pin-dedupe.json"));
+    establish_operator(ring);
+    std::string err;
+    CHECK(ring.register_pin("skygyard", kPinA, KeyScope::service, &err));
+    CHECK(!ring.register_pin("skygyard-again", kPinA, KeyScope::service, &err));
+    CHECK(err.find("already registered") != std::string::npos);
+    err.clear();
+    CHECK(!ring.register_pin("skygyard", kPinB, KeyScope::service, &err));
+    /* names are one namespace across keys and pins: a key may not wear a pin's name */
+    const auto made = ring.create("laptop", KeyScope::operator_, &err);
+    CHECK(made.has_value());
+    err.clear();
+    CHECK(!ring.register_pin("laptop", kPinB, KeyScope::service, &err));
+    CHECK(err.find("already in the ring") != std::string::npos);
+    err.clear();
+    CHECK(!ring.create("skygyard", KeyScope::service, &err).has_value());
+}
+
+TEST(pin_revocation_dies_and_stays_dead_across_reload) {
+    const std::string path = tmp_path("ring-pin-revoke.json");
+    {
+        Keyring ring(path);
+        std::string err;
+        CHECK(ring.create("operator-main", KeyScope::operator_, &err).has_value());
+        CHECK(ring.register_pin("skygyard", kPinA, KeyScope::service, &err));
+        CHECK(ring.revoke_pin("skygyard") == Keyring::RevokeOutcome::ok);
+        CHECK(!ring.pin_scope(kPinA).has_value());
+        CHECK(ring.revoke_pin("skygyard") == Keyring::RevokeOutcome::absent);
+    }
+    {
+        Keyring ring(path);
+        CHECK(!ring.pin_scope(kPinA).has_value());
+    }
+}
+
+TEST(the_invariant_population_is_keys_and_pins_as_one) {
+    /* ADR-0076 §6: the ring never empties of operator authority through revocation, whether
+     * that authority is bearer or pin — so a lone operator pin protects itself exactly as a
+     * lone operator key does, and either kind satisfies the other's never-empty. */
+    Keyring ring(tmp_path("ring-pin-invariants.json"));
+    std::string err;
+    CHECK(ring.register_pin("mesh-operator", kPinA, KeyScope::operator_, &err));
+    CHECK(ring.revoke_pin("mesh-operator", &err) == Keyring::RevokeOutcome::invariant_refused);
+    CHECK(err.find("last credential") != std::string::npos);
+
+    /* adding a service key does not free the operator pin: population counts authority */
+    CHECK(ring.create("svc", KeyScope::service, &err).has_value());
+    CHECK(ring.revoke_pin("mesh-operator", &err) == Keyring::RevokeOutcome::invariant_refused);
+    CHECK(err.find("last operator") != std::string::npos);
+
+    /* an operator KEY does: the pin can go once replacement authority exists */
+    CHECK(ring.create("operator-main", KeyScope::operator_, &err).has_value());
+    CHECK(ring.revoke_pin("mesh-operator", &err) == Keyring::RevokeOutcome::ok);
+
+    /* and symmetrically: a lone operator key is protected even though service pins exist */
+    CHECK(ring.register_pin("mesh-svc", kPinB, KeyScope::service, &err));
+    CHECK(ring.revoke("operator-main", &err) == Keyring::RevokeOutcome::invariant_refused);
+}
+
+TEST(ring_size_counts_keys_and_pins_together) {
+    Keyring ring(tmp_path("ring-pin-size.json"));
+    std::string err;
+    CHECK_EQ(ring.size(), size_t(0));
+    establish_operator(ring);
+    CHECK(ring.register_pin("p", kPinA, KeyScope::service, &err));
+    CHECK_EQ(ring.size(), size_t(2));
+    CHECK(ring.create("k", KeyScope::operator_, &err).has_value());
+    CHECK_EQ(ring.size(), size_t(3));
+}
+
+TEST(pins_survive_a_reload_in_birth_order) {
+    const std::string path = tmp_path("ring-pin-reload.json");
+    {
+        Keyring ring(path);
+        std::string err;
+        establish_operator(ring);
+        CHECK(ring.register_pin("first", kPinA, KeyScope::service, &err));
+        CHECK(ring.register_pin("second", kPinB, KeyScope::operator_, &err));
+    }
+    {
+        Keyring ring(path);
+        const auto pins = ring.list_pins();
+        CHECK_EQ(pins.size(), size_t(2));
+        if (pins.size() == 2) {
+            CHECK_EQ(pins[0].name, std::string("first"));
+            CHECK_EQ(pins[1].name, std::string("second"));
+            CHECK(pins[1].scope == KeyScope::operator_);
+        }
+    }
+}

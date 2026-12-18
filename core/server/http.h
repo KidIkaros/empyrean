@@ -298,6 +298,17 @@ struct TransportOptions {
      * (tests, tools) carries null and behaves exactly as the pre-keyring world: the static
      * api_key alone decides. */
     std::shared_ptr<Keyring> keyring;
+    /* ADR-0076's mesh ingress: a second listener, bound to 127.0.0.1:mesh_port, where the
+     * tunnel bridge forwards mesh traffic. On this listener socket identity grants NOTHING —
+     * loopback-keyless never applies — and a request's scope comes only from the proofs it
+     * carries: a bearer key the ring holds, or a valid pin attestation (X-Vallum-Peer-Pin
+     * vouched by X-Vallum-Provenance). 0 disables the ingress. */
+    int         mesh_port = 0;
+    /* The file the bridge writes its 256-bit provenance token into (0600, one line of hex).
+     * Read lazily and re-read when it changes, so bridge restarts need no fleet restart.
+     * Empty: provenance verification is impossible and pin attestation simply never resolves —
+     * fail-closed by construction. */
+    std::string provenance_file;
 };
 
 /* Idle workers kept for TransportOptions::n_threads: that many, one per hardware thread for 0,

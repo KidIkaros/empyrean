@@ -54,6 +54,18 @@ struct CreatedKey {
     std::string plaintext; /* the one time the key exists in recoverable form */
 };
 
+/* A pin entry: a vallum peer identity registered for application scope (ADR-0076). Pins are
+ * PUBLIC key material — the handshake, never secrecy, is the proof — so they are stored in
+ * plaintext, listed in full, copied freely, and carry none of the bearer keys' at-rest
+ * machinery. `pin` is the 64-hex SHA3-256 fingerprint of the peer's canonical pin string. */
+struct PinInfo {
+    std::string name;
+    std::string pin;
+    KeyScope   scope = KeyScope::service;
+    int64_t    created_unix = 0;
+    int64_t    last_used_unix = 0;
+};
+
 class Keyring {
   public:
     explicit Keyring(std::string path);
@@ -85,8 +97,18 @@ class Keyring {
      * both are valid. Scope is preserved. nullopt when the name is absent. */
     std::optional<CreatedKey> rotate(const std::string& name, std::string* err);
 
+    /* The pin operations mirror the key surface minus rotation: a peer rotating its identity
+     * keys produces a NEW pin, and continuity across that rotation is a re-registration
+     * decision, never an inference (ADR-0076). Registration validates the fingerprint's shape.
+     * pin_scope is the attestation hot path: fingerprint in, scope out, last_used touched. */
+    std::optional<PinInfo> pin_scope(const std::string& pin_fingerprint);
+    bool register_pin(const std::string& name, const std::string& pin, KeyScope scope, std::string* err);
+    RevokeOutcome revoke_pin(const std::string& name, std::string* err = nullptr);
+    std::vector<PinInfo> list_pins() const;
+
     std::vector<KeyInfo> list() const;
     bool has(const std::string& name) const;
+    /* Both credential kinds count: a ring holding only pins is still a keyed deployment. */
     size_t size() const;
 
     /* One-time import of the configuration key, tombstoned PER DIGEST: a digest once imported
@@ -109,16 +131,22 @@ class Keyring {
         KeyInfo info;
         std::string digest_hex;
     };
+    struct PinRecord {
+        PinInfo info;
+    };
 
     std::string path_;
     mutable std::mutex mu_;
     std::unordered_map<std::string, Record> by_digest_;
+    std::unordered_map<std::string, PinRecord> by_pin_;   /* keyed by the fingerprint itself — public material */
+    size_t operator_count_locked() const;                 /* keys + pins as one population (ADR-0076 §6) */
     std::unordered_map<std::string, bool> bootstrap_tombstones_;
     bool bootstrap_imported_ = false;
     bool loaded_corrupt_ = false;
 
     const Record* find_by_name_locked(const std::string& name) const;
     Record* find_by_name_locked(const std::string& name);
+    const PinRecord* find_pin_by_name_locked(const std::string& name) const;
     void load_locked();
     bool persist_locked();            /* false on io error — caller reports */
     static std::string generate_plaintext();

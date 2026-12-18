@@ -1422,6 +1422,16 @@ const std::vector<ConfigOpt>& config_opts() {
                     return std::string(c.loopback_keyless
                         ? "ON: the local operator answers every route without the key"
                         : "not given: the key gates loopback and remote alike"); }),
+        opt_int("--mesh-port", "PORT",
+                "ADR-0076's mesh ingress: listen on 127.0.0.1:PORT for tunnel-forwarded mesh\n"
+                "                                    traffic, where loopback-keyless never applies and scope comes only\n"
+                "                                    from bearer keys or vallum pin attestation. The tunnel bridge forwards\n"
+                "                                    here, never to the operator's port. 0 (default): no ingress",
+                &Config::mesh_port, 0, 65535,
+                [](const Config& c) {
+                    return std::string(c.mesh_port
+                        ? "mesh ingress on 127.0.0.1:" + std::to_string(c.mesh_port) + " — pin attestation or bearer keys only"
+                        : "0: no mesh ingress — single-listener serving"); }),
         opt_custom("--trusted-proxy", "CIDR",
                 "a network whose sockets may name the client behind them via\n"
                 "                                    X-Forwarded-For, for the log; vouching changes attribution,\n"

@@ -99,6 +99,15 @@ server::TransportOptions transport_options(const FleetConfig& fc,
     t.max_body_bytes = (size_t)c.http_max_body_mib << 20;
     t.trusted_proxies = c.trusted_proxies;
     t.keyring = keyring;
+    /* ADR-0076: the mesh ingress and its provenance channel. The provenance file sits beside
+     * the keyring — one state dir per box, one well-known place the bridge writes. */
+    t.mesh_port = c.mesh_port;
+    if (t.mesh_port > 0) {
+        const std::string kpath = fc.keyring_path.empty()
+                                      ? server::keyring_default_dir() + "/keyring.json"
+                                      : fc.keyring_path;
+        t.provenance_file = kpath.substr(0, kpath.find_last_of('/')) + "/mesh-provenance";
+    }
     const int64_t spare = 64;
     int64_t depth = 0;
     for (const ModelEntry& m : fc.models)
@@ -4513,6 +4522,66 @@ void Fleet::add_routes() {
         case server::Keyring::RevokeOutcome::io_error: return bad(q, 500, err);
         }
         RAD_INFO("keyring: key '%s' revoked", name.c_str());
+        json out = { { "name", name }, { "revoked", true } };
+        return ok(out);
+    });
+    /* The pin surface (ADR-0076 §6) mirrors the keys surface minus rotation and minus all
+     * secrecy machinery: a pin is public identity material, so it is listed in full and the
+     * registration response carries nothing a list response would not. There is no rotate —
+     * a rotated peer identity is a NEW pin, and continuity is the operator's re-registration
+     * decision, never an inference. */
+    front_.route("GET", "/admin/pins", [this, guard, ok](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        json arr = json::array();
+        for (const server::PinInfo& p : keyring_->list_pins())
+            arr.push_back({
+                { "name", p.name },
+                { "pin", p.pin },
+                { "scope", server::key_scope_name(p.scope) },
+                { "created", p.created_unix },
+                { "last_used", p.last_used_unix },
+            });
+        json body = { { "object", "list" }, { "data", arr } };
+        return ok(body);
+    });
+    front_.route("POST", "/admin/pins", [this, guard, ok, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const json body = json::parse(q.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return bad(q, 400, "expected a json object {\"name\": ..., \"pin\": ..., \"scope\": ...}");
+        const std::string name = body.contains("name") && body["name"].is_string()
+                                     ? body["name"].get<std::string>() : "";
+        const std::string pin = body.contains("pin") && body["pin"].is_string()
+                                    ? body["pin"].get<std::string>() : "";
+        const std::string scope_text = body.contains("scope") && body["scope"].is_string()
+                                           ? body["scope"].get<std::string>() : "service";
+        server::KeyScope scope;
+        if (!server::key_scope_parse(scope_text, scope))
+            return bad(q, 400, "scope is 'operator' or 'service'");
+        std::string err;
+        if (!keyring_->register_pin(name, pin, scope, &err)) return bad(q, 400, err);
+        RAD_INFO("keyring: pin '%s' registered (%s scope)", name.c_str(),
+                 server::key_scope_name(scope));
+        json out = {
+            { "name", name },
+            { "pin", pin },
+            { "scope", server::key_scope_name(scope) },
+            { "registered", true },
+        };
+        return ok(out);
+    });
+    front_.route("DELETE", "/admin/pins/:name", [this, guard, ok, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const std::string name = q.param("name");
+        std::string err;
+        switch (keyring_->revoke_pin(name, &err)) {
+        case server::Keyring::RevokeOutcome::ok: break;
+        case server::Keyring::RevokeOutcome::absent: return bad(q, 404, err);
+        case server::Keyring::RevokeOutcome::invariant_refused: return bad(q, 409, err);
+        case server::Keyring::RevokeOutcome::io_error: return bad(q, 500, err);
+        }
+        RAD_INFO("keyring: pin '%s' revoked — the peer's attestations are dead from this moment",
+                 name.c_str());
         json out = { { "name", name }, { "revoked", true } };
         return ok(out);
     });

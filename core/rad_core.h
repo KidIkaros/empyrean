@@ -1578,6 +1578,11 @@ struct Config {
      * clients; on a multi-user box the flag hands every local user the keys -- the config
      * file is 0600 to one user, loopback is not. */
     bool loopback_keyless = false;
+    /* --mesh-port: ADR-0076's mesh ingress — a second listener on 127.0.0.1 carrying tunnel-
+     * forwarded mesh traffic, where socket identity grants nothing and scope comes only from
+     * bearer keys or pin attestation. 0 (the default) is no ingress: single-listener serving,
+     * exactly as before. */
+    int  mesh_port = 0;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for the caller behind them
      * through X-Forwarded-For. The vouched address names who the log and audit talk about --
      * it grants nothing: loopback, the Host name and the key stay the guards' whole world. */

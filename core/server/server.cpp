@@ -373,6 +373,8 @@ int Server::run() {
      * as a revocable operator key; management itself is the fleet's /admin/keys surface. */
     t.keyring = server::keyring_open(opt_.api_key, opt_.keyring_path);
     keyring_ = t.keyring;
+    t.mesh_port = opt_.mesh_port;
+    t.provenance_file = opt_.provenance_file;
     return transport_.serve(router_, t);
 }
 

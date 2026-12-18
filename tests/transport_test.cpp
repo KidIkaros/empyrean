@@ -1131,3 +1131,199 @@ TEST(keyring_open_bootstraps_the_config_key_and_the_ring_alone_decides_keyedness
 }
 
 RAD_TEST_MAIN()
+
+/* ============================================================ the mesh ingress (ADR-0076) */
+
+/* A free loopback port for the mesh listener: bind a probe, take its number, let it go. The
+ * race window is a test-environment constant, accepted here as it is everywhere in the suite. */
+static int free_port() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = 0;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(fd, (const sockaddr*)&a, sizeof a) != 0) { ::close(fd); return -1; }
+    socklen_t len = sizeof a;
+    ::getsockname(fd, (sockaddr*)&a, &len);
+    const int port = ntohs(a.sin_port);
+    ::close(fd);
+    return port;
+}
+
+/* A pin-valid fingerprint for these tests (shape is all the ring validates) and its peer. */
+static const std::string kMeshPin =
+    "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4";
+static const std::string kMeshToken =
+    "5f4dcc3b5aa765d61d8327deb882cf995f4dcc3b5aa765d61d8327deb882cf99";
+
+/* Writes the bridge's provenance file the way radcore will: one line of hex, 0600. */
+static void write_provenance(const std::string& path, const std::string& token) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f << token << "\n";
+}
+
+/* The mesh fixtures share one shape: loopback-keyless ON (the operator's adjudicated posture),
+ * a ring prepared before the server starts, the provenance file written, the ingress bound. */
+struct MeshServer : LiveServer {
+    /* The mesh port is the caller's: computed before construction (a base-class constructor
+     * runs before this object's members exist, so nothing here could generate it in time),
+     * dialed directly in the tests. */
+    MeshServer(int port, const std::function<void(ServerOptions&)>& tweak = nullptr)
+        : LiveServer(4, 1, [&](ServerOptions& o) {
+              o.loopback_keyless = true;
+              o.mesh_port = port;
+              o.provenance_file = radtest::make_tmp_dir("prov") + "/mesh-provenance";
+              write_provenance(o.provenance_file, kMeshToken);
+              if (tweak) tweak(o);
+          }), mesh_port(port) {
+        /* The mesh listener binds on the serving thread; wait for it as for the main port. */
+        for (int i = 0; i < 500; ++i) {
+            const int probe = dial(mesh_port, 1);
+            if (probe >= 0) { ::close(probe); break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+int mesh_open(const std::string& send, int timeout_s = 5) {
+        const int fd = dial(mesh_port, timeout_s);
+        if (fd < 0) return -1;
+        fds.push_back(fd);
+        return send_all(fd, send) ? fd : -1;
+    }
+    int mesh_port = 0;
+};
+
+/* Registers a pin in the ring file before the server opens it — the operator's act of
+ * registration, done here at the file layer since the admin surface is the fleet's. */
+static void register_pin_at(const std::string& keyring_path, const std::string& name,
+                            const std::string& pin, rad::server::KeyScope scope) {
+    rad::server::Keyring ring(keyring_path);
+    std::string err;
+    /* As on any real box: operator authority exists before service credentials do — the
+     * ring's first-credential rule demands it. */
+    if (ring.size() == 0) ring.create("test-operator", rad::server::KeyScope::operator_, &err);
+    if (!ring.register_pin(name, pin, scope, &err)) fprintf(stderr, "pin setup failed: %s\n", err.c_str());
+}
+
+static const std::string kMeshProbe =
+    "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+TEST(mesh_ingress_never_passes_socket_identity_even_with_loopback_keyless_on) {
+    /* The composition's foundation: the operator's port answers this same request keyless
+     * (loopback-keyless is on), and the mesh ingress refuses it. Both facts pinned together —
+     * one config, two postures, exactly as ADR-0076 §5 requires. */
+    MeshServer s(free_port(), [](ServerOptions& o) { o.api_key = "test-static-key"; });
+    REQUIRE(s.srv->port() > 0);
+    REQUIRE(s.mesh_port > 0);
+
+    const int mainfd = s.open(kMeshProbe);
+    REQUIRE(mainfd >= 0);
+    CHECK(has(status_line(mainfd), " 200 "));   /* the operator's keyless port, unchanged */
+
+    const int meshfd = s.mesh_open(kMeshProbe);
+    REQUIRE(meshfd >= 0);
+    CHECK(has(status_line(meshfd), " 401 "));   /* the ingress: socket identity is nothing here */
+}
+
+
+TEST(valid_pin_attestation_admits_on_the_mesh_ingress) {
+    const std::string ring_path = radtest::unique_keyring_path();
+    register_pin_at(ring_path, "skygyard", kMeshPin, rad::server::KeyScope::service);
+    MeshServer s(free_port(), [&](ServerOptions& o) {
+        o.keyring_path = ring_path;
+        o.api_key = "test-static-key";
+    });
+    REQUIRE(s.mesh_port > 0);
+
+    const std::string attested =
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\nX-Vallum-Provenance: " + kMeshToken + "\r\n\r\n";
+    const int fd = s.mesh_open(attested);
+    REQUIRE(fd >= 0);
+    CHECK(has(status_line(fd), " 200 "));
+}
+
+TEST(a_wrong_or_missing_provenance_token_never_attests) {
+    const std::string ring_path = radtest::unique_keyring_path();
+    register_pin_at(ring_path, "skygyard", kMeshPin, rad::server::KeyScope::service);
+    MeshServer s(free_port(), [&](ServerOptions& o) {
+        o.keyring_path = ring_path;
+        o.api_key = "test-static-key";
+    });
+    REQUIRE(s.mesh_port > 0);
+
+    /* the right pin with the wrong token: nothing */
+    const std::string wrong =
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\nX-Vallum-Provenance: " +
+        "0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
+    int fd = s.mesh_open(wrong);
+    REQUIRE(fd >= 0);
+    CHECK(has(status_line(fd), " 401 "));
+
+    /* the pin alone, no token at all: nothing */
+    const std::string bare =
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\n\r\n";
+    fd = s.mesh_open(bare);
+    REQUIRE(fd >= 0);
+    CHECK(has(status_line(fd), " 401 "));
+}
+
+TEST(an_unregistered_pin_with_perfect_provenance_has_no_authority) {
+    MeshServer s(free_port(), [](ServerOptions& o) { o.api_key = "test-static-key"; });
+    REQUIRE(s.mesh_port > 0);
+    const std::string attested =
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\nX-Vallum-Provenance: " + kMeshToken + "\r\n\r\n";
+    const int fd = s.mesh_open(attested);
+    REQUIRE(fd >= 0);
+    CHECK(has(status_line(fd), " 401 "));   /* no binding, no authority — registration is the act */
+}
+
+TEST(the_main_port_never_honors_attestation_headers) {
+    /* The load-bearing inversion defense: with loopback-keyless OFF and no key presented, a
+     * perfect attestation on the OPERATOR's port is still a 401. Attestation lives on the
+     * mesh ingress alone — otherwise any local process could self-attest as any peer. */
+    const std::string ring_path = radtest::unique_keyring_path();
+    register_pin_at(ring_path, "skygyard", kMeshPin, rad::server::KeyScope::operator_);
+    MeshServer s(free_port(), [&](ServerOptions& o) {
+        o.keyring_path = ring_path;
+        o.api_key = "test-static-key";
+        o.loopback_keyless = false;   /* the keyed posture: only proofs speak here */
+    });
+    REQUIRE(s.srv->port() > 0);
+
+    const std::string attested =
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\nX-Vallum-Provenance: " + kMeshToken + "\r\n\r\n";
+    const int fd = s.open(attested);   /* the MAIN port */
+    REQUIRE(fd >= 0);
+    CHECK(has(status_line(fd), " 401 "));
+}
+
+TEST(bearer_keys_speak_on_the_mesh_ingress_exactly_as_before) {
+    /* The ingress is not pin-only: a service key presented through the tunnel (the migration
+     * state today's mesh actually runs in) keeps working during the transition — the same
+     * proof, the same answer, either listener. */
+    const std::string ring_path = radtest::unique_keyring_path();
+    std::string key;
+    {
+        rad::server::Keyring ring(ring_path);
+        std::string err;
+        ring.create("test-operator", rad::server::KeyScope::operator_, &err);
+        const auto made = ring.create("meshsvc", rad::server::KeyScope::service, &err);
+        REQUIRE(made.has_value());
+        key = made->plaintext;
+    }
+    MeshServer s(free_port(), [&](ServerOptions& o) {
+        o.keyring_path = ring_path;
+        o.api_key = "test-static-key";
+    });
+    REQUIRE(s.mesh_port > 0);
+    const std::string keyed =
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "Authorization: Bearer " + key + "\r\n\r\n";
+    const int fd = s.mesh_open(keyed);
+    REQUIRE(fd >= 0);
+    CHECK(has(status_line(fd), " 200 "));
+}

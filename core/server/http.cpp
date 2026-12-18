@@ -555,13 +555,20 @@ private:
 
 struct HttpTransport::Impl {
     httplib::Server  svr;
+    httplib::Server  mesh_svr;              /* the ADR-0076 ingress; unused while mesh_port is 0 */
+    std::thread      mesh_thread;
     std::atomic<int> port{0};
+    std::atomic<int> mesh_bound_port{0};
 };
 
 HttpTransport::HttpTransport() : impl_(new Impl) {}
 HttpTransport::~HttpTransport() { stop(); }
 
-void HttpTransport::stop() { if (impl_) impl_->svr.stop(); }
+void HttpTransport::stop() {
+    if (!impl_) return;
+    impl_->svr.stop();
+    impl_->mesh_svr.stop();
+}
 
 /* 0 until the accept loop runs: before that httplib's stop() is a no-op, and a caller that
  * stopped a server it believed up would wait forever. */
@@ -577,6 +584,44 @@ static bool same_secret(const std::string& got, const std::string& key) {
     for (size_t i = 0; i < key.size(); ++i) d |= (unsigned char)(got[i] ^ key[i]);
     return d == 0;
 }
+
+/* The bridge's provenance token (ADR-0076 §2), read lazily and re-read whenever the file
+ * changes, so the bridge may write or rotate it in either start order without a fleet restart.
+ * The memo is a stat per check — cheap against a filesystem round trip per request, and the
+ * token's absence fails closed: no file, no attestation, ever. The value is never logged. */
+class ProvenanceFile {
+public:
+    explicit ProvenanceFile(std::string path) : path_(std::move(path)) {}
+
+    std::string token() {
+        if (path_.empty()) return {};
+        struct stat st;
+        if (::stat(path_.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            cached_.clear();
+            mtime_ = 0;
+            return {};
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!cached_.empty() && st.st_mtime == mtime_) return cached_;
+        }
+        std::ifstream f(path_, std::ios::binary);
+        std::string hex((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' '))
+            hex.pop_back();
+        std::lock_guard<std::mutex> lk(mu_);
+        cached_ = hex;
+        mtime_ = st.st_mtime;
+        return cached_;
+    }
+
+private:
+    std::string path_;
+    std::mutex mu_;
+    std::string cached_;
+    time_t mtime_ = 0;
+};
 
 static void apply(const HttpResponse& r, httplib::Response& res) {
     res.status = r.status;
@@ -732,45 +777,50 @@ static bool is_socket_upgrade(const httplib::Request& q) {
 int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     auto& svr = impl_->svr;
 
-    /* A request line longer than CPPHTTPLIB_MAX_LINE_LENGTH is closed with no status: httplib's
-     * line reader gives up before any handler, error handler or logger runs. The build sets
-     * CPPHTTPLIB_REQUEST_URI_MAX_LENGTH to the same limit, so httplib's own 414 never fires. */
-    svr.set_read_timeout(o.read_timeout_s, 0);
-    svr.set_write_timeout(o.write_timeout_s, 0);
-    svr.set_keep_alive_timeout(o.keep_alive_timeout_s);
-    svr.set_payload_max_length(o.max_body_bytes);
-    /* Streamed replies are one small write per token; Nagle would hold a chunk (the final one
-     * included) for a delayed ACK, which is latency on every token for no throughput gain at
-     * these write sizes. */
-    svr.set_tcp_nodelay(true);
-
     const int nt = idle_workers(o.n_threads);
     const size_t most = (size_t)std::max<int64_t>(o.max_threads, nt);
     const size_t queued = (size_t)std::max<int64_t>(o.max_queued, 0);
-    svr.new_task_queue = [nt, most, queued] { return new ConnectionPool((size_t)nt, most, queued); };
 
-    /* Every response, refusals and preflights included: no browser may second-guess the type.
-     * The JSON routes answer only the dashboard's own fetch, and a body sniffed as HTML would
-     * otherwise execute where it was only meant to be read. */
-    svr.set_default_headers({{"X-Content-Type-Options", "nosniff"}});
+    /* The settings every listener of this transport carries — the operator's port and the
+     * ADR-0076 mesh ingress alike. */
+    auto configure_server = [&o, nt, most, queued](httplib::Server& srv) {
+        /* A request line longer than CPPHTTPLIB_MAX_LINE_LENGTH is closed with no status: httplib's
+         * line reader gives up before any handler, error handler or logger runs. The build sets
+         * CPPHTTPLIB_REQUEST_URI_MAX_LENGTH to the same limit, so httplib's own 414 never fires. */
+        srv.set_read_timeout(o.read_timeout_s, 0);
+        srv.set_write_timeout(o.write_timeout_s, 0);
+        srv.set_keep_alive_timeout(o.keep_alive_timeout_s);
+        srv.set_payload_max_length(o.max_body_bytes);
+        /* Streamed replies are one small write per token; Nagle would hold a chunk (the final one
+         * included) for a delayed ACK, which is latency on every token for no throughput gain at
+         * these write sizes. */
+        srv.set_tcp_nodelay(true);
+        srv.new_task_queue = [nt, most, queued] { return new ConnectionPool((size_t)nt, most, queued); };
 
-    /* An exception escaping a handler would close the connection with no body; answer 500 with
-     * an error object instead. */
-    svr.set_exception_handler([](const httplib::Request& req, httplib::Response& res,
-                                 std::exception_ptr ep) {
-        std::string what = "unhandled exception in handler";
-        try { std::rethrow_exception(ep); }
-        catch (const std::exception& e) { what = e.what(); }
-        catch (...) {}
-        /* e.what() can carry request text (a path, a header): keep it off the log as an
-         * escape-sequence vector, and off the wire entirely -- the message a 500 carries back
-         * must not echo the request or name how the server broke; that is what the log is for. */
-        RAD_ERR("server: %s", log_sanitize(what).c_str());
-        res.status = 500;
-        res.set_content(error_body(req.path, 500, "internal_server_error",
-                                   "the server faulted on this request; the reason is in its log"),
-                        "application/json");
-    });
+        /* Every response, refusals and preflights included: no browser may second-guess the type.
+         * The JSON routes answer only the dashboard's own fetch, and a body sniffed as HTML would
+         * otherwise execute where it was only meant to be read. */
+        srv.set_default_headers({{"X-Content-Type-Options", "nosniff"}});
+
+        /* An exception escaping a handler would close the connection with no body; answer 500 with
+         * an error object instead. */
+        srv.set_exception_handler([](const httplib::Request& req, httplib::Response& res,
+                                     std::exception_ptr ep) {
+            std::string what = "unhandled exception in handler";
+            try { std::rethrow_exception(ep); }
+            catch (const std::exception& e) { what = e.what(); }
+            catch (...) {}
+            /* e.what() can carry request text (a path, a header): keep it off the log as an
+             * escape-sequence vector, and off the wire entirely -- the message a 500 carries back
+             * must not echo the request or name how the server broke; that is what the log is for. */
+            RAD_ERR("server: %s", log_sanitize(what).c_str());
+            res.status = 500;
+            res.set_content(error_body(req.path, 500, "internal_server_error",
+                                       "the server faulted on this request; the reason is in its log"),
+                            "application/json");
+        });
+    };
+    configure_server(svr);
 
     const std::string api_key = o.api_key;
     const bool cors = o.cors;
@@ -870,6 +920,33 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         return key_scope(hreq).has_value();
     };
 
+    /* ADR-0076's pin attestation. Consulted ONLY for connections that arrived on the mesh
+     * ingress: the dedicated listener is the composition, and the main port must never honor
+     * attestation headers — a local process could otherwise self-attest as any pinned peer.
+     * Even on the ingress the attestation is only as good as its provenance: the token the
+     * bridge alone can present. An unknown pin, a missing header, a wrong token — all one
+     * answer: no proof. */
+    auto provenance = std::make_shared<ProvenanceFile>(o.provenance_file);
+    auto pin_attestation = [&o, provenance](const httplib::Request& hreq) -> std::optional<KeyScope> {
+        const std::string pin = hreq.get_header_value("X-Vallum-Peer-Pin");
+        const std::string prov = hreq.get_header_value("X-Vallum-Provenance");
+        if (pin.empty() || prov.empty()) return std::nullopt;
+        if (!o.keyring) return std::nullopt;
+        const std::string token = provenance->token();
+        if (token.empty() || !same_secret(prov, token)) return std::nullopt;
+        const auto info = o.keyring->pin_scope(pin);
+        if (!info) return std::nullopt;
+        return info->scope;
+    };
+    /* Max of proofs, with operator outranking service: either proof independently suffices
+     * for its own scope, so the combination can never launder authority upward — a service
+     * pin beside an operator key still serves operator because the key already did. */
+    auto max_scope = [](std::optional<KeyScope> a, std::optional<KeyScope> b) -> std::optional<KeyScope> {
+        if (a && *a == KeyScope::operator_) return a;
+        if (b && *b == KeyScope::operator_) return b;
+        return a ? a : b;
+    };
+
     /* Whether this deployment has credentials at all. Deliberately either leg: a configured
      * key whose bootstrap import was tombstoned (revoked, deliberately) must fail CLOSED —
      * treating an empty ring as an open deployment would turn revocation into exposure. */
@@ -881,7 +958,8 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * One implementation shared by the HTTP gate, the bridge (so req.authenticated tells the
      * same truth downstream) and the websocket gate -- the probe builds the request the guard
      * knows and asks the one local_operator, so the rebinding/TLS-proxy legs cannot drift. */
-    auto operator_admits = [key_ok, fill_peers, &o](const httplib::Request& hreq) -> bool {
+    auto operator_admits = [key_ok, fill_peers, &o](const httplib::Request& hreq, bool mesh) -> bool {
+        if (mesh) return false;           /* ADR-0076 §5: on the mesh ingress, socket identity grants nothing */
         if (!o.loopback_keyless) return false;
         if (key_ok(hreq)) return false;   /* the key speaks for itself; this is the fallback */
         HttpRequest probe;
@@ -892,8 +970,8 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     };
 
     /* What a request must pass before its body is read, so a refused one never has it buffered. */
-    auto gate = [cors, key_ok, keyed, who, operator_admits](const httplib::Request& hreq,
-                                             httplib::Response& hres) -> bool {
+    auto gate = [cors, key_ok, keyed, who, operator_admits, pin_attestation](const httplib::Request& hreq,
+                                             httplib::Response& hres, bool mesh) -> bool {
         if (cors) {
             hres.set_header("Access-Control-Allow-Origin", "*");
             hres.set_header("Access-Control-Allow-Headers", kCorsHeaders);
@@ -913,7 +991,8 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         const bool probe  = p == "/health" || p == "/v1/health" || p == "/" || p == "/dashboard";
         const bool exempt = (reads && (probe || p == "/ping")) || (p == "/ping" && m == "POST");
         if (keyed() && !exempt) {
-            if (!key_ok(hreq) && !operator_admits(hreq)) {
+            if (!key_ok(hreq) && !operator_admits(hreq, mesh) &&
+                !(mesh && pin_attestation(hreq))) {
                 /* Logged in Server::error_response's format; the gate answers before the router. */
                 RAD_INFO("req refused from %s -> 401 authentication_error: invalid api key",
                          who(hreq).c_str());
@@ -929,8 +1008,10 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         return true;
     };
 
-    auto bridge = [&router, fill_peers, key_scope, keyed, operator_admits](const httplib::Request& hreq, std::string body,
-                            httplib::Response& hres, std::vector<FormPart> form = {}) {
+    auto bridge = [&router, fill_peers, key_scope, keyed, operator_admits, pin_attestation,
+                   max_scope](const httplib::Request& hreq, std::string body,
+                            httplib::Response& hres, std::vector<FormPart> form = {},
+                            bool mesh = false) {
         HttpRequest req;
         /* HEAD is GET without the body, which httplib leaves off the wire. */
         req.method = hreq.method == "HEAD" ? "GET" : hreq.method;
@@ -938,8 +1019,9 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         req.body = std::move(body);
         req.form = std::move(form);
         fill_peers(req, hreq);
-        const auto scope = key_scope(hreq);
-        const bool admitted = !scope && operator_admits(hreq);
+        auto scope = key_scope(hreq);
+        if (mesh) scope = max_scope(scope, pin_attestation(hreq));
+        const bool admitted = !scope && operator_admits(hreq, mesh);
         req.authenticated = keyed() && (scope.has_value() || admitted);
         if (scope) req.auth_scope = *scope;
         else if (admitted) req.auth_scope = KeyScope::operator_;
@@ -1006,8 +1088,9 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * it out only const, so it would be copied and held twice. A multipart body (an image
      * upload) is read part by part, each into its own string, under the same limit. */
     auto read_and_bridge = [bridge, inflight, inflight_limit](const httplib::Request& q,
-                                                              httplib::Response& s,
-                                                              const httplib::ContentReader& read) {
+                                    httplib::Response& s,
+                                    const httplib::ContentReader& read,
+                                    bool mesh = false) {
         std::string body;
         std::vector<FormPart> form;
         /* Every byte appended is held against the budget until the handler is done with the
@@ -1067,7 +1150,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             }
             return;
         }
-        bridge(q, std::move(body), s, std::move(form));
+        bridge(q, std::move(body), s, std::move(form), mesh);
     };
 
     /* The preflight allows whatever headers it is asked about. Browser clients send more than
@@ -1088,8 +1171,8 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * ways a socket client can carry it, and, with CORS off, by its Origin: a browser lets any
      * page open a socket to any host, and CORS is what would otherwise keep another site's page
      * out. True when the upgrade may proceed; false with the refusal in `s`. */
-    auto socket_gate = [keyed, cors, key_ok, who, operator_admits](const httplib::Request& q,
-                                                    httplib::Response& s) -> bool {
+    auto socket_gate = [keyed, cors, key_ok, who, operator_admits, pin_attestation](const httplib::Request& q,
+                                                    httplib::Response& s, bool mesh) -> bool {
         auto refuse = [&](int status, const char* type, const std::string& why) {
             RAD_INFO("req refused from %s -> %d %s: %s", who(q).c_str(),
                      status, type, why.c_str());
@@ -1109,110 +1192,122 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         /* The websocket key channel (openai-insecure-api-key.<key> in Sec-WebSocket-Protocol)
          * is already one of the presented credentials key_ok resolves, so admission here is
          * exactly the HTTP gate's test. */
-        if (keyed() && !key_ok(q) && !operator_admits(q))
+        if (keyed() && !key_ok(q) && !operator_admits(q, mesh) &&
+            !(mesh && pin_attestation(q)))
             return refuse(401, "authentication_error", "invalid api key");
         return true;
     };
-    for (const std::string& path : router.socket_routes()) {
-        const SocketHandler h = *router.socket_for(path);
-        svr.WebSocket(
-            path,
-            [h, fill_peers, key_scope, keyed, operator_admits](const httplib::Request& hreq, httplib::ws::WebSocket& ws) {
-                HttpRequest req;
-                req.method = hreq.method;
-                req.path = hreq.path;
-                const auto scope = key_scope(hreq);
-                const bool admitted = !scope && operator_admits(hreq);
-                req.authenticated = keyed() && (scope.has_value() || admitted);
-                if (scope) req.auth_scope = *scope;
-                else if (admitted) req.auth_scope = KeyScope::operator_;
-                fill_peers(req, hreq);
-                for (auto& hd : hreq.headers) req.headers[hd.first] = hd.second;
-                for (auto& p : hreq.params) req.query[p.first] = p.second;
-                req.closed = [&hreq] { return hreq.is_connection_closed(); };
-                HttplibConn conn(ws);
-                try {
-                    h(req, conn);
-                } catch (const std::exception& e) {
-                    /* The path is client text and e.what() can carry some: both are log
-                     * vectors until sanitized, exactly as in the exception handler above. */
-                    RAD_ERR("server: %s on %s", log_sanitize(e.what()).c_str(),
-                            log_sanitize(req.path).c_str());
-                    conn.close(1011, "internal error");
-                }
-            },
-            /* `realtime` when it is offered, as OpenAI's server answers; otherwise none. */
-            [](const std::vector<std::string>& offered) -> std::string {
-                for (const auto& p : offered)
-                    if (p == "realtime") return p;
-                return std::string();
-            });
-    }
+    /* Every route registration, applied per listener: the operator's port wires with mesh
+     * false, the ADR-0076 ingress with mesh true. One wiring, one truth — the mesh dimension
+     * lives entirely inside the auth lambdas, never in divergent route tables. */
+    auto wire_server = [&](httplib::Server& srv, bool mesh) {
+        for (const std::string& path : router.socket_routes()) {
+            const SocketHandler h = *router.socket_for(path);
+            srv.WebSocket(
+                path,
+                [h, fill_peers, key_scope, keyed, operator_admits, pin_attestation, max_scope,
+                 mesh](const httplib::Request& hreq, httplib::ws::WebSocket& ws) {
+                    HttpRequest req;
+                    req.method = hreq.method;
+                    req.path = hreq.path;
+                    auto scope = key_scope(hreq);
+                    if (mesh) scope = max_scope(scope, pin_attestation(hreq));
+                    const bool admitted = !scope && operator_admits(hreq, mesh);
+                    req.authenticated = keyed() && (scope.has_value() || admitted);
+                    if (scope) req.auth_scope = *scope;
+                    else if (admitted) req.auth_scope = KeyScope::operator_;
+                    fill_peers(req, hreq);
+                    for (auto& hd : hreq.headers) req.headers[hd.first] = hd.second;
+                    for (auto& p : hreq.params) req.query[p.first] = p.second;
+                    req.closed = [&hreq] { return hreq.is_connection_closed(); };
+                    HttplibConn conn(ws);
+                    try {
+                        h(req, conn);
+                    } catch (const std::exception& e) {
+                        /* The path is client text and e.what() can carry some: both are log
+                         * vectors until sanitized, exactly as in the exception handler above. */
+                        RAD_ERR("server: %s on %s", log_sanitize(e.what()).c_str(),
+                                log_sanitize(req.path).c_str());
+                        conn.close(1011, "internal error");
+                    }
+                },
+                /* `realtime` when it is offered, as OpenAI's server answers; otherwise none. */
+                [](const std::vector<std::string>& offered) -> std::string {
+                    for (const auto& p : offered)
+                        if (p == "realtime") return p;
+                    return std::string();
+                });
+        }
 
-    /* The router routes every request, not httplib: registered under its own method, a route
-     * would make httplib answer the same path under another method 404, where the router answers
-     * 405 (http.h). So a request is answered here, before httplib routes it, unless a route takes
-     * it with a body to read: httplib hands its body reader only to a route's handler, so those
-     * routes are registered below and left to it. A request no route takes is answered without
-     * its body being read. */
-    svr.set_pre_routing_handler([&router, gate, socket_gate, bridge, who,
-                                 preflight](const httplib::Request& q, httplib::Response& s) {
-        /* A security-relevant header sent twice is a request built to be read two ways: this
-         * server reads the first copy, a proxy in front may read the last or join them, and any
-         * disagreement over a key, an Origin or the Host the keyless routes pin to depends on
-         * which reader you ask. Refuse the whole request rather than pick a reader.
-         * (Duplicated Content-Length is httplib's own rejection, in read_headers.) The lookup
-         * is case-insensitive, so `Authorization` beside `authorization` counts as two. */
-        for (const char* h : {"Host", "Authorization", "X-Api-Key", "Origin"}) {
-            if (q.get_header_value_count(h) > 1) {
-                RAD_INFO("req refused from %s -> 400 invalid_request_error: duplicate %s header",
-                         who(q).c_str(), h);
-                s.status = 400;
-                s.set_content(error_body(q.path, 400, "invalid_request_error",
-                                         std::string("the ") + h + " header was sent twice"),
-                              "application/json");
+        /* The router routes every request, not httplib: registered under its own method, a route
+         * would make httplib answer the same path under another method 404, where the router answers
+         * 405 (http.h). So a request is answered here, before httplib routes it, unless a route takes
+         * it with a body to read: httplib hands its body reader only to a route's handler, so those
+         * routes are registered below and left to it. A request no route takes is answered without
+         * its body being read. */
+        srv.set_pre_routing_handler([&router, gate, socket_gate, bridge, who,
+                                     preflight, mesh](const httplib::Request& q, httplib::Response& s) {
+            /* A security-relevant header sent twice is a request built to be read two ways: this
+             * server reads the first copy, a proxy in front may read the last or join them, and any
+             * disagreement over a key, an Origin or the Host the keyless routes pin to depends on
+             * which reader you ask. Refuse the whole request rather than pick a reader.
+             * (Duplicated Content-Length is httplib's own rejection, in read_headers.) The lookup
+             * is case-insensitive, so `Authorization` beside `authorization` counts as two. */
+            for (const char* h : {"Host", "Authorization", "X-Api-Key", "Origin",
+                                  "X-Vallum-Peer-Pin", "X-Vallum-Provenance"}) {
+                if (q.get_header_value_count(h) > 1) {
+                    RAD_INFO("req refused from %s -> 400 invalid_request_error: duplicate %s header",
+                             who(q).c_str(), h);
+                    s.status = 400;
+                    s.set_content(error_body(q.path, 400, "invalid_request_error",
+                                             std::string("the ") + h + " header was sent twice"),
+                                  "application/json");
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+            }
+            /* A WebSocket upgrade to a socket route is left to httplib, which then answers 101 and
+             * runs the route's socket handler. */
+            if (is_socket_upgrade(q) && router.socket_for(q.path))
+                return socket_gate(q, s, mesh) ? httplib::Server::HandlerResponse::Unhandled
+                                               : httplib::Server::HandlerResponse::Handled;
+            if (q.method == "OPTIONS") {
+                preflight(q, s);
                 return httplib::Server::HandlerResponse::Handled;
             }
-        }
-        /* A WebSocket upgrade to a socket route is left to httplib, which then answers 101 and
-         * runs the route's socket handler. */
-        if (is_socket_upgrade(q) && router.socket_for(q.path))
-            return socket_gate(q, s) ? httplib::Server::HandlerResponse::Unhandled
-                                     : httplib::Server::HandlerResponse::Handled;
-        if (q.method == "OPTIONS") {
-            preflight(q, s);
+            if (!gate(q, s, mesh)) return httplib::Server::HandlerResponse::Handled;
+            /* POST /ping is auth-exempt and ignores any body: answer directly here (closing the
+             * socket if an unauthenticated client sent a framed body) so it never buffers up to
+             * max_body_bytes or consumes the global inflight body budget. */
+            if (q.method == "POST" && q.path == "/ping") {
+                if (q.has_header("Transfer-Encoding") ||
+                    (q.has_header("Content-Length") && q.get_header_value("Content-Length") != "0"))
+                    s.set_header("Connection", "close");
+                bridge(q, std::string(), s, {}, mesh);
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            if (q.method != "GET" && q.method != "HEAD" && router.allows(q.method, q.path))
+                return httplib::Server::HandlerResponse::Unhandled;
+            bridge(q, std::string(), s, {}, mesh);
             return httplib::Server::HandlerResponse::Handled;
-        }
-        if (!gate(q, s)) return httplib::Server::HandlerResponse::Handled;
-        /* POST /ping is auth-exempt and ignores any body: answer directly here (closing the
-         * socket if an unauthenticated client sent a framed body) so it never buffers up to
-         * max_body_bytes or consumes the global inflight body budget. */
-        if (q.method == "POST" && q.path == "/ping") {
-            if (q.has_header("Transfer-Encoding") ||
-                (q.has_header("Content-Length") && q.get_header_value("Content-Length") != "0"))
-                s.set_header("Connection", "close");
-            bridge(q, std::string(), s);
-            return httplib::Server::HandlerResponse::Handled;
-        }
-        if (q.method != "GET" && q.method != "HEAD" && router.allows(q.method, q.path))
-            return httplib::Server::HandlerResponse::Unhandled;
-        bridge(q, std::string(), s);
-        return httplib::Server::HandlerResponse::Handled;
-    });
+        });
+        const auto with_body = [read_and_bridge, mesh](const httplib::Request& q, httplib::Response& s,
+                                                       const httplib::ContentReader& read) {
+            read_and_bridge(q, s, read, mesh);
+    };
     for (const auto& sig : router.routes()) {
         const size_t sp = sig.find(' ');
         const std::string method = sig.substr(0, sp), path = sig.substr(sp + 1);
-        if (method == "POST") svr.Post(path, read_and_bridge);
-        else if (method == "PUT") svr.Put(path, read_and_bridge);
-        else if (method == "PATCH") svr.Patch(path, read_and_bridge);
-        else if (method == "DELETE") svr.Delete(path, read_and_bridge);
+        if (method == "POST") srv.Post(path, with_body);
+        else if (method == "PUT") srv.Put(path, with_body);
+        else if (method == "PATCH") srv.Patch(path, with_body);
+        else if (method == "DELETE") srv.Delete(path, with_body);
     }
 
     /* What httplib answers itself (a malformed request, a body over the limit, a body sent to a
      * path its route pattern does not spell) has no body. Give such errors an OpenAI error object
      * like every other refusal; a response that already has a body (the router's 404 and 405,
      * the gate's 401) is left as it is. */
-    svr.set_error_handler([cors](const httplib::Request& req, httplib::Response& res) {
+    srv.set_error_handler([cors](const httplib::Request& req, httplib::Response& res) {
         if (!res.body.empty()) return httplib::Server::HandlerResponse::Unhandled;
         if (cors) res.set_header("Access-Control-Allow-Origin", "*");
         const std::string type = res.status == 404 ? "not_found_error"
@@ -1224,6 +1319,30 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                         "application/json");
         return httplib::Server::HandlerResponse::Handled;
     });
+    };
+
+    wire_server(svr, false);
+    if (o.mesh_port > 0) wire_server(impl_->mesh_svr, true);
+
+
+    /* The mesh ingress binds loopback only, always, whatever the operator's port binds —
+     * tunnel traffic is local by the time the bridge hands it over, and a mesh listener
+     * answering a routable address would be the bridge's job done wrong. A failed bind fails
+     * CLOSED: no listener, no mesh access, and the error names it — never a silent fallthrough
+     * to treating mesh traffic as operator traffic, which is the inversion this ADR exists
+     * to prevent. */
+    if (o.mesh_port > 0) {
+        if (!impl_->mesh_svr.bind_to_port("127.0.0.1", o.mesh_port)) {
+            RAD_ERR("server: cannot bind the mesh ingress on 127.0.0.1:%d — mesh peers will "
+                    "have no access until it can; the operator's port is unaffected",
+                    o.mesh_port);
+        } else {
+            impl_->mesh_bound_port.store(o.mesh_port);
+            RAD_INFO("server: mesh ingress listening on http://127.0.0.1:%d "
+                     "(pin attestation and bearer keys only — never keyless)", o.mesh_port);
+            impl_->mesh_thread = std::thread([this] { impl_->mesh_svr.listen_after_bind(); });
+        }
+    }
 
     /* Bind once: binding a named port and then any port would leave the first socket bound and
      * unused. */
@@ -1237,7 +1356,13 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     RAD_INFO("server: listening on http://%s:%d (%d threads, up to %zu)", o.host.c_str(), port,
              nt, most);
     if (o.keyless_remote_access) warn_keyless_remote_access(o.host, port);
-    return svr.listen_after_bind() ? RAD_OK : RAD_E_IO;
+    const bool ok = svr.listen_after_bind();
+    /* The mesh thread's captures are this frame's own lambdas: it must be reaped HERE, before
+     * the frame dies — a join in stop() would race the frame's end, and a thread left running
+     * past return is use-after-free on every one of them. */
+    impl_->mesh_svr.stop();
+    if (impl_->mesh_thread.joinable()) impl_->mesh_thread.join();
+    return ok ? RAD_OK : RAD_E_IO;
 }
 
 }  /* namespace server */

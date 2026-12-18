@@ -309,6 +309,9 @@ struct ServerOptions {
      * shares one ring across serving modes — tests override this so each fixture's server is a
      * box of its own rather than one more tenant of the shared process-wide file. */
     std::string keyring_path;
+    /* ADR-0076's mesh ingress — see TransportOptions. 0 keeps the single listener. */
+    int         mesh_port = 0;
+    std::string provenance_file;
     /* --memory-url: a rad-memory sidecar's loopback base URL. Chat completions are augmented
      * with retrieved memory before parsing and their answers archived back after completion;
      * every failure degrades to serving without memory, never to a refusal. Empty: stateless. */

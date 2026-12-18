@@ -35,6 +35,16 @@ static int64_t now_unix() {
                std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+/* A pin fingerprint is exactly 64 lowercase hex characters — the full SHA3-256 of the peer's
+ * canonical vallum pin string. Rejecting other shapes at registration keeps typo'd pins out
+ * of the ring, where they would sit inert forever while the operator believed a peer pinned. */
+static bool pin_shape_valid(const std::string& pin) {
+    if (pin.size() != 64) return false;
+    for (const char c : pin)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
+}
+
 /* Key material randomness: getrandom(2) first, /dev/urandom as the fallback. std::random_device
  * is deliberately not in the chain — on the platforms this engine ships to it is the same
  * urandom read with more ceremony, and a credential's entropy source should be auditable in
@@ -168,6 +178,33 @@ void Keyring::load_locked() {
             }
     }
 
+    if (root.contains("pins") && root["pins"].is_array()) {
+        size_t pin_dropped = 0;
+        for (const json& p : root["pins"]) {
+            try {
+                PinRecord rec;
+                rec.info.name = p.at("name").get<std::string>();
+                rec.info.pin = p.at("pin").get<std::string>();
+                const std::string scope_text = p.at("scope").get<std::string>();
+                if (!key_scope_parse(scope_text, rec.info.scope) ||
+                    !name_valid(rec.info.name) || !pin_shape_valid(rec.info.pin)) {
+                    ++pin_dropped;
+                    continue;
+                }
+                rec.info.created_unix = p.contains("created") && p["created"].is_number()
+                                            ? p["created"].get<int64_t>() : 0;
+                rec.info.last_used_unix = p.contains("last_used") && p["last_used"].is_number()
+                                              ? p["last_used"].get<int64_t>() : 0;
+                by_pin_[rec.info.pin] = rec;
+            } catch (const std::exception&) {
+                ++pin_dropped;
+            }
+        }
+        if (pin_dropped)
+            RAD_WARN("keyring: %zu malformed pin entr%s in %s ignored", pin_dropped,
+                     pin_dropped == 1 ? "y" : "ies", path_.c_str());
+    }
+
     size_t dropped = 0;
     for (const json& k : root["keys"]) {
         try {
@@ -209,6 +246,17 @@ bool Keyring::persist_locked() {
         k["last_used"] = rec.info.last_used_unix;
         keys.push_back(k);
     }
+    json pins = json::array();
+    for (const auto& kv : by_pin_) {
+        const PinRecord& rec = kv.second;
+        json p;
+        p["name"] = rec.info.name;
+        p["pin"] = rec.info.pin;
+        p["scope"] = key_scope_name(rec.info.scope);
+        p["created"] = rec.info.created_unix;
+        p["last_used"] = rec.info.last_used_unix;
+        pins.push_back(p);
+    }
     json tomb = json::array();
     for (const auto& kv : bootstrap_tombstones_) tomb.push_back(kv.first);
     json root;
@@ -216,6 +264,7 @@ bool Keyring::persist_locked() {
     root["bootstrap_imported"] = bootstrap_imported_;
     root["bootstrap_tombstones"] = tomb;
     root["keys"] = keys;
+    root["pins"] = pins;
 
     if (loaded_corrupt_) {
         /* Never overwrite evidence: the corrupt original moves aside exactly once. */
@@ -248,17 +297,18 @@ std::optional<CreatedKey> Keyring::create_locked(const std::string& name, KeySco
         if (err) *err = "key names are 1-64 characters of [A-Za-z0-9._-]";
         return std::nullopt;
     }
-    if (find_by_name_locked(name)) {
+    if (find_by_name_locked(name) || find_pin_by_name_locked(name)) {
         if (err) *err = "a key named '" + name + "' already exists";
         return std::nullopt;
     }
-    /* The ring's first key is always operator scope: a service-first ring would make remote
-     * administration impossible short of editing the file on the box — a lockout minted by
-     * the very API meant to prevent one. */
-    if (by_digest_.empty() && scope != KeyScope::operator_) {
+    /* The ring's first credential is always operator scope: a service-first ring would make
+     * remote administration impossible short of editing the file on the box — a lockout
+     * minted by the very API meant to prevent one. The population is keys and pins as one:
+     * an operator pin already registered is administration, and service keys may follow it. */
+    if (operator_count_locked() == 0 && scope != KeyScope::operator_) {
         if (err)
-            *err = "the ring's first key must be operator scope — mint the operator key first, "
-                   "then service keys under it";
+            *err = "the ring's first credential must be operator scope — mint the operator key "
+                   "or register the operator pin first, then service credentials under it";
         return std::nullopt;
     }
 
@@ -295,9 +345,9 @@ Keyring::RevokeOutcome Keyring::revoke(const std::string& name, std::string* err
         if (err) *err = "no key named '" + name + "'";
         return RevokeOutcome::absent;
     }
-    if (by_digest_.size() == 1) {
+    if (by_digest_.size() + by_pin_.size() == 1) {
         if (err)
-            *err = "'" + name + "' is the ring's last key — emptying the ring would "
+            *err = "'" + name + "' is the ring's last credential — emptying the ring would "
                    "fail the deployment open. Create its replacement first, then "
                    "revoke; retiring the ring itself is deleting the file on the box.";
         return RevokeOutcome::invariant_refused;
@@ -305,17 +355,12 @@ Keyring::RevokeOutcome Keyring::revoke(const std::string& name, std::string* err
     /* The operator-presence invariant: a ring without an operator key is a deployment
      * no one can administer short of the file. Service keys may come and go; the last
      * operator key may not. */
-    if (rec->info.scope == KeyScope::operator_) {
-        size_t operators = 0;
-        for (const auto& kv : by_digest_)
-            if (kv.second.info.scope == KeyScope::operator_) ++operators;
-        if (operators == 1) {
-            if (err)
-                *err = "'" + name + "' is the ring's last operator key — revoking it "
-                       "would end remote administration. Create its operator-scope "
-                       "replacement first, then revoke.";
-            return RevokeOutcome::invariant_refused;
-        }
+    if (rec->info.scope == KeyScope::operator_ && operator_count_locked() == 1) {
+        if (err)
+            *err = "'" + name + "' is the ring's last operator credential — revoking it "
+                   "would end remote administration. Create its operator-scope "
+                   "replacement first, then revoke.";
+        return RevokeOutcome::invariant_refused;
     }
     const std::string digest = rec->digest_hex;
     const Record snapshot = *rec;
@@ -387,7 +432,128 @@ bool Keyring::has(const std::string& name) const {
 
 size_t Keyring::size() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return by_digest_.size();
+    return by_digest_.size() + by_pin_.size();
+}
+
+/* The invariant population is keys and pins as one (ADR-0076 §6): authority is authority,
+ * however it is proven. */
+size_t Keyring::operator_count_locked() const {
+    size_t n = 0;
+    for (const auto& kv : by_digest_)
+        if (kv.second.info.scope == KeyScope::operator_) ++n;
+    for (const auto& kv : by_pin_)
+        if (kv.second.info.scope == KeyScope::operator_) ++n;
+    return n;
+}
+
+const Keyring::PinRecord* Keyring::find_pin_by_name_locked(const std::string& name) const {
+    for (const auto& kv : by_pin_)
+        if (kv.second.info.name == name) return &kv.second;
+    return nullptr;
+}
+
+/* ------------------------------------------------------------- pin entries (ADR-0076) */
+
+bool Keyring::register_pin(const std::string& name, const std::string& pin, KeyScope scope,
+                           std::string* err) {
+    if (!name_valid(name)) {
+        if (err) *err = "pin names are 1-64 characters of letters, digits, '-' or '_'";
+        return false;
+    }
+    if (!pin_shape_valid(pin)) {
+        if (err)
+            *err = "a pin is the peer's 64-character lowercase hex SHA3-256 fingerprint — "
+                   "copy it from `vallum pin` on the peer, or from the pin column of its "
+                   "mesh peers listing";
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (find_by_name_locked(name) || find_pin_by_name_locked(name)) {
+        if (err) *err = "a credential named '" + name + "' is already in the ring";
+        return false;
+    }
+    if (by_pin_.count(pin)) {
+        if (err)
+            *err = "that pin is already registered as '" + by_pin_.at(pin).info.name +
+                   "' — one identity, one entry; revoke the old registration first if the "
+                   "name should change";
+        return false;
+    }
+    /* Symmetric with key creation: the first credential registered is operator scope, or the
+     * ring would hold authority nobody can wield. */
+    if (operator_count_locked() == 0 && scope != KeyScope::operator_) {
+        if (err)
+            *err = "the ring's first credential must be operator scope — register the operator "
+                   "pin or mint the operator key first, then service credentials under it";
+        return false;
+    }
+    PinRecord rec;
+    rec.info.name = name;
+    rec.info.pin = pin;
+    rec.info.scope = scope;
+    rec.info.created_unix = now_unix();
+    by_pin_[pin] = rec;
+    if (!persist_locked()) {
+        by_pin_.erase(pin);
+        if (err) *err = "persisting the keyring failed — the pin was not registered";
+        return false;
+    }
+    return true;
+}
+
+std::optional<PinInfo> Keyring::pin_scope(const std::string& pin_fingerprint) {
+    if (pin_fingerprint.empty()) return std::nullopt;
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = by_pin_.find(pin_fingerprint);
+    if (it == by_pin_.end()) return std::nullopt;
+    it->second.info.last_used_unix = now_unix();
+    const PinInfo info = it->second.info;
+    /* As with keys: attestation freshness reaches disk on the next mutation, not per-request. */
+    return info;
+}
+
+Keyring::RevokeOutcome Keyring::revoke_pin(const std::string& name, std::string* err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const PinRecord* found = find_pin_by_name_locked(name);
+    if (!found) {
+        if (err) *err = "no pin named '" + name + "'";
+        return RevokeOutcome::absent;
+    }
+    if (by_digest_.size() + by_pin_.size() == 1) {
+        if (err)
+            *err = "'" + name + "' is the ring's last credential — emptying the ring would "
+                   "fail the deployment open. Create its replacement first, then revoke.";
+        return RevokeOutcome::invariant_refused;
+    }
+    if (found->info.scope == KeyScope::operator_ && operator_count_locked() == 1) {
+        if (err)
+            *err = "'" + name + "' is the ring's last operator credential — revoking it "
+                   "would end remote administration. Create its operator-scope "
+                   "replacement first, then revoke.";
+        return RevokeOutcome::invariant_refused;
+    }
+    const std::string pin = found->info.pin;
+    const PinRecord snapshot = *found;
+    by_pin_.erase(pin);
+    if (!persist_locked()) {
+        by_pin_[pin] = snapshot;
+        if (err) *err = "persisting the keyring failed — the pin is unchanged";
+        return RevokeOutcome::io_error;
+    }
+    return RevokeOutcome::ok;
+}
+
+std::vector<PinInfo> Keyring::list_pins() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<PinInfo> out;
+    out.reserve(by_pin_.size());
+    for (const auto& kv : by_pin_) out.push_back(kv.second.info);
+    /* The same stability rule as keys: birth order, names breaking ties. */
+    std::sort(out.begin(), out.end(), [](const PinInfo& a, const PinInfo& b) {
+        if (a.created_unix != b.created_unix) return a.created_unix < b.created_unix;
+        return a.name < b.name;
+    });
+    return out;
 }
 
 bool Keyring::import_bootstrap(const std::string& plaintext_key, KeyScope scope) {
@@ -407,7 +573,9 @@ bool Keyring::import_bootstrap(const std::string& plaintext_key, KeyScope scope)
         return false;
     }
 
-    const auto name_taken = [this](const std::string& n) { return find_by_name_locked(n) != nullptr; };
+    const auto name_taken = [this](const std::string& n) {
+        return find_by_name_locked(n) != nullptr || find_pin_by_name_locked(n) != nullptr;
+    };
     std::string name = "bootstrap";
     for (int i = 2; name_taken(name) && i < 100; i++) name = "bootstrap-" + std::to_string(i);
     if (name_taken(name)) {
