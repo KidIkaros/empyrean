@@ -69,13 +69,13 @@ function colorize(enable: boolean, code: string, s: string): string {
 }
 
 export function formatHelpText(): string {
-  return `radtui — Radiance Control Center & Post-Quantum Tunnel (RX 9060 XT)
+  return `radtui — Empyrean Control Center & Post-Quantum Tunnel (RX 9060 XT)
 
 Usage:
   radtui                          Open the 6-Tab Workspace TUI (1-6 Tabs, Ctrl+K Palette, ? Help)
 
 Server & Model Lifecycle:
-  radtui start [preset]           Start Radiance (interactive picker if preset omitted)
+  radtui start [preset]           Start Empyrean (interactive picker if preset omitted)
     --tailnet                     Bind directly to Tailscale IP (100.x.y.z) for tailnet clients
     --lan                         Bind 0.0.0.0 (reachable on LAN IP + Tailscale IP + localhost)
     --localhost                   Bind 127.0.0.1 only (private to this machine)
@@ -84,13 +84,13 @@ Server & Model Lifecycle:
     --ctx N                       Context window override (default 65536)
     --kv i8|i4r|bf16              KV cache quantization override
     --api-key KEY                 Require Bearer password (passed via RADIANCE_API_KEY env)
-  radtui stop [--force]           Cleanly stop Radiance and free GPU VRAM
+  radtui stop [--force]           Cleanly stop Empyrean and free GPU VRAM
   radtui status [--json]          Show running state, VRAM, live /stats, Tailscale, Tunnel & URLs
   radtui test                     Run live /health, /v1/models, /stats, and 1-shot reply test
 
 OMH (oh-my-hermes) Synergy:
   radtui omh [preset] [opts]      Start model (if needed), launch local OMH/Hermes, clean stop on exit
-    --keep-alive                  Leave Radiance running after OMH exits
+    --keep-alive                  Leave Empyrean running after OMH exits
     --profile PATH                Use specific HERMES_HOME (default ~/.hermes/profiles/omh-tui)
     -- <hermes-args>              Pass extra flags directly to 'hermes chat' (e.g. -- -Q -q "hi")
   radtui hermes ...               Alias for 'radtui omh'
@@ -104,7 +104,7 @@ Endpoints, Vallum PQC Tunnel & Agent Tools:
   radtui tunnel serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon]
                                   Start post-quantum encrypted reverse proxy (decaf448+sntrup761+HQC)
   radtui tunnel connect <host:port> --peer <pin> [--listen 127.0.0.1:8098]
-                                  Connect a workstation to a remote Radiance server via Vallum 0x0007
+                                  Connect a workstation to a remote Empyrean server via Vallum 0x0007
   radtui tunnel stop              Stop background Vallum PQC tunnel daemon
   radtui https enable|disable|status [--https-port 8443]
                                   Expose local :8098 over Tailscale TLS without changing port 443
@@ -153,7 +153,7 @@ Diagnostics & Guides:
 
 export function formatGuideText(): string {
   return `====================================================================
-  Radiance & OMH Quick Cheat Sheet (RX 9060 XT · 16 GiB VRAM)
+  Empyrean & OMH Quick Cheat Sheet (RX 9060 XT · 16 GiB VRAM)
 ====================================================================
 
 1. Best Daily Models (Native Auto-Switch & Idle VRAM Unload Included)
@@ -170,8 +170,8 @@ export function formatGuideText(): string {
    radtui fleet status | reload        Inspect resident/standby models or hot-reload fleet.yaml
    radtui https enable                 Expose HTTPS URL via Tailscale (:8443 -> :8098)
    radtui omh qwen38                   Start Qwen 3.8 27B -> open OMH -> auto-stop on exit
-   radtui omh qwen38 --keep-alive      Keep Radiance loaded after OMH exits
-   radtui stop                         Stop Radiance manually and free GPU VRAM
+   radtui omh qwen38 --keep-alive      Keep Empyrean loaded after OMH exits
+   radtui stop                         Stop Empyrean manually and free GPU VRAM
 
 3. Server Management & Live Check
    radtui start                        Pick a model interactively and start in background
@@ -263,7 +263,7 @@ export async function cmdDoctor(cfg: RadTuiUserConfig, asJson: boolean): Promise
   }
 
   const useColor = Boolean(process.stdout.isTTY)
-  console.log(colorize(useColor, C.bold, "Radiance Diagnostics (radtui doctor)\n"))
+  console.log(colorize(useColor, C.bold, "Empyrean Diagnostics (radtui doctor)\n"))
   for (const ch of checks) {
     const badge =
       ch.status === "pass"
@@ -350,7 +350,7 @@ export async function cmdStatus(cfg: RadTuiUserConfig, asJson: boolean, fullPin 
 export async function cmdUrl(cfg: RadTuiUserConfig): Promise<number> {
   const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   const info = buildEndpointInfo(cfg, tel)
-  console.log("Radiance API Endpoints:")
+  console.log("Empyrean API Endpoints:")
   if (info.bindWarning) {
     console.log(`  ⚠ Reachability    : ${info.bindWarning}`)
   }
@@ -455,7 +455,7 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
   const presets = discoverPresets()
   if (!target) {
     if (process.stdin.isTTY && process.stdout.isTTY) {
-      const picked = await pickPresetInteractive(presets, "Choose a Radiance model to start:")
+      const picked = await pickPresetInteractive(presets, "Choose an Empyrean model to start:")
       if (!picked) {
         console.log("Cancelled.")
         return 1
@@ -645,7 +645,7 @@ export async function cmdOmh(cfg: RadTuiUserConfig, args: string[]): Promise<num
   const cleanup = async () => {
     if (cleaned || wasAlreadyRunning || keepAlive) return
     cleaned = true
-    console.log("\nStopping Radiance to free GPU VRAM...")
+    console.log("\nStopping Empyrean to free GPU VRAM...")
     await cmdStop([])
   }
 

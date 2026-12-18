@@ -53,7 +53,7 @@ function telemetryValue(mode: TelemetryMode): string {
 
 function telemetryDetail(mode: TelemetryMode): string {
   if (mode === "passive") {
-    return "Passive mode never probes Radiance over HTTP automatically. radtui uses sysfs GPU data, process/PID state, and local logs only. Manual diagnostics still probe when you explicitly run them."
+    return "Passive mode never probes Empyrean over HTTP automatically. radtui uses sysfs GPU data, process/PID state, and local logs only. Manual diagnostics still probe when you explicitly run them."
   }
   if (mode === "debug") {
     return "Debug mode keeps authenticated API telemetry at a fast 1.2 second cadence and is intended for active troubleshooting. It can expose timing noise and should not be the everyday mode."

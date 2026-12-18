@@ -181,14 +181,14 @@ export function matchRecipeForHfRepo(
     if (hay.includes("qwen4")) {
       return {
         recipe: has("qwen4-35b-a3b-iq6r-df2.recipe") || has("qwen4") || "(pack-as-is)",
-        note: "HF Safetensors Qwen4 — auto-converts with Radiance IQR/DF2 recipe.",
+        note: "HF Safetensors Qwen4 — auto-converts with Empyrean IQR/DF2 recipe.",
         convertSupported: true,
       }
     }
     if (hay.includes("3.8") || hay.includes("27b")) {
       return {
         recipe: has("q38-27b") || has("qwen3") || "(pack-as-is)",
-        note: "HF Safetensors Qwen 3.8 — auto-converts with Radiance recipe.",
+        note: "HF Safetensors Qwen 3.8 — auto-converts with Empyrean recipe.",
         convertSupported: true,
       }
     }

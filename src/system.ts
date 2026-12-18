@@ -1799,7 +1799,7 @@ export function discoverConvertSources(recipes: RecipeItem[]): ConvertSource[] {
                 "token_embd.weight=cast:dtype=bf16",
               ]
             : ["*.weight=cast:dtype=bf16"]
-        compatNote = "HF F16 LFM3 — auto-casts F16 non-quant weights to BF16 for Radiance."
+        compatNote = "HF F16 LFM3 — auto-casts F16 non-quant weights to BF16 for Empyrean."
       }
 
       sources.push({
@@ -2844,7 +2844,7 @@ export function buildOmhConfigSnippets(
 
   const remoteYaml = [
     "# On your second workstation (~/.hermes/profiles/omh-tui/config.yaml):",
-    `  - name: Radiance RX 9060 XT (${modeLabel})`,
+    `  - name: Empyrean RX 9060 XT (${modeLabel})`,
     `    base_url: ${remoteBase}`,
     "    key_env: RADIANCE_API_KEY",
     `    model: ${info.modelId}`,
@@ -3547,7 +3547,7 @@ export function generateSystemdUnit(opts: { preset: string; bindFlag: string; po
   const radtuiEntry = join(PATHS.appRoot, "src", "index.ts")
   const execFlags = [opts.preset || "qwen38", opts.bindFlag || "--lan", "--port", String(opts.port || 8098)].join(" ")
   return `[Unit]
-Description=Radiance RX 9060 XT Inference Server (${opts.preset || "qwen38"})
+Description=Empyrean RX 9060 XT Inference Server (${opts.preset || "qwen38"})
 After=network-online.target
 
 [Service]

@@ -1246,7 +1246,7 @@ export function createRadTuiApp(
       }
       case "stop_server": {
         ctx.confirmDialog = {
-          title: "Stop Radiance Server",
+          title: "Stop Empyrean Server",
           message: "Stop the running server and free VRAM? In-flight sessions drop.",
           onConfirm: () => stopActiveServer(Boolean(params.force)),
         }
@@ -1349,7 +1349,7 @@ export function createRadTuiApp(
     const [topRect, tabsRect, ruleRect, bodyRect, footerRect] = split(frame.rect, "rows", [1, 1, 1, -1, 1])
 
     if (topRect) {
-      const leftBrand = "  Radiance"
+      const leftBrand = "  Empyrean"
       text(frame, topRect.x, topRect.y, leftBrand, frame.theme.primary)
 
       const activePreset = ctx.models.presets.find(
@@ -1825,7 +1825,7 @@ export function createRadTuiApp(
         frame,
         {
           id: "help-dialog",
-          title: " Radiance Keymap & Quick Guide ",
+          title: " Empyrean Keymap & Quick Guide ",
           open: ctx.helpOpen,
           dismissible: true,
           onOpenChange: (open) => (ctx.helpOpen = open),

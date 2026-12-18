@@ -103,7 +103,12 @@ test("discoverPresets parses placement accurately and filterMatchingRecipes narr
   const fleetQwen = parseFleetYamlModels(PATHS.fleetYaml).find((e) => e.id === "qwen38" || e.aliases.includes("qwen38"))
   assert.ok(fleetQwen)
   assert.equal(qwen38.radPath, fleetQwen.radPath)
-  assert.ok(qwen38.radPath.includes("/.local/share/radiance/fast/"))
+  // canonical is empyrean post-rebrand-migration; the radiance spelling is the
+  // symlink-bridged pre-migration layout — both are the same directory
+  assert.ok(
+    qwen38.radPath.includes("/.local/share/empyrean/fast/") || qwen38.radPath.includes("/.local/share/radiance/fast/"),
+    `expected local-share fast/ placement, got ${qwen38.radPath}`,
+  )
   assert.ok((qwen38.copies?.length ?? 0) >= 2, `expected primary + backup copies, got ${JSON.stringify(qwen38.copies)}`)
   assert.ok(qwen38.copies?.some((c) => c.primary && c.path === qwen38.radPath))
   assert.ok(qwen38.copies?.some((c) => !c.primary && c.path.includes("/mnt/")))
@@ -357,7 +362,7 @@ test("6-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, Settings, and ? he
   app.press("?")
   app.settle()
   const helpScreen = app.screen().join("\n")
-  assert.ok(helpScreen.includes("Radiance Keymap & Quick Guide"), `Expected keymap dialog in:\n${helpScreen}`)
+  assert.ok(helpScreen.includes("Empyrean Keymap & Quick Guide"), `Expected keymap dialog in:\n${helpScreen}`)
   app.press("escape")
   app.settle()
   app.press("q")

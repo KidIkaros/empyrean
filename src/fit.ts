@@ -751,7 +751,7 @@ export function detectHardwareProfile(tel?: TelemetrySnapshot): HardwareProfile 
     ramFreeGiB,
     gpuBwGBs,
     cpuCores: Math.max(1, cpus().length),
-    backend: "Radiance HIP (gfx1200)",
+    backend: "Empyrean HIP (gfx1200)",
   }
 }
 
