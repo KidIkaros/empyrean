@@ -1487,6 +1487,37 @@ test("blind-stop guard: fleet-visible telemetry never enters the single-model sw
   )
 })
 
+test("initial selection lands on the resident model, not the first row", async () => {
+  const ctx = createAppContext()
+  ctx.telemetry.apiReady = true
+  ctx.telemetry.serverTarget = "fleet"
+  ctx.telemetry.fleet = {
+    version: "2.10.1",
+    uptimeS: 42,
+    models: [
+      /* qwen38 is the FIRST preset in the fixture library order — the pre-fix initial
+       * selection (listItems[0]) lands on it. It is cold here, so it must NOT be chosen. */
+      { id: "qwen3.8-27b-iq3r-s-v4", state: "cold", inFlight: 0, waiting: 0, aliases: ["qwen38"], placement: "vram" },
+      /* resident but NOT first in preset order — only the live-first rule finds it */
+      { id: "gemma4-e4b-w4a8", state: "resident", inFlight: 0, waiting: 0, aliases: ["gemma4"], placement: "vram" },
+    ],
+  }
+  const app = createTestApp({
+    columns: 100,
+    rows: 30,
+    ...createRadTuiApp(ctx, { headless: true }),
+  })
+  app.settle()
+  app.settle()
+  const gemmaPreset = ctx.models.presets.find((p) => p.id === "gemma4")
+  assert.ok(gemmaPreset, "gemma4 preset must exist in the fixture library")
+  assert.equal(
+    ctx.models.selectedId,
+    gemmaPreset.id,
+    `initial selection must prefer the resident model over the first row, got ${ctx.models.selectedId}`,
+  )
+})
+
 test("typeahead never hijacks registry letters: s on a list containing an s-row fires start, no selection jump", () => {
   /* 2026-12-17: the framework Listbox typeahead consumed char keys matching row names —
    * with StartLux in the library, pressing s jumped the selection to it and the start

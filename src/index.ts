@@ -233,6 +233,7 @@ export function createAppContext(): RadTuiAppContext {
     models: {
       presets,
       selectedId: presets[0]?.id ?? "",
+      liveFocusDone: false,
       showExtraRad: false,
       advancedOpen: false,
       busyMessage: "",

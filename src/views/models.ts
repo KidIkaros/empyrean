@@ -15,6 +15,7 @@ import { renderSemanticButton, shouldActivateListValue } from "../ui.ts"
 export interface ModelsState {
   presets: PresetItem[]
   selectedId: string
+  liveFocusDone: boolean
   showExtraRad: boolean
   advancedOpen: boolean
   busyMessage: string
@@ -147,6 +148,23 @@ export function renderModelsView(
     value: p.id,
     label: shortListLabel(p),
   }))
+
+  /* One-shot live-first focus: selectedId initializes to the first preset at creation —
+   * before telemetry exists there is nothing better to pick. When fleet telemetry first
+   * arrives, re-point the selection ONCE at the resident model: the operator's first
+   * question is "what is running?", not "what is alphabetically first?". One-shot on
+   * purpose — after this, the cursor is the operator's, and a later load must never yank
+   * it. The tradeoff is accepted: a keypress in the first second before telemetry lands
+   * can be overridden once; the consequence is trivial and the race window is small. */
+  if (!st.liveFocusDone && tel.fleet) {
+    st.liveFocusDone = true
+    const live = visible.find((p) => {
+      const fm = matchFleetEntry(p, tel)
+      const s = fm?.state?.toLowerCase() ?? ""
+      return s === "resident" || s === "open"
+    })
+    if (live) st.selectedId = live.id
+  }
 
   if (!listItems.some((i) => i.value === st.selectedId)) {
     st.selectedId = listItems[0]?.value ?? ""
