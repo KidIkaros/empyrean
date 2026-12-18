@@ -475,3 +475,23 @@ Operational lessons:
   but delicate (real user data shares the namespace) — compaction distills it over time.
 - preload/ttl/park are DEFAULTS-or-model keys, warm-up is a SERVER key — the strict
   validator tells you at file:line when you guess wrong, and now says where they belong.
+
+## ADR-0076 mesh attestation — LIVE IN PRODUCTION (deployed 2026-12-18)
+
+- Port layout: 8098 main (keyless loopback operator — adjudicated posture), 8099 mesh
+  ingress (never keyless — pin attestation or bearer keys only, no socket identity).
+- radcore-tunnel.service (systemd user) serves `tunnel serve --listen 0.0.0.0:9443
+  --target 127.0.0.1:8099 --mesh-attest`. Mesh peers authenticate by handshake identity
+  alone — no bearer keys needed inside the tunnel (they compose harmlessly if presented).
+- Pins are keyring entries: `/admin/pins` register/list/revoke, plaintext public material,
+  service or operator scope. `radcore tunnel pin-fingerprints` prints exactly what to
+  register for a new peer. Fingerprint = SHA3-256 of the canonical `vallum1:` public line.
+- The provenance token at ~/.cache/empyrean/mesh-provenance (0600) is provisioned once by
+  radcore at tunnel-serve startup; the fleet reads it lazily. If attestation fails
+  everywhere, check that file exists and matches what radcore reads — never regenerate it
+  while the fleet runs expecting the old one.
+- Connections without a valid VALLUM-ATTEST prelude on 8099 close silently (byte-by-byte
+  reader never consumes client HTTP). A plaintext HTTP probe of 8099 getting disconnected
+  is correct behavior, not a bug.
+- Revocation is immediate per-request — deleting a pin kills its authority on the very
+  next request, connections already open included.
