@@ -350,3 +350,29 @@ qwen38 (64K), where batches fit comfortably. Trigger condition is narrow (small-
 as default when a compaction comes due); proper fix is sizing batches against the target
 model's actual context, or a --memory-model pin in the systemd unit. The TUI settings
 view now surfaces compactor_errors, so recurrence is visible rather than silent.
+
+## Dogfooding round 2026-12-18 — what was fixed and what was learned
+
+Fixed (all committed):
+- dashboard key handoff: `scripts/rx9060xt-serve.sh dashboard` opens the operator UI with
+  the key in the URL fragment (never sent to server/logs); the page moves it to
+  localStorage and strips it from history. The dialog now says where the key lives.
+- fleet per-model keys misplaced under server:/memory: now produce "X is a per-model key;
+  put it under the model or defaults:" — before, a bare "not a server key".
+- memory retrieval relevance gating: bm25 floor -4.0 OR term coverage (>=2 terms, >=50%).
+  Formatting tokens (one/word/sentence/answer/brief/short/paragraph) are stopwords now —
+  they cross-match every similarly-phrased probe past the bm25 floor. Verified: novel
+  questions inject NOTHING (prompt 20 tokens vs 400+ before), genuine recall unaffected.
+
+Operational lessons:
+- NEVER verify memory behavior with semantically-self-referential probes: every probe
+  archives itself, so the second run of any probe matches the first — measurement is
+  confounded by design. Use fresh topics each time, or measure retrieve() directly.
+- bm25 scores are corpus-scale dependent: a floor calibrated on the production store
+  (thousands of entries) breaks tiny test stores. The term-coverage path is the
+  corpus-independent half of the gate — do not remove it.
+- test pollution accumulates in the default memory namespace (capital-of-X probes etc).
+  It is mostly harmless now that the gate filters noise; selective cleanup is possible
+  but delicate (real user data shares the namespace) — compaction distills it over time.
+- preload/ttl/park are DEFAULTS-or-model keys, warm-up is a SERVER key — the strict
+  validator tells you at file:line when you guess wrong, and now says where they belong.
