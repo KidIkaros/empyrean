@@ -19,6 +19,30 @@
   live fleet start when memory behavior changes. The server's own startup log prints the
   real memory budget table — calibrate estimators against it, never against assumptions.
 
+## The keyring — api credentials are scoped, revocable, server-generated (added 2026-12-18)
+
+- `rad-<64hex>` keys with operator/service scopes live in `<state>/keyring.json` (0600);
+  at rest only domain-separated SHA3-256 digests (`"radiance-keyring/v1" ‖ key`). The
+  static config api-key bootstraps in ONCE as a revocable operator key named `bootstrap`,
+  tombstoned per digest — once a ring is wired, the static key is never a live check.
+- Two invariants enforced in core/server/keyring.cpp — do not weaken them: the ring never
+  empties through revocation (empty ring = OPEN deployment, fail-open), and the first key
+  is always operator scope (service-first = remote lockout). Both refuse with create-first-
+  then-revoke remedies. Retiring the ring deliberately = deleting the file on the box.
+- Scope consumption: guards read `req.auth_scope`, NEVER `authenticated` (a service key sets
+  that too). `Server::operator_admitted` / fleet `operator_ok` are the two predicates; the
+  loopback-keyless admit and in-process dispatch (raw_peer empty — no socket can produce it)
+  count as operator scope. Admin/state-changing routes are operator-only; inference routes
+  answer any authenticated key.
+- TEST ISOLATION IS LOAD-BEARING: the ring is a per-box singleton in production, so every
+  test fixture sets `ServerOptions::keyring_path` / `FleetConfig::keyring_path` to
+  `radtest::unique_keyring_path()`. Without it one case's bootstrap key silently keys the
+  next case's intentionally keyless server — the 38-failure transport regression of
+  2026-12-18 was exactly this. The harness also redirects EMPYREAN_STATE_DIR per process.
+- The end-to-end pin is fleet_guard_test.cpp's
+  fleet_admin_keys_mint_list_rotate_revoke_and_never_empty_over_a_socket — run it after any
+  auth-seam change: `./tests/rad_suite_core --suite fleet_guard_test` in build/.
+
 ## Hardware truths (RX 9060 XT, measured — do not re-derive)
 
 - The "16 GiB" card exposes 15.92 GiB; system overhead (desktop/driver) is ~2048 MiB.
