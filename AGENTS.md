@@ -100,6 +100,12 @@
 - Registry actions with `keys: []` (dialog-internal invocations) never render in the
   footer: keys.ts footer() skips them, since keys[0] would be undefined. The footer
   documents keyboard truth; a keyless action has none.
+- The keys surface resolves keys through resolveRadianceApiKey — the same chain as
+  radcore (configured → process env → fleet.env → radtui env) — so a fleet.env rotation
+  propagates. CONSEQUENCE FOR TESTS: the chain reads the empyrean fleet.env FIRST, and
+  the npm test script must override RADTUI_EMPYREAN_FLEET_ENV_FILE as well as
+  RADTUI_FLEET_ENV_FILE, or tests present the real production key to stub fleets and
+  mysteriously 401. Production made this load-bearing: fleet.env now holds a live key.
 
 ## Telemetry auth correctness (added after the 401-spam fix)
 

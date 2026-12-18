@@ -137,7 +137,7 @@ export function buildSettingsRows(cfg: RadTuiUserConfig, st: SettingsState, tel:
       section: "Serving",
       label: "API key source",
       value: keySourceLabel(cfg),
-      detail: "Shows where clients are getting the bearer key without printing it. fleet.env is normally the server's current key material. The Access tab can generate or clear radtui's explicit override.",
+      detail: "Shows where clients are getting the bearer key without printing it. fleet.env is normally the server's current key material. Keys are minted server-side in the Access tab's keys surface; the keys surface itself resolves this same chain.",
     },
     {
       id: "memory-status",

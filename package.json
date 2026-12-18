@@ -6,7 +6,7 @@
   "private": true,
   "scripts": {
     "start": "node --no-warnings src/index.ts",
-    "test": "RADTUI_SERVE_SCRIPT=$(pwd)/test/fixtures/stub-serve.sh RADTUI_AUTOTUNE_BIN=$(pwd)/test/fixtures/stub-rad-autotune RADTUI_PID_FILE=/tmp/radtui-test-isolation/none.pid RADTUI_META_FILE=/tmp/radtui-test-isolation/none.meta RADTUI_FLEET_ENV_FILE=/tmp/radtui-test-isolation/none.env RADTUI_RADIANCE_LOG=/tmp/radtui-test-isolation/none.log node --no-warnings --test test/*.test.ts",
+    "test": "RADTUI_SERVE_SCRIPT=$(pwd)/test/fixtures/stub-serve.sh RADTUI_AUTOTUNE_BIN=$(pwd)/test/fixtures/stub-rad-autotune RADTUI_PID_FILE=/tmp/radtui-test-isolation/none.pid RADTUI_META_FILE=/tmp/radtui-test-isolation/none.meta RADTUI_FLEET_ENV_FILE=/tmp/radtui-test-isolation/none.env RADTUI_EMPYREAN_FLEET_ENV_FILE=/tmp/radtui-test-isolation/none.env RADTUI_RADIANCE_LOG=/tmp/radtui-test-isolation/none.log node --no-warnings --test test/*.test.ts",
     "build:native": "npx scriptc build src/index.ts -o dist/radtui"
   },
   "dependencies": {

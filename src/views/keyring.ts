@@ -7,7 +7,7 @@
  * invariants, never a client-side fiction. */
 
 import { Dialog, drawBox, type Frame, Input, Listbox, type Rect, ScrollArea, split, text, truncate } from "tui"
-import type { RadTuiUserConfig } from "../config.ts"
+import { resolveRadianceApiKey, type RadTuiUserConfig } from "../config.ts"
 import {
   listKeys,
   mintKey,
@@ -81,7 +81,11 @@ async function run<T>(
  * the plaintext legitimately in the shown-once box, and without it the bootstrap flow
  * would 401-dark the list the instant the first key closes the gate. */
 function presentedKey(st: KeyringState, cfg: RadTuiUserConfig): string {
-  return cfg.apiKey || st.shownOnce?.plaintext || ""
+  /* The same resolution chain every other consumer follows — explicit config, process env,
+   * fleet.env — so a key rotated in fleet.env propagates here exactly as it does for
+   * radcore. The shown-once plaintext is only the bootstrap fallback, when nothing resolves
+   * anywhere and the just-minted key is all the TUI holds. */
+  return resolveRadianceApiKey(cfg.apiKey) || st.shownOnce?.plaintext || ""
 }
 
 export function refreshKeys(st: KeyringState, cfg: RadTuiUserConfig, refresh: () => void): void {
