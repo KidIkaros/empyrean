@@ -72,7 +72,7 @@ export default function App() {
                       <SidebarMenuButton isActive={shown === m.id} tooltip={`${m.id} — ${m.error ?? stateOf(m.state).label}`} render={<a href={hrefOf(m.id, route.model ? route.tab : "performance")} />}>
                         <span className="grid size-4 place-items-center"><StateDot state={m.state} busy={(m.in_flight ?? 0) > 0} /></span>
                         <span className="sr-only">{stateOf(m.state).label}</span>{" "}
-                        <span className="truncate">{m.id}</span>
+                        <span className="truncate [direction:rtl] [text-align:left]">{m.id}</span>
                       </SidebarMenuButton>
                       {(m.in_flight ?? 0) > 0 && <SidebarMenuBadge className="num">{m.in_flight}</SidebarMenuBadge>}
                     </SidebarMenuItem>

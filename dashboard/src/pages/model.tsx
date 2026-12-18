@@ -7,6 +7,34 @@ import { fBytes, fDur } from "@/lib/format"
 import { modelScope, useScope } from "@/lib/store"
 import { hrefOf, type Tab } from "@/lib/ui"
 import { Details } from "./details"
+import type { ReactNode } from "react"
+
+/* What a cold model's page can honestly say: the facts the fleet knows without a resident
+ * engine — how the API names it, what it costs when loaded, how it has been used. The empty
+ * panel telling the operator nothing was the audit's dead-end finding. */
+function ColdFacts({ model, children }: { model: FleetModel; children?: ReactNode }) {
+  const rows: [string, string][] = []
+  if (model.aliases?.length) rows.push(["API names", [model.id, ...model.aliases].join(", ")])
+  if (model.vram_bytes_per_card) rows.push(["Card budget when loaded", fBytes(model.vram_bytes_per_card)])
+  if (model.load_seconds) rows.push(["Last cold load took", model.load_seconds.toFixed(1) + " s"])
+  if (model.loads != null) rows.push(["Lifetime use", `${model.loads} loads · ${model.unloads ?? 0} unloads · ${model.parks ?? 0} parks`])
+  if (model.ttl_seconds) rows.push(["Idle policy", `unloads after ${fDur(model.ttl_seconds)} without traffic`])
+  if (model.file) rows.push(["Container", model.file])
+  if (!rows.length) return <>{children}</>
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-dashed px-4 py-4">
+      {children && <div className="text-sm text-muted-foreground">{children}</div>}
+      <div className="grid grid-cols-1 gap-x-8 gap-y-2 sm:grid-cols-2">
+        {rows.map(([k, v]) => (
+          <div key={k} className="flex min-w-0 items-baseline justify-between gap-3 border-b border-border/50 pb-1.5">
+            <span className="shrink-0 text-xs text-muted-foreground">{k}</span>
+            <span className="num min-w-0 truncate text-sm" title={v}>{v}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
 import { HardwareSwitch, Performance, type Kind } from "./performance"
 import { Requests } from "./requests"
 import { SessionsView } from "./sessions"
@@ -56,12 +84,16 @@ export function ModelPage({ id, tab, model, readonly = false }: { id: string; ta
         : shown === "performance" ? (
           <>
             {!serving && scope.series.t.length > 0 && <div className="text-sm text-muted-foreground">This model is not loaded right now. The charts show its earlier activity.</div>}
-            {scope.series.t.length === 0 && !serving ? <Empty>{model.state === "failed" ? "The model failed to start, so there is no data" : model.state === "cold" ? "This model has not been loaded yet. It loads when a request asks for it." : "No data yet. Charts appear once the model has been loaded."}</Empty>
+            {scope.series.t.length === 0 && !serving ? (model.state === "cold" || model.state === "parked"
+              ? <ColdFacts model={model}>This model has not been loaded yet. It loads when a request asks for it.</ColdFacts>
+              : <Empty>{model.state === "failed" ? "The model failed to start, so there is no data" : "No data yet. Charts appear once the model has been loaded."}</Empty>)
               : <Performance scope={scope} kind={kind} slots={slots} noun={noun} model={id} cards={model.cards} />}
           </>
         )        : shown === "requests" ? <Requests scope={scope} model={id} />
         : shown === "sessions" ? (serving ? <SessionsView model={id} /> : <Empty>Conversations are listed while the model is loaded</Empty>)
-        : <Details model={id} stats={s} />}
+        : (model.state === "cold" || model.state === "parked"
+          ? <ColdFacts model={model}>The engine-internal statistics this tab shows exist only while the model is loaded.</ColdFacts>
+          : <Details model={id} stats={s} />)}
     </div>
   )
 }

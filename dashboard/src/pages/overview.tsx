@@ -72,7 +72,7 @@ export function Overview() {
         <Kpi label="Active requests" value={fNum(flight)} detail={waiting ? `${waiting} waiting` : "being served now"} />
         <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
         <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
-        <Kpi label="Restores" hint="Times a model came back from its parked memory copy instead of cold-loading from disk" value={fNum(returns)} detail={cold.length ? `${cold.length} not loaded` : "from parked to loaded"} />
+        <Kpi label="Restores" hint="Times a model came back from its parked memory copy instead of cold-loading from disk" value={fNum(returns)} detail={returns > 0 ? "memory copies, not cold disk loads" : cold.length ? `none yet · ${cold.length} models cold` : "memory copies, not cold disk loads"} />
         <Kpi label="Power draw" value={power > 0 ? fNum(power) : "–"} unit={power > 0 ? "W" : undefined} detail={`across ${f.cards.length} accelerator${f.cards.length === 1 ? "" : "s"}`} />
       </div>
 
