@@ -4,6 +4,7 @@ import { ModelActions } from "@/components/model-actions"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { FleetModel } from "@/lib/api"
 import { fBytes, fDur } from "@/lib/format"
+import { loadElapsed } from "@/lib/notices"
 import { modelScope, useScope } from "@/lib/store"
 import { hrefOf, type Tab } from "@/lib/ui"
 import { Details } from "./details"
@@ -63,7 +64,7 @@ export function ModelPage({ id, tab, model, readonly = false }: { id: string; ta
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <h1 className="text-xl font-semibold tracking-tight">{id}</h1>
-          <StateBadge state={model?.state} doing={model?.doing} />
+          <StateBadge state={model?.state} doing={model?.doing} elapsed={model?.state === "loading" ? loadElapsed(model.id) : null} />
           {model && !readonly && <ModelActions model={model} />}
           <span className="text-sm text-muted-foreground">
             {[model?.file, where, model?.state === "resident" && model.vram_bytes_per_card ? fBytes(model.vram_bytes_per_card) + " per accelerator" : null, s?.uptime_s ? "up " + fDur(s.uptime_s) : null].filter(Boolean).join(" · ")}

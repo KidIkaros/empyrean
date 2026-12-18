@@ -55,12 +55,13 @@ export function StateDot({ state, busy, className }: { state?: string; busy?: bo
     </span>
   )
 }
-export function StateBadge({ state, doing }: { state?: string; doing?: string }) {
+export function StateBadge({ state, doing, elapsed }: { state?: string; doing?: string; elapsed?: number | null }) {
   const s = stateOf(state)
   return (
     <span className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium whitespace-nowrap" style={{ borderColor: `color-mix(in oklab, ${s.tone} 35%, transparent)`, background: `color-mix(in oklab, ${s.tone} 10%, transparent)` }}>
       <span className="size-1.5 rounded-full" style={{ background: s.tone }} />
       {state === "waiting" ? s.label : doing || s.label}
+      {elapsed != null && elapsed >= 1 ? " " + Math.round(elapsed) + "s" : ""}
     </span>
   )
 }

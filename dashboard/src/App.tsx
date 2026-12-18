@@ -15,6 +15,8 @@ import { useFetched } from "@/lib/fetched"
 import { fDur } from "@/lib/format"
 import { fleet, useScope } from "@/lib/store"
 import { RANGES, hrefOf, setRange, setTheme, settingsHref, useRange, useRoute, useTheme } from "@/lib/ui"
+import { Notices } from "@/components/notices"
+import { wireNotices } from "@/lib/notices"
 import { ModelPage } from "@/pages/model"
 import { Overview } from "@/pages/overview"
 import { Settings } from "@/pages/settings"
@@ -36,10 +38,12 @@ export default function App() {
   const shown = scope.refused ? (solo?.id ?? null) : route.model
   const model = models.find((m) => m.id === shown)
   const stale = scope.loaded && scope.error !== null
+  wireNotices()
   useEffect(() => { document.title = shown ? shown + " · empyrean" : "empyrean" }, [shown])
 
   return (
     <TooltipProvider delay={150}>
+      <Notices />
       <SidebarProvider>
         <Sidebar role="navigation" aria-label="Dashboard">
           <SidebarHeader>

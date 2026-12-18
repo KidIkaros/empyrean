@@ -7,6 +7,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { ModelActions } from "@/components/model-actions"
 import type { Fleet, FleetModel } from "@/lib/api"
 import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
+import { loadElapsed } from "@/lib/notices"
 import { fleet as fleetScope, useScope, type Series } from "@/lib/store"
 import { hrefOf, useRange } from "@/lib/ui"
 
@@ -112,7 +113,7 @@ export function Overview() {
                   </a>
                   <div className="mt-0.5 max-w-72 truncate pl-4 text-xs text-muted-foreground">{m.error ?? m.file}</div>
                 </TableCell>
-                <TableCell><StateBadge state={m.state} doing={m.doing} /></TableCell>
+                <TableCell><StateBadge state={m.state} doing={m.doing} elapsed={m.state === "loading" ? loadElapsed(m.id) : null} /></TableCell>
                 {hasGroups && (
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     {(groupsOf.get(m.id)?.length ?? 0) > 0 ? (
