@@ -30,14 +30,15 @@ export function setRange(s: number) { write("radiance.range", String(s)); range.
 export const useRange = () => useSyncExternalStore(range.subscribe, range.get)
 
 export type Tab = "performance" | "requests" | "sessions" | "details"
-export interface Route { model: string | null; tab: Tab; settings: boolean }
+export interface Route { model: string | null; tab: Tab; settings: boolean; logs: boolean }
 const TABS: Tab[] = ["performance", "requests", "sessions", "details"]
 function parse(): Route {
-  if (location.hash.startsWith("#/settings")) return { model: null, tab: "performance", settings: true }
+  if (location.hash.startsWith("#/settings")) return { model: null, tab: "performance", settings: true, logs: false }
+  if (location.hash.startsWith("#/logs")) return { model: null, tab: "performance", settings: false, logs: true }
   const m = /^#\/m\/([^/]+)(?:\/([a-z]+))?/.exec(location.hash)
-  if (!m) return { model: null, tab: "performance", settings: false }
+  if (!m) return { model: null, tab: "performance", settings: false, logs: false }
   const tab = TABS.includes(m[2] as Tab) ? (m[2] as Tab) : "performance"
-  return { model: decodeURIComponent(m[1]), tab, settings: false }
+  return { model: decodeURIComponent(m[1]), tab, settings: false, logs: false }
 }
 let current = parse()
 const routeSubs = new Set<() => void>()
@@ -45,3 +46,4 @@ window.addEventListener("hashchange", () => { current = parse(); routeSubs.forEa
 export const useRoute = () => useSyncExternalStore((f) => { routeSubs.add(f); return () => { routeSubs.delete(f) } }, () => current)
 export const hrefOf = (model: string | null, tab: Tab = "performance") => (model === null ? "#/" : "#/m/" + encodeURIComponent(model) + "/" + tab)
 export const settingsHref = "#/settings"
+export const logsHref = "#/logs"

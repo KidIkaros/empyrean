@@ -1,7 +1,7 @@
 // The shell: the models down the side, the chosen view beside them, and the controls that apply
 // to every view (the charts' window, the theme, the key of a server that asks for one).
 import { useEffect, useState } from "react"
-import { KeyRound, LayoutDashboard, Moon, Settings2, Sun } from "lucide-react"
+import { KeyRound, LayoutDashboard, Moon, ScrollText, Settings2, Sun } from "lucide-react"
 import { Logo } from "@/components/logo"
 import { StateDot, stateOf } from "@/components/bits"
 import { Button } from "@/components/ui/button"
@@ -14,12 +14,13 @@ import { auth, type FleetModel } from "@/lib/api"
 import { useFetched } from "@/lib/fetched"
 import { fDur } from "@/lib/format"
 import { fleet, useScope } from "@/lib/store"
-import { RANGES, hrefOf, setRange, setTheme, settingsHref, useRange, useRoute, useTheme } from "@/lib/ui"
+import { RANGES, hrefOf, logsHref, setRange, setTheme, settingsHref, useRange, useRoute, useTheme } from "@/lib/ui"
 import { Notices } from "@/components/notices"
 import { wireNotices } from "@/lib/notices"
 import { ModelPage } from "@/pages/model"
 import { Overview } from "@/pages/overview"
 import { Settings } from "@/pages/settings"
+import { Logs } from "@/pages/logs"
 
 export default function App() {
   const scope = useScope(fleet)
@@ -58,7 +59,10 @@ export default function App() {
                 <SidebarGroupContent>
                   <SidebarMenu>
                     <SidebarMenuItem>
-                      <SidebarMenuButton isActive={route.model === null && !route.settings} render={<a href={hrefOf(null)} />}><LayoutDashboard />Overview</SidebarMenuButton>
+                      <SidebarMenuButton isActive={route.model === null && !route.settings && !route.logs} render={<a href={hrefOf(null)} />}><LayoutDashboard />Overview</SidebarMenuButton>
+                    </SidebarMenuItem>
+                    <SidebarMenuItem>
+                      <SidebarMenuButton isActive={route.logs} render={<a href={logsHref} />}><ScrollText />Logs</SidebarMenuButton>
                     </SidebarMenuItem>
                     <SidebarMenuItem>
                       <SidebarMenuButton isActive={route.settings} render={<a href={settingsHref} />}><Settings2 />Settings</SidebarMenuButton>
@@ -97,7 +101,7 @@ export default function App() {
             <SidebarTrigger className="-ml-1" />
             {shown
               ? <span className="truncate text-sm font-medium">{shown}</span>
-              : <h1 className="truncate text-sm font-medium">{route.settings ? "Settings" : "Overview"}</h1>}
+              : <h1 className="truncate text-sm font-medium">{route.settings ? "Settings" : route.logs ? "Logs" : "Overview"}</h1>}
             <div className="ml-auto flex items-center gap-1.5">
               <ToggleGroup value={[String(range)]} onValueChange={(v) => { if (v.length) setRange(Number(v[v.length - 1])) }} variant="outline" size="sm" aria-label="Time range">
                 {RANGES.map(([s, label]) => <ToggleGroupItem key={s} value={String(s)} className="num px-2.5 text-xs">{label}</ToggleGroupItem>)}
@@ -107,6 +111,7 @@ export default function App() {
           </header>
           <div className="min-w-0">
             {route.settings ? <Settings />
+              : route.logs ? <Logs />
               : shown !== null ? <ModelPage key={shown} id={shown} tab={route.tab} model={model} readonly={scope.refused} />
               : scope.refused ? (
                   // A server of several models without a key names no model to show from elsewhere.
