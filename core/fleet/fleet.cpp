@@ -547,6 +547,8 @@ private:
 
     void   loop();
     Model* find(const std::string& name);
+    Model* resolve(const std::string& name, bool* ambiguous = nullptr);
+    std::vector<std::string> alias_claimants(const std::string& name);
     void   demand(const std::string& name);
     void   post(std::function<void(bool)> f);
     bool   start_op(Model& m, int op);
@@ -871,6 +873,37 @@ Fleet::Model* Fleet::find(const std::string& name) {
     for (auto& m : models_)
         if (m->entry.name == name) return m.get();
     return nullptr;
+}
+
+/* What the operator means by `name`: the entry whose id it is, else the one entry declaring it
+ * as an alias — the same resolution inference applies, so admin actions answer the names the
+ * API answers to. An alias exactly equal to an entry's id names that entry. Several entries
+ * claiming one alias is a misconfiguration: nothing resolves (`*ambiguous` set), because acting
+ * on whichever matched first could evict the wrong model. Same locking contract as find(). */
+Fleet::Model* Fleet::resolve(const std::string& name, bool* ambiguous) {
+    if (ambiguous) *ambiguous = false;
+    if (Model* exact = find(name)) return exact;
+    Model* hit = nullptr;
+    for (auto& m : models_) {
+        const auto& as = m->entry.aliases;
+        if (std::find(as.begin(), as.end(), name) == as.end()) continue;
+        if (hit) {
+            if (ambiguous) *ambiguous = true;
+            return nullptr;
+        }
+        hit = m.get();
+    }
+    return hit;
+}
+
+/* The entries claiming `name` as an alias, for the ambiguity error. Same locking contract. */
+std::vector<std::string> Fleet::alias_claimants(const std::string& name) {
+    std::vector<std::string> out;
+    for (auto& m : models_) {
+        const auto& as = m->entry.aliases;
+        if (std::find(as.begin(), as.end(), name) != as.end()) out.push_back(m->entry.name);
+    }
+    return out;
 }
 
 void Fleet::demand(const std::string& name) {
@@ -4391,10 +4424,43 @@ void Fleet::add_routes() {
     front_.route("POST", "/admin/models/:name/:action",
                  [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
-        const std::string name = q.param("name"), action = q.param("action");
-        bool known = false;
-        for (const std::string& n : front_.names()) known |= n == name;
-        if (!known) return bad(q, 404, "no model '" + name + "' is configured");
+        std::string name = q.param("name");
+        const std::string action = q.param("action");
+        /* Inference resolves aliases, so admin does too — one namespace, or the operator cannot
+         * act on the very names the API answers to. The canonical id carries the rest of the
+         * handler. The front's locks are never taken under mu_ (lock order: mu_ first). */
+        bool resolved = false, ambiguous = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (Model* m = resolve(name, &ambiguous)) {
+                name = m->entry.name;
+                resolved = true;
+            } else if (ambiguous) {
+                std::string who;
+                for (const std::string& c : alias_claimants(name))
+                    who += (who.empty() ? "" : ", ") + c;
+                return bad(q, 409, "alias '" + name + "' is ambiguous — claimed by " + who +
+                                   "; name the entry id");
+            }
+        }
+        if (!resolved) {
+            bool known = false;
+            for (const std::string& n : front_.names()) known |= n == name;
+            if (!known) {
+                std::string cand;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    int shown = 0;
+                    for (auto& m : models_) {
+                        if (shown == 10) { cand += ", ..."; break; }
+                        cand += (cand.empty() ? "" : ", ") + m->entry.name;
+                        ++shown;
+                    }
+                }
+                return bad(q, 404, "no model '" + name + "' is configured" +
+                                   (cand.empty() ? "" : "; configured: " + cand));
+            }
+        }
         if (front_.is_virtual(name)) {
             std::string members;
             for (const std::string& m : front_.virtual_members(name))

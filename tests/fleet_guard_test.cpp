@@ -94,6 +94,33 @@ struct FleetConfigCheckTestAccess {
 /* memory.host-floor-mib is the margin every host check keeps: the one a load's engine is handed
  * (its broker's host_margin, beside the reservations of loads in flight) and the one host_room
  * subtracts from what the host has free. */
+/* Fleet::resolve — the operator namespace: aliases resolve exactly as inference resolves them,
+ * ids win over aliases, nothing resolves what nothing claims. */
+struct FleetResolveTestAccess {
+    static void exercise() {
+        const std::string text =
+            "models:\n"
+            "  primary:\n"
+            "    model: /m/primary.rad\n"
+            "    aliases: [\"main\", \"coding\"]\n"
+            "  secondary:\n"
+            "    model: /m/secondary.rad\n"
+            "    aliases: [\"small\"]\n";
+        FleetConfig config;
+        REQUIRE_EQ(parse(text, "resolve.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+
+        CHECK(fleet.resolve("primary") == fleet.find("primary"));
+        CHECK(fleet.resolve("main") == fleet.find("primary"));
+        CHECK(fleet.resolve("coding") == fleet.find("primary"));
+        CHECK(fleet.resolve("small") == fleet.find("secondary"));
+        CHECK(fleet.resolve("secondary") == fleet.find("secondary"));
+        bool ambiguous = false;
+        CHECK(fleet.resolve("never-heard-of-it", &ambiguous) == nullptr);
+        CHECK(!ambiguous);
+    }
+};
+
 struct FleetHostFloorTestAccess {
     static void floor_is_the_host_margin() {
         const std::string text = "memory:\n  host-floor-mib: 4096\nmodels:\n  primary:\n    model: /m/primary.rad\n";
@@ -953,6 +980,9 @@ struct FleetSwapHoldTestAccess {
 
 TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
     rad::fleet::FleetConfigCheckTestAccess::exercise();
+}
+TEST(resolve_matches_ids_and_aliases_as_inference_does) {
+    rad::fleet::FleetResolveTestAccess::exercise();
 }
 TEST(host_floor_is_the_host_margin) {
     rad::fleet::FleetHostFloorTestAccess::floor_is_the_host_margin();
