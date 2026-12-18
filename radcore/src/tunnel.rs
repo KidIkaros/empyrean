@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,11 @@ use tokio::signal;
 use vallum_protocol::sans_io::core::handshake::{peer_hint, PEER_HINT_SIZE};
 use vallum_protocol::{HandshakeConfig, OsRng, PeerIdentity, StaticIdentity, Suite};
 use vallum_tokio::VallumStream;
+
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 const PID_META_FILE: &str = "/tmp/radcore-tunnel.json";
 
@@ -224,12 +229,14 @@ pub fn stop_tunnel() -> Result<bool> {
     Ok(true)
 }
 
+pub type PeerMap = Arc<RwLock<HashMap<[u8; PEER_HINT_SIZE], PeerIdentity>>>;
+
 pub async fn run_tunnel_server_loop(
     listener: TcpListener,
     target_addr: String,
     suite: Suite,
     local: Arc<StaticIdentity>,
-    peers: Arc<HashMap<[u8; PEER_HINT_SIZE], PeerIdentity>>,
+    peers: PeerMap,
 ) -> Result<()> {
     let target_addr: Arc<str> = Arc::from(target_addr);
     loop {
@@ -239,14 +246,44 @@ pub async fn run_tunnel_server_loop(
                 return Ok(());
             }
             accepted = listener.accept() => {
-                let (tcp, _remote) = accepted?;
+                let (tcp, remote) = accepted?;
                 let local = Arc::clone(&local);
                 let peers = Arc::clone(&peers);
                 let target_addr = Arc::clone(&target_addr);
                 tokio::spawn(async move {
-                    let _ = handle_server_conn(tcp, suite, local, peers, &target_addr).await;
+                    match handle_server_conn(tcp, suite, local, peers, &target_addr).await {
+                        Ok(()) => eprintln!("tunnel: session closed from {remote}"),
+                        Err(e) => eprintln!("tunnel: connection from {remote} failed: {e}"),
+                    }
                 });
             }
+        }
+    }
+}
+
+/// Watch the peers file and hot-reload authorized pins so `tunnel allow`
+/// takes effect without a restart. Corrupt or missing files keep the
+/// current set — authorization never widens or narrows silently on error.
+async fn watch_peers_file(suite: Suite, peers: PeerMap, self_peer: PeerIdentity) {
+    let path = peers_file_path();
+    let mut last_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if mtime == last_mtime {
+            continue;
+        }
+        last_mtime = mtime;
+        match load_peer_pins(&suite, &[]) {
+            Ok(mut fresh) => {
+                fresh.insert(peer_hint(&suite, self_peer.kem()), self_peer.clone());
+                let count = fresh.len();
+                if let Ok(mut guard) = peers.write() {
+                    *guard = fresh;
+                    eprintln!("tunnel: reloaded peer pins ({count} authorized)");
+                }
+            }
+            Err(e) => eprintln!("tunnel: peers file unreadable, keeping current set: {e}"),
         }
     }
 }
@@ -255,7 +292,7 @@ async fn handle_server_conn(
     tcp: TcpStream,
     suite: Suite,
     local: Arc<StaticIdentity>,
-    peers: Arc<HashMap<[u8; PEER_HINT_SIZE], PeerIdentity>>,
+    peers: PeerMap,
     target_addr: &str,
 ) -> Result<()> {
     let _ = tcp.set_nodelay(true);
@@ -267,14 +304,25 @@ async fn handle_server_conn(
     }
     let hint = *pending.info().peer_hint();
     let peer = peers
-        .get(&hint)
-        .ok_or_else(|| anyhow!("unrecognized peer_hint"))?;
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(&hint).cloned())
+        .ok_or_else(|| {
+            anyhow!(
+                "unrecognized peer_hint {} — unauthorized or stale identity",
+                hex_encode(&hint[..4])
+            )
+        })?;
     let mut vstream = pending
-        .accept(HandshakeConfig::new(suite, &local, peer))
+        .accept(HandshakeConfig::new(suite, &local, &peer))
         .await
         .map_err(|e| anyhow!("vallum accept: {e}"))?;
     let mut upstream = TcpStream::connect(target_addr).await?;
     let _ = upstream.set_nodelay(true);
+    eprintln!(
+        "tunnel: session established for peer hint {}",
+        hex_encode(&hint[..4])
+    );
     let _ = copy_bidirectional(&mut vstream, &mut upstream).await?;
     Ok(())
 }
@@ -288,7 +336,7 @@ pub async fn cmd_tunnel_serve(
     let mut peers = load_peer_pins(&suite, allow_pins)?;
     // Also authorize own public key so two local/synced instances sharing an identity file can connect if desired.
     let self_peer = local.to_peer();
-    peers.insert(peer_hint(&suite, self_peer.kem()), self_peer);
+    peers.insert(peer_hint(&suite, self_peer.kem()), self_peer.clone());
 
     let listener = TcpListener::bind(listen_addr)
         .await
@@ -312,12 +360,14 @@ pub async fn cmd_tunnel_serve(
         peers.len()
     );
     eprintln!("Host public line: {pub_line}");
+    let peer_map: PeerMap = Arc::new(RwLock::new(peers));
+    tokio::spawn(watch_peers_file(suite, Arc::clone(&peer_map), self_peer));
     run_tunnel_server_loop(
         listener,
         target_addr.to_string(),
         suite,
         Arc::new(local),
-        Arc::new(peers),
+        peer_map,
     )
     .await
 }
@@ -343,14 +393,27 @@ pub async fn run_tunnel_client_loop(
                 let local = Arc::clone(&local);
                 let server_peer = server_peer.clone();
                 tokio::spawn(async move {
-                    let Ok(remote_tcp) = TcpStream::connect(remote_addr.as_ref()).await else {
-                        return;
+                    let remote_tcp = match TcpStream::connect(remote_addr.as_ref()).await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("tunnel: cannot reach server at {remote_addr}: {e}");
+                            return;
+                        }
                     };
                     let _ = remote_tcp.set_nodelay(true);
-                    let Ok(mut vstream) =
-                        VallumStream::connect(remote_tcp, HandshakeConfig::new(suite, &local, &server_peer)).await
-                    else {
-                        return;
+                    let mut vstream = match VallumStream::connect(
+                        remote_tcp,
+                        HandshakeConfig::new(suite, &local, &server_peer),
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!(
+                                "tunnel: handshake with {remote_addr} failed: {e} — unauthorized identity or transport interference"
+                            );
+                            return;
+                        }
                     };
                     let _ = copy_bidirectional(&mut local_tcp, &mut vstream).await;
                 });
@@ -443,7 +506,7 @@ mod tests {
             upstream_addr.to_string(),
             suite,
             server_id,
-            Arc::new(peers),
+            Arc::new(RwLock::new(peers)),
         ));
 
         // 3. Vallum PQ local client proxy

@@ -87,6 +87,9 @@ enum TunnelCommands {
     Status {
         #[arg(long)]
         json: bool,
+        /// Print only the machine-readable vallum1: public line (for scripts/pin exchange)
+        #[arg(long)]
+        pin: bool,
     },
     /// Authorize a remote peer's vallum1:... public identity line
     Allow { public_line: String },
@@ -302,9 +305,11 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Tunnel { sub } => match sub {
-            TunnelCommands::Status { json } => {
+            TunnelCommands::Status { json, pin } => {
                 let st = tunnel::get_tunnel_status()?;
-                if json {
+                if pin {
+                    println!("{}", st.status.public_line);
+                } else if json {
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 } else {
                     println!("Suite            : {}", st.status.suite);
@@ -329,6 +334,7 @@ async fn main() -> Result<()> {
             TunnelCommands::Allow { public_line } => {
                 let cnt = tunnel::allow_peer_pin(&public_line)?;
                 println!("Authorized peer pin saved ({cnt} peer(s) total).");
+                println!("Running tunnel servers pick up new pins automatically within ~2 seconds.");
             }
             TunnelCommands::Serve {
                 listen,
