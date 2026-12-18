@@ -339,3 +339,14 @@ verified, system_fingerprint radiance-2.10.1.
   regression coverage in --selftest.
 - pre-merge binary backup at /tmp/radiance-premerge-backup (volatile, /tmp) —
   rollback = copy over build/bin/radiance + restart.
+
+## Memory compactor — second known issue (documented 2026-12-18, unfixed)
+
+Beyond the 401 auth bug (fixed), compaction can fail with upstream 500 "prompt does not
+fit the KV cache": the compactor's batch sizing is blind to the serving model's context.
+Observed when nanbeige (16K ctx) was the engine's default during df2 testing — the batch
+plus 700 max_tokens exceeded capacity. In normal operation the default alias routes to
+qwen38 (64K), where batches fit comfortably. Trigger condition is narrow (small-ctx model
+as default when a compaction comes due); proper fix is sizing batches against the target
+model's actual context, or a --memory-model pin in the systemd unit. The TUI settings
+view now surfaces compactor_errors, so recurrence is visible rather than silent.
