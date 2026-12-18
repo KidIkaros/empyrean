@@ -22,6 +22,8 @@ for secrets in "$HOME/.config/empyrean/fleet.env" "$HOME/.config/radiance/fleet.
     break
   fi
 done
+# normalize the key's dual-read once: downstream uses RADIANCE_API_KEY uniformly
+RADIANCE_API_KEY="${EMPYREAN_API_KEY:-${RADIANCE_API_KEY:-}}"
 
 resolve_rad_dir() {
   if [[ -n "${RADIANCE_RAD_DIR:-}" ]]; then
@@ -42,7 +44,9 @@ resolve_rad_dir() {
 }
 
 RAD_DIR="$(resolve_rad_dir)"
-STATE_DIR="${RADIANCE_STATE_DIR:-$HOME/.cache/radiance/rx9060xt}"
+# empyrean-first dual-read; the cache dir itself migrated with a symlink bridge at the
+# old location, so either spelling of an operator-set override keeps working
+STATE_DIR="${EMPYREAN_STATE_DIR:-${RADIANCE_STATE_DIR:-$HOME/.cache/empyrean/rx9060xt}}"
 
 PID_FILE="/tmp/rx9060xt-radiance.pid"
 LOG_FILE="/tmp/rx9060xt-radiance.log"

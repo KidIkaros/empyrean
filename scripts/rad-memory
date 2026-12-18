@@ -198,7 +198,12 @@ def default_memory_dir():
         root = os.path.dirname(rad_dir)
         if os.path.isdir(root) and os.access(root, os.W_OK):
             return os.path.join(root, "radiance-memory")
-    return os.path.expanduser("~/.local/share/radiance/memory")
+    # home fallback: empyrean canonical, radiance pre-rebrand if that is what exists
+    for base in ("~/.local/share/empyrean/memory", "~/.local/share/radiance/memory"):
+        path = os.path.expanduser(base)
+        if os.path.isdir(path):
+            return path
+    return os.path.expanduser("~/.local/share/empyrean/memory")
 
 
 def private_dir(path):
@@ -673,19 +678,24 @@ def load_radiance_key():
     key = rad_env("API_KEY").strip()
     if key:
         return key
-    path = os.path.expanduser("~/.config/radiance/fleet.env")
-    try:
-        with open(path, encoding="utf-8") as f:
+    # empyrean config home first, radiance as the pre-rebrand fallback (stage 3 migration:
+    # the file may legitimately exist at either, and a symlink bridge makes both work)
+    paths = [os.path.expanduser("~/.config/empyrean/fleet.env"),
+             os.path.expanduser("~/.config/radiance/fleet.env")]
+    for path in paths:
+        try:
+            f = open(path, encoding="utf-8")
+        except OSError:
+            continue
+        with f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
                 if line.startswith("export "):
                     line = line[7:].strip()
-                if line.startswith("RADIANCE_API_KEY="):
+                if line.startswith("RADIANCE_API_KEY=") or line.startswith("EMPYREAN_API_KEY="):
                     return line.split("=", 1)[1].strip().strip('"').strip("'")
-    except OSError:
-        pass
     return ""
 
 

@@ -25,7 +25,7 @@ defaults:
 
 models:
   qwen3.8-27b-iq3r-s-v4:
-    model: /home/mo/.local/share/radiance/fast/qwen3.8-27b-iq3r-s-v4.rad
+    model: /home/mo/.local/share/empyrean/fast/qwen3.8-27b-iq3r-s-v4.rad
     max-model-len: 65536
     max-num-seqs: 2
     kv-cache-dtype: i4r
@@ -57,7 +57,7 @@ models:
     priority: 10
 
   minicpm5-2b-uncensored-iq8r:
-    model: /home/mo/.local/share/radiance/fast/minicpm5-2b-uncensored-iq8r.rad
+    model: /home/mo/.local/share/empyrean/fast/minicpm5-2b-uncensored-iq8r.rad
     aliases: ["minicpm", "tiny-uncensored"]
     priority: 3
     max-model-len: 65536
@@ -68,7 +68,7 @@ models:
       role: tiny-fast-uncensored
 
   lfm3-1.7b-uncensored-iq8r:
-    model: /home/mo/.local/share/radiance/fast/lfm3-1.7b-uncensored-iq8r.rad
+    model: /home/mo/.local/share/empyrean/fast/lfm3-1.7b-uncensored-iq8r.rad
     aliases: ["lfm3", "lfm-uncensored"]
     priority: 3
     kv-cache-dtype: i8  # hillclimb-measured
@@ -99,7 +99,7 @@ models:
       arch: nanbeige
 
   lfm3-coder-iq8r:
-    model: /home/mo/.local/share/radiance/fast/lfm3-coder-iq8r.rad
+    model: /home/mo/.local/share/empyrean/fast/lfm3-coder-iq8r.rad
     aliases: ["lfm3-coder", "coder-tiny"]
     priority: 3
     kv-cache-dtype: i8  # anatomy identical to the uncensored conversion — same recipe
@@ -111,7 +111,7 @@ models:
       role: tiny-fast-coder
 
   gemma4-e4b-uncensored-w4a8:
-    model: /home/mo/.local/share/radiance/fast/gemma4-e4b-uncensored-w4a8.rad
+    model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-uncensored-w4a8.rad
     aliases: ["gemma4-uncensored"]
     priority: 4
     max-model-len: 65536
@@ -124,7 +124,7 @@ models:
       role: fast-uncensored
 
   gemma4-e4b-w4a8:
-    model: /home/mo/.local/share/radiance/fast/gemma4-e4b-w4a8.rad
+    model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-w4a8.rad
     aliases: ["fast", "vision", "gemma4"]
     priority: 5
     max-model-len: 65536
@@ -135,7 +135,7 @@ models:
       role: fast
 
   qwen4-35b-a3b-iq6r-df2:
-    model: /home/mo/.local/share/radiance/fast/qwen4-35b-a3b-iq6r-df2.rad
+    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-df2.rad
     aliases: ["qwen4-df2", "moe"]
     priority: 5
     max-model-len: 65536
@@ -155,7 +155,7 @@ models:
       role: moe
 
   qwen4-35b-a3b-iq6r:
-    model: /home/mo/.local/share/radiance/fast/qwen4-35b-a3b-iq6r-mtp-ple8.rad
+    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-mtp-ple8.rad
     aliases: ["qwen4"]
     priority: 5
     max-model-len: 65536
@@ -173,7 +173,7 @@ models:
       role: moe
 
   qwen4-35b-a3b-uncensored-iq4r-v4:
-    model: /home/mo/.local/share/radiance/fast/qwen4-35b-a3b-uncensored-iq4r-v4.rad
+    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-uncensored-iq4r-v4.rad
     aliases: ["qwen4-uncensored"]
     priority: 5
     max-model-len: 65536
@@ -193,7 +193,7 @@ models:
       role: moe-uncensored
 
   inkling-2-mini-iq4r-v4:
-    model: /home/mo/.local/share/radiance/fast/inkling-2-mini-iq4r-v4.rad
+    model: /home/mo/.local/share/empyrean/fast/inkling-2-mini-iq4r-v4.rad
     max-model-len: 16384
     max-num-seqs: 2
     kv-cache-dtype: i8
@@ -213,7 +213,7 @@ models:
       autotune-kv-mib: 830
 
   ling-3.0-tiny-iq8r:
-    model: /home/mo/.local/share/radiance/fast/ling-3.0-tiny-iq8r.rad
+    model: /home/mo/.local/share/empyrean/fast/ling-3.0-tiny-iq8r.rad
     max-model-len: 65536
     max-num-seqs: 2
     kv-cache-dtype: i6r
@@ -226,7 +226,7 @@ models:
       autotune-kv-mib: 6636
 
   ming3-tts-bf16:
-    model: /home/mo/.local/share/radiance/fast/ming3-tts-bf16.rad
+    model: /home/mo/.local/share/empyrean/fast/ming3-tts-bf16.rad
     aliases: ["tts", "ming3"]
     priority: 2
     max-model-len: 8192
@@ -237,7 +237,7 @@ models:
       role: tts
 
   inkling-2-mini-abliterated-iq4r-v4:
-    model: /home/mo/.local/share/radiance/fast/inkling-2-mini-abliterated-iq4r-v4.rad
+    model: /home/mo/.local/share/empyrean/fast/inkling-2-mini-abliterated-iq4r-v4.rad
     max-model-len: 32768
     max-num-seqs: 1
     kv-cache-dtype: i8

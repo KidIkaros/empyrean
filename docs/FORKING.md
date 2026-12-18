@@ -117,11 +117,19 @@ every commit is independently safe:
   versions as empyrean-<upstream>-forkN or independent semver is the operator's call, and
   until then the upstream spelling is the truthful one. Same question applies to the
   dashboard/TUI visual identity (stage 5, unstarted).
-- stage 3 (pending, delicate): paths migration ~/.config|share/radiance ->
-  ~/.config|share/empyrean — dual-path reads first, migration second, never break the
-  running deployment. fleet.env moves only with a fallback chain already live everywhere.
-- stage 4 (pending): systemd units rad-memory/radtui-radiance -> empyrean-* — runtime
-  operation: write new units, restart onto them, disable old.
+- stage 3 (done): paths migrated with symlink bridges: ~/.config/empyrean/fleet.env is
+  canonical (radiance/fleet.env symlinks to it), ~/.local/share/empyrean and
+  ~/.cache/empyrean are the real dirs with radiance symlinks beside them. Readers
+  dual-path everywhere: rad-memory, radtui config.ts, radcore rust, serve script
+  (STATE_DIR + API-key normalization). fleet.yaml carries canonical empyrean paths —
+  validated and live-reloaded in production. The symlinks are PERMANENT backstop
+  infrastructure: operator habits (source ~/.config/radiance/fleet.env) and any
+  straggler reference keep working indefinitely. IO cost measured at zero (1 GB/s
+  both paths — the NVMe's actual speed). Prefix-cache continuity holds because
+  either spelling resolves to the same directory.
+- stage 4 (done): empyrean-memory.service + empyrean-tui.service live and enabled;
+  rad-memory/radtui-radiance disabled. The old unit FILES remain on disk inert —
+  operator may delete them; left in place because config deletion is their call.
 - explicitly NOT rebranded: internal C symbol prefixes, abi/ header names, the rad-*
   tool filenames in-tree (upstream merge surface), radiance-rad/ marker dirs on model
   drives (user data layout), upstream attribution (LICENSE/NOTICE stay verbatim).
