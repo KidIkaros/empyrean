@@ -30,13 +30,39 @@ export function useNotices(): Notice[] {
   return useSyncExternalStore((f) => { subs.add(f); return () => { subs.delete(f) } }, () => notices)
 }
 
-/* Loading-since timestamps, observed by the diff: how long each model has been loading,
- * for "loading 23s (last load took 8.5s)". Observed, not engine-reported — honest to ~2s
- * of poll cadence. */
-const loadingSince = new Map<string, number>()
+/* The state crossings between two fleet snapshots, pure: loading→resident is a completion,
+ * loading→failed a failure. Everything else is noise the operator already sees. */
+export interface Crossing { kind: "loaded" | "failed"; id: string; loadSeconds?: number; error?: string }
+export function crossings(prev: Record<string, string>, models: FleetModel[]): Crossing[] {
+  const out: Crossing[] = []
+  for (const m of models) {
+    if (prev[m.id] !== "loading") continue
+    if (m.state === "resident") out.push({ kind: "loaded", id: m.id, loadSeconds: m.load_seconds })
+    if (m.state === "failed") out.push({ kind: "failed", id: m.id, error: m.error })
+  }
+  return out
+}
+
+/* Loading-since timestamps: how long each model has been loading, for the badge's
+ * "loading 23s". Observed, not engine-reported — honest to the poll cadence. Pure but
+ * stateful, so the clock is injectable in tests. */
+export class LoadingClock {
+  private since = new Map<string, number>()
+  update(models: FleetModel[], now: number) {
+    for (const m of models) {
+      if (m.state === "loading") { if (!this.since.has(m.id)) this.since.set(m.id, now) }
+      else this.since.delete(m.id)
+    }
+  }
+  elapsed(id: string, now: number): number | null {
+    const at = this.since.get(id)
+    return at != null ? (now - at) / 1000 : null
+  }
+}
+
+const clock = new LoadingClock()
 export function loadElapsed(id: string): number | null {
-  const at = loadingSince.get(id)
-  return at ? (Date.now() - at) / 1000 : null
+  return clock.elapsed(id, Date.now())
 }
 
 let prevStates: Record<string, string> | null = null
@@ -44,18 +70,13 @@ let wired = false
 
 function diff(fleetModels: FleetModel[]) {
   const now: Record<string, string> = {}
-  for (const m of fleetModels) {
-    now[m.id] = m.state
-    if (m.state === "loading") { if (!loadingSince.has(m.id)) loadingSince.set(m.id, Date.now()) }
-    else loadingSince.delete(m.id)
-  }
+  for (const m of fleetModels) now[m.id] = m.state
+  clock.update(fleetModels, Date.now())
   if (prevStates) {
-    for (const m of fleetModels) {
-      const was = prevStates[m.id]
-      if (was === "loading" && m.state === "resident")
-        add(`${m.id} loaded${m.load_seconds ? " in " + m.load_seconds.toFixed(0) + "s" : ""}`, "good")
-      if (was === "loading" && m.state === "failed")
-        add(`${m.id} failed to start${m.error ? " — " + m.error.slice(0, 90) : ""}`, "bad")
+    for (const c of crossings(prevStates, fleetModels)) {
+      if (c.kind === "loaded")
+        add(`${c.id} loaded${c.loadSeconds ? " in " + c.loadSeconds.toFixed(0) + "s" : ""}`, "good")
+      else add(`${c.id} failed to start${c.error ? " — " + c.error.slice(0, 90) : ""}`, "bad")
     }
   }
   prevStates = now
