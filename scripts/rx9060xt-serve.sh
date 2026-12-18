@@ -3,15 +3,25 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-RADIANCE_BIN="$REPO_ROOT/build/bin/radiance"
-RADIANCE_HOME="${RADIANCE_HOME:-$REPO_ROOT/build/radiance_home}"
+# the rebrand's binary and env duality, same rule as the engine's rad_env shim:
+# the empyrean form wins wherever it exists, the radiance form keeps working.
+if [[ -x "$REPO_ROOT/build/bin/empyrean" ]]; then
+  RADIANCE_BIN="$REPO_ROOT/build/bin/empyrean"
+else
+  RADIANCE_BIN="$REPO_ROOT/build/bin/radiance"
+fi
+RADIANCE_HOME="${EMPYREAN_HOME:-${RADIANCE_HOME:-$REPO_ROOT/build/radiance_home}}"
 DEPLOY_DIR="$REPO_ROOT/deploy/rx9060xt"
 
 # Operator secrets (API key for non-loopback binds) — 0600 file, never committed.
-if [[ -f "$HOME/.config/radiance/fleet.env" ]]; then
-  # shellcheck disable=SC1091
-  source "$HOME/.config/radiance/fleet.env"
-fi
+# empyrean config home first, radiance as the pre-rebrand fallback.
+for secrets in "$HOME/.config/empyrean/fleet.env" "$HOME/.config/radiance/fleet.env"; do
+  if [[ -f "$secrets" ]]; then
+    # shellcheck disable=SC1091
+    source "$secrets"
+    break
+  fi
+done
 
 resolve_rad_dir() {
   if [[ -n "${RADIANCE_RAD_DIR:-}" ]]; then
@@ -96,7 +106,9 @@ is_alive() {
   # a binary rebuilt underneath a running server reads as "radiance (deleted)" — that is
   # still radiance, and refusing to see it leaves duplicates sharing the port
   exe="${exe% (deleted)}"
-  [[ "${exe##*/}" == "radiance" ]]
+  # empyrean alongside radiance: the rebrand renames the engine binary, and a server
+  # started from a build either side of it is equally the serving fleet
+  [[ "${exe##*/}" == "radiance" || "${exe##*/}" == "empyrean" ]]
 }
 
 read_pid() {

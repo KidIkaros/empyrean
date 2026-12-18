@@ -44,7 +44,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 VERSION = 1
 DEFAULT_LISTEN = "127.0.0.1:8100"
-DEFAULT_UPSTREAM = os.environ.get("RADIANCE_UPSTREAM", "http://127.0.0.1:8098")
+
+def rad_env(suffix, default=""):
+    """The fork's dual-read environment rule, same as the engine's abi/rad_env.h:
+    EMPYREAN_<suffix> wins where set, RADIANCE_<suffix> keeps working."""
+    v = os.environ.get("EMPYREAN_" + suffix)
+    if v is not None:
+        return v
+    return os.environ.get("RADIANCE_" + suffix, default)
+
+DEFAULT_UPSTREAM = rad_env("UPSTREAM", "http://127.0.0.1:8098")
 MEMORY_TAG = "radiance-memory"
 MEMORY_OPEN = "<radiance-memory>"
 MEMORY_CLOSE = "</radiance-memory>"
@@ -177,7 +186,7 @@ def valid_namespace(value):
 def default_memory_dir():
     """Machine-local default. A Radiance model SSD is preferred when one advertises itself by
     holding radiance-rad/; otherwise memory stays in the ordinary per-user data directory."""
-    env = os.environ.get("RADIANCE_MEMORY_DIR", "").strip()
+    env = rad_env("MEMORY_DIR").strip()
     if env:
         return os.path.abspath(os.path.expanduser(env))
     candidates = []
@@ -661,7 +670,7 @@ def prepare_chat_body(body, headers, store, *, max_memory_tokens=1200, context_t
 
 
 def load_radiance_key():
-    key = os.environ.get("RADIANCE_API_KEY", "").strip()
+    key = rad_env("API_KEY").strip()
     if key:
         return key
     path = os.path.expanduser("~/.config/radiance/fleet.env")
@@ -1289,7 +1298,7 @@ def cmd_serve(args):
     cfg = ProxyConfig(upstream, host, port,
                       max_memory_tokens=args.max_memory_tokens,
                       context_tokens=args.context_tokens,
-                      admin_key=args.admin_key or os.environ.get("RADIANCE_MEMORY_ADMIN_KEY", ""))
+                      admin_key=args.admin_key or rad_env("MEMORY_ADMIN_KEY"))
     compactor = Compactor(
         upstream, store, enabled=not args.no_compact,
         threshold_tokens=args.compact_after_tokens,
