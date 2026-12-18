@@ -1571,6 +1571,13 @@ struct Config {
      * switch: the keyless "loopback only" guards stop asking for a loopback socket and a loopback
      * Host (the foreign-Origin refusal stays). Refused together with an API key. */
     bool keyless_remote_access = false;
+    /* --loopback-keyless: with an API key configured, a request the guards accept as the local
+     * operator (loopback socket, loopback or allowed Host, no foreign Origin -- the full
+     * local_operator test, which is what keeps DNS-rebinding pages and localhost TLS proxies
+     * out) counts as authenticated. For the single-operator box whose key exists for LAN
+     * clients; on a multi-user box the flag hands every local user the keys -- the config
+     * file is 0600 to one user, loopback is not. */
+    bool loopback_keyless = false;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for the caller behind them
      * through X-Forwarded-For. The vouched address names who the log and audit talk about --
      * it grants nothing: loopback, the Host name and the key stay the guards' whole world. */

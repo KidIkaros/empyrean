@@ -88,6 +88,8 @@ server::TransportOptions transport_options(const FleetConfig& fc) {
     t.api_key = c.api_key;
     t.cors = c.cors;
     t.keyless_remote_access = c.keyless_remote_access;
+    t.loopback_keyless = c.loopback_keyless;
+    t.local_hosts = c.allow_hosts;
     t.read_timeout_s = c.http_read_timeout_s;
     t.write_timeout_s = c.http_write_timeout_s;
     t.keep_alive_timeout_s = c.http_keep_alive_timeout_s;

@@ -1167,6 +1167,36 @@ TEST(an_adapter_named_through_a_virtual_id_is_counted_on_the_member) {
     CHECK_EQ(front.adapter_leases("qwen", "sql"), 0);   /* every lease was given back */
 }
 
+TEST(loopback_keyless_admits_the_operator_and_the_keyless_control_refuses) {
+    /* flag off: the same loopback request without the key is the control -- 401 */
+    {
+        LoopbackFront lf(loopback_opts("k"));
+        lf.front.add("m", {}, 300, false);
+        REQUIRE(lf.start());
+        httplib::Client client = lf.client(2);
+        const auto r = client.Get("/v1/models");
+        REQUIRE(r != nullptr);
+        CHECK_EQ(r->status, 401);
+    }
+    /* flag on: the loopback operator answers every route without the key */
+    {
+        TransportOptions o = loopback_opts("k");
+        o.loopback_keyless = true;
+        LoopbackFront lf(o);
+        lf.front.add("m", {}, 300, false);
+        REQUIRE(lf.start());
+        httplib::Client client = lf.client(2);
+        const auto r = client.Get("/v1/models");
+        REQUIRE(r != nullptr);
+        CHECK_EQ(r->status, 200);
+        /* a foreign Origin is cross-origin even from the loopback socket: still refused */
+        const httplib::Headers evil{ { "Origin", "http://evil.test" } };
+        const auto x = client.Get("/v1/models", evil);
+        REQUIRE(x != nullptr);
+        CHECK_EQ(x->status, 401);
+    }
+}
+
 TEST(health_error_detail_is_gated_behind_operator_rule) {
     LoopbackFront lf(loopback_opts("k"));
     Front& front = lf.front;

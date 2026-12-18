@@ -348,6 +348,8 @@ int Server::run() {
     t.api_key = opt_.api_key;
     t.cors = opt_.cors;
     t.keyless_remote_access = opt_.keyless_remote_access;
+    t.loopback_keyless = opt_.loopback_keyless;
+    t.local_hosts = opt_.local_hosts;
     t.read_timeout_s = opt_.read_timeout_s;
     t.write_timeout_s = opt_.write_timeout_s;
     t.keep_alive_timeout_s = opt_.keep_alive_timeout_s;

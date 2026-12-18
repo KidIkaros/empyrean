@@ -572,6 +572,7 @@ int Engine::run_server() {
     o.memory_url = cfg_.memory_url;
     o.local_hosts = cfg_.allow_hosts;
     o.keyless_remote_access = cfg_.keyless_remote_access;
+    o.loopback_keyless = cfg_.loopback_keyless;
     o.trusted_proxies = cfg_.trusted_proxies;
     o.max_seqs = cfg_.max_seqs;
     /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the

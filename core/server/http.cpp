@@ -827,8 +827,22 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                same_secret(hreq.get_header_value("X-Api-Key"), api_key);
     };
 
+    /* --loopback-keyless: whether the local operator counts as authenticated for this request.
+     * One implementation shared by the HTTP gate, the bridge (so req.authenticated tells the
+     * same truth downstream) and the websocket gate -- the probe builds the request the guard
+     * knows and asks the one local_operator, so the rebinding/TLS-proxy legs cannot drift. */
+    auto operator_admits = [key_ok, fill_peers, &o](const httplib::Request& hreq) -> bool {
+        if (!o.loopback_keyless) return false;
+        if (key_ok(hreq)) return false;   /* the key speaks for itself; this is the fallback */
+        HttpRequest probe;
+        probe.method = hreq.method;
+        fill_peers(probe, hreq);
+        for (auto& h : hreq.headers) probe.headers[h.first] = h.second;
+        return local_operator(probe, o.host, o.local_hosts, false);
+    };
+
     /* What a request must pass before its body is read, so a refused one never has it buffered. */
-    auto gate = [api_key, cors, key_ok, who](const httplib::Request& hreq,
+    auto gate = [api_key, cors, key_ok, who, operator_admits](const httplib::Request& hreq,
                                              httplib::Response& hres) -> bool {
         if (cors) {
             hres.set_header("Access-Control-Allow-Origin", "*");
@@ -849,7 +863,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         const bool probe  = p == "/health" || p == "/v1/health" || p == "/" || p == "/dashboard";
         const bool exempt = (reads && (probe || p == "/ping")) || (p == "/ping" && m == "POST");
         if (!api_key.empty() && !exempt) {
-            if (!key_ok(hreq)) {
+            if (!key_ok(hreq) && !operator_admits(hreq)) {
                 /* Logged in Server::error_response's format; the gate answers before the router. */
                 RAD_INFO("req refused from %s -> 401 authentication_error: invalid api key",
                          who(hreq).c_str());
@@ -865,7 +879,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         return true;
     };
 
-    auto bridge = [&router, fill_peers, api_key, key_ok](const httplib::Request& hreq, std::string body,
+    auto bridge = [&router, fill_peers, api_key, key_ok, operator_admits](const httplib::Request& hreq, std::string body,
                             httplib::Response& hres, std::vector<FormPart> form = {}) {
         HttpRequest req;
         /* HEAD is GET without the body, which httplib leaves off the wire. */
@@ -874,7 +888,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         req.body = std::move(body);
         req.form = std::move(form);
         fill_peers(req, hreq);
-        req.authenticated = !api_key.empty() && key_ok(hreq);
+        req.authenticated = !api_key.empty() && (key_ok(hreq) || operator_admits(hreq));
         req.t_received_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch()).count();
         for (auto& h : hreq.headers) req.headers[h.first] = h.second;
@@ -1020,7 +1034,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * ways a socket client can carry it, and, with CORS off, by its Origin: a browser lets any
      * page open a socket to any host, and CORS is what would otherwise keep another site's page
      * out. True when the upgrade may proceed; false with the refusal in `s`. */
-    auto socket_gate = [api_key, cors, key_ok, who](const httplib::Request& q,
+    auto socket_gate = [api_key, cors, key_ok, who, operator_admits](const httplib::Request& q,
                                                     httplib::Response& s) -> bool {
         auto refuse = [&](int status, const char* type, const std::string& why) {
             RAD_INFO("req refused from %s -> %d %s: %s", who(q).c_str(),
@@ -1044,7 +1058,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             for (auto it = range.first; it != range.second && !proto_key_ok; ++it)
                 proto_key_ok = offers_key(it->second, api_key);
         }
-        if (!api_key.empty() && !key_ok(q) && !proto_key_ok)
+        if (!api_key.empty() && !key_ok(q) && !proto_key_ok && !operator_admits(q))
             return refuse(401, "authentication_error", "invalid api key");
         return true;
     };

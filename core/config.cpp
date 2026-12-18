@@ -1412,6 +1412,16 @@ const std::vector<ConfigOpt>& config_opts() {
                     return std::string(c.keyless_remote_access
                         ? "ON: read-only dashboard/status routes answer any client without a foreign Origin"
                         : "not given: those routes answer the machine itself only"); }),
+        opt_flag("--loopback-keyless",
+                "with an API key set, the local operator (loopback socket and Host, no foreign\n"
+                "                                    Origin -- the guard DNS-rebinding and localhost TLS proxies fail) needs\n"
+                "                                    no key. For the single-operator box whose key exists for the LAN; on a\n"
+                "                                    multi-user box every local user inherits the keys. Warns at every start",
+                &Config::loopback_keyless, true,
+                [](const Config& c) {
+                    return std::string(c.loopback_keyless
+                        ? "ON: the local operator answers every route without the key"
+                        : "not given: the key gates loopback and remote alike"); }),
         opt_custom("--trusted-proxy", "CIDR",
                 "a network whose sockets may name the client behind them via\n"
                 "                                    X-Forwarded-For, for the log; vouching changes attribution,\n"

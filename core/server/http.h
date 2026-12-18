@@ -270,6 +270,10 @@ struct TransportOptions {
     bool        cors = true;
     /* Config::keyless_remote_access: serve() logs the warning block while it is on. */
     bool        keyless_remote_access = false;
+    /* Config::loopback-keyless / --allow-host: the gate admits a keyless request these name
+     * as the local operator even with an api_key set. */
+    bool        loopback_keyless = false;
+    std::vector<std::string> local_hosts;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for their caller through
      * X-Forwarded-For. Empty: no socket vouches for anything and peer always equals raw_peer.
      * Attribution rewrites the logged caller, never an authority -- see HttpRequest::peer. */

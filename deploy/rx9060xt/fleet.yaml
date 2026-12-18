@@ -3,6 +3,9 @@ server:
   port: 8098
   capabilities-cache: ${RADIANCE_STATE_DIR}/capabilities-cache.json
   memory-url: http://127.0.0.1:18100
+  # the key exists for clients that are not this machine's operator; the operator themselves
+  # (loopback socket + loopback Host, no foreign Origin) answers every route without it.
+  loopback-keyless: true
 
 memory:
   gpu-headroom-mib: 96

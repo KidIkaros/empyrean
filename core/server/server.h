@@ -316,6 +316,8 @@ struct ServerOptions {
     std::vector<std::string> local_hosts;
     /* Config::keyless_remote_access: local_operator drops its loopback socket and Host legs. */
     bool        keyless_remote_access = false;
+    /* Config::loopback-keyless: the key gate counts the local operator as authenticated. */
+    bool        loopback_keyless = false;
     /* --trusted-proxy: CIDRs whose sockets may name the client behind them via X-Forwarded-For.
      * Attribution for the log; no guard reads it. See TransportOptions::trusted_proxies. */
     std::vector<std::string> trusted_proxies;
