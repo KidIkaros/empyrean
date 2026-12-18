@@ -4505,10 +4505,12 @@ void Fleet::add_routes() {
         if (auto g = guard(q)) return *g;
         const std::string name = q.param("name");
         std::string err;
-        if (!keyring_->revoke(name, &err))
-            return bad(q, err.empty() ? 404 : 409,
-                       err.empty() ? "no key named '" + name + "', or the revocation could not persist"
-                                   : err);
+        switch (keyring_->revoke(name, &err)) {
+        case server::Keyring::RevokeOutcome::ok: break;
+        case server::Keyring::RevokeOutcome::absent: return bad(q, 404, err);
+        case server::Keyring::RevokeOutcome::invariant_refused: return bad(q, 409, err);
+        case server::Keyring::RevokeOutcome::io_error: return bad(q, 500, err);
+        }
         RAD_INFO("keyring: key '%s' revoked", name.c_str());
         json out = { { "name", name }, { "revoked", true } };
         return ok(out);

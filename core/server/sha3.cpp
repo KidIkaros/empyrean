@@ -120,12 +120,5 @@ std::string sha3_256_hex(const std::string& input) {
     return r;
 }
 
-bool sha3_ct_equal(const std::string& a, const std::string& b) {
-    if (a.size() != b.size()) return false;
-    uint8_t diff = 0;
-    for (size_t i = 0; i < a.size(); i++) diff |= (uint8_t)a[i] ^ (uint8_t)b[i];
-    return diff == 0;
-}
-
 } // namespace server
 } // namespace rad

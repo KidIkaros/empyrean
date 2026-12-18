@@ -21,9 +21,6 @@ namespace server {
 
 std::string sha3_256_hex(const std::string& input);
 
-/* Constant-time equality for digests and key material. Lengths here are never secret — hex
- * digests are fixed-size — but the discipline is uniform. */
-bool sha3_ct_equal(const std::string& a, const std::string& b);
 
 namespace detail {
 

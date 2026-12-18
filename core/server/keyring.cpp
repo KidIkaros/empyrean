@@ -4,6 +4,7 @@
 #include "../util/json.h"
 #include "sha3.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -103,6 +104,20 @@ bool Keyring::name_valid(const std::string& name) {
         if (!ok) return false;
     }
     return true;
+}
+
+
+/* The ring is keyed by digest, so name lookups scan. The ring is small — a handful of keys
+ * by design — and the scan's real cost was never time but duplication: five copies of this
+ * loop diverging quietly is how invariant edits get missed. */
+const Keyring::Record* Keyring::find_by_name_locked(const std::string& name) const {
+    for (const auto& kv : by_digest_)
+        if (kv.second.info.name == name) return &kv.second;
+    return nullptr;
+}
+
+Keyring::Record* Keyring::find_by_name_locked(const std::string& name) {
+    return const_cast<Record*>(static_cast<const Keyring*>(this)->find_by_name_locked(name));
 }
 
 Keyring::Keyring(std::string path) : path_(std::move(path)) {
@@ -233,11 +248,10 @@ std::optional<CreatedKey> Keyring::create_locked(const std::string& name, KeySco
         if (err) *err = "key names are 1-64 characters of [A-Za-z0-9._-]";
         return std::nullopt;
     }
-    for (const auto& kv : by_digest_)
-        if (kv.second.info.name == name) {
-            if (err) *err = "a key named '" + name + "' already exists";
-            return std::nullopt;
-        }
+    if (find_by_name_locked(name)) {
+        if (err) *err = "a key named '" + name + "' already exists";
+        return std::nullopt;
+    }
     /* The ring's first key is always operator scope: a service-first ring would make remote
      * administration impossible short of editing the file on the box — a lockout minted by
      * the very API meant to prevent one. */
@@ -274,65 +288,58 @@ std::optional<CreatedKey> Keyring::create(const std::string& name, KeyScope scop
     return create_locked(name, scope, err);
 }
 
-bool Keyring::revoke(const std::string& name, std::string* err) {
+Keyring::RevokeOutcome Keyring::revoke(const std::string& name, std::string* err) {
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = by_digest_.begin(); it != by_digest_.end(); ++it) {
-        if (it->second.info.name == name) {
-            if (by_digest_.size() == 1) {
-                if (err)
-                    *err = "'" + name + "' is the ring's last key — emptying the ring would "
-                           "fail the deployment open. Create its replacement first, then "
-                           "revoke; retiring the ring itself is deleting the file on the box.";
-                return false;
-            }
-            /* The operator-presence invariant: a ring without an operator key is a deployment
-             * no one can administer short of the file. Service keys may come and go; the last
-             * operator key may not. */
-            if (it->second.info.scope == KeyScope::operator_) {
-                size_t operators = 0;
-                for (const auto& kv : by_digest_)
-                    if (kv.second.info.scope == KeyScope::operator_) ++operators;
-                if (operators == 1) {
-                    if (err)
-                        *err = "'" + name + "' is the ring's last operator key — revoking it "
-                               "would end remote administration. Create its operator-scope "
-                               "replacement first, then revoke.";
-                    return false;
-                }
-            }
-            const std::string digest = it->first;
-            const Record rec = it->second;
-            by_digest_.erase(it);
-            if (!persist_locked()) {
-                /* The write failed: the revocation did not reach the disk. Restore the in-memory
-                 * record so memory and file agree — a half-applied revocation is the worst state. */
-                by_digest_[digest] = rec;
-                return false;
-            }
-            return true;
+    Record* rec = find_by_name_locked(name);
+    if (!rec) {
+        if (err) *err = "no key named '" + name + "'";
+        return RevokeOutcome::absent;
+    }
+    if (by_digest_.size() == 1) {
+        if (err)
+            *err = "'" + name + "' is the ring's last key — emptying the ring would "
+                   "fail the deployment open. Create its replacement first, then "
+                   "revoke; retiring the ring itself is deleting the file on the box.";
+        return RevokeOutcome::invariant_refused;
+    }
+    /* The operator-presence invariant: a ring without an operator key is a deployment
+     * no one can administer short of the file. Service keys may come and go; the last
+     * operator key may not. */
+    if (rec->info.scope == KeyScope::operator_) {
+        size_t operators = 0;
+        for (const auto& kv : by_digest_)
+            if (kv.second.info.scope == KeyScope::operator_) ++operators;
+        if (operators == 1) {
+            if (err)
+                *err = "'" + name + "' is the ring's last operator key — revoking it "
+                       "would end remote administration. Create its operator-scope "
+                       "replacement first, then revoke.";
+            return RevokeOutcome::invariant_refused;
         }
     }
-    return false;
+    const std::string digest = rec->digest_hex;
+    const Record snapshot = *rec;
+    by_digest_.erase(digest);
+    if (!persist_locked()) {
+        /* The write failed: the revocation did not reach the disk. Restore the in-memory
+         * record so memory and file agree — a half-applied revocation is the worst state. */
+        by_digest_[digest] = snapshot;
+        if (err) *err = "persisting the keyring failed — the key is unchanged";
+        return RevokeOutcome::io_error;
+    }
+    return RevokeOutcome::ok;
 }
 
 std::optional<CreatedKey> Keyring::rotate(const std::string& name, std::string* err) {
     std::lock_guard<std::mutex> lk(mu_);
-    KeyScope scope;
-    std::string old_digest;
-    Record old_rec;
-    bool found = false;
-    for (const auto& kv : by_digest_)
-        if (kv.second.info.name == name) {
-            scope = kv.second.info.scope;
-            old_digest = kv.first;
-            old_rec = kv.second;
-            found = true;
-            break;
-        }
-    if (!found) {
+    Record* hit = find_by_name_locked(name);
+    if (!hit) {
         if (err) *err = "no key named '" + name + "'";
         return std::nullopt;
     }
+    const KeyScope scope = hit->info.scope;
+    const std::string old_digest = hit->digest_hex;
+    const Record old_rec = *hit;
 
     const std::string plaintext = generate_plaintext();
     if (plaintext.empty()) {
@@ -364,14 +371,18 @@ std::vector<KeyInfo> Keyring::list() const {
     std::vector<KeyInfo> out;
     out.reserve(by_digest_.size());
     for (const auto& kv : by_digest_) out.push_back(kv.second.info);
+    /* Hash-map order is noise in every client that prints this — sort by birth, then name,
+     * so the list reads as the ring's history. */
+    std::sort(out.begin(), out.end(), [](const KeyInfo& a, const KeyInfo& b) {
+        return a.created_unix != b.created_unix ? a.created_unix < b.created_unix
+                                                : a.name < b.name;
+    });
     return out;
 }
 
 bool Keyring::has(const std::string& name) const {
     std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& kv : by_digest_)
-        if (kv.second.info.name == name) return true;
-    return false;
+    return find_by_name_locked(name) != nullptr;
 }
 
 size_t Keyring::size() const {
@@ -396,14 +407,14 @@ bool Keyring::import_bootstrap(const std::string& plaintext_key, KeyScope scope)
         return false;
     }
 
-    const auto name_taken = [this](const std::string& n) {
-        for (const auto& kv : by_digest_)
-            if (kv.second.info.name == n) return true;
-        return false;
-    };
+    const auto name_taken = [this](const std::string& n) { return find_by_name_locked(n) != nullptr; };
     std::string name = "bootstrap";
     for (int i = 2; name_taken(name) && i < 100; i++) name = "bootstrap-" + std::to_string(i);
-    if (name_taken(name)) return false;
+    if (name_taken(name)) {
+        RAD_WARN("keyring: a hundred bootstrap-N labels are taken — the configuration key "
+                 "cannot import this boot; the ring contents want an operator's eye");
+        return false;
+    }
 
     Record rec;
     rec.info.name = name;
@@ -442,23 +453,27 @@ std::string keyring_default_dir() {
     return "/tmp/empyrean";
 }
 
+/* mkdir -p, 0700: create each missing prefix of dir in turn. Errors other than EEXIST are
+ * reported, not swallowed — a state directory that cannot be created must surface here, in
+ * context, rather than as a later write failure that reads like a disk problem. */
+static void make_state_dirs(const std::string& dir) {
+    if (dir.empty()) return;
+    for (size_t i = 1; i <= dir.size(); i++) {
+        if (i != dir.size() && dir[i] != '/') continue;
+        const std::string prefix = dir.substr(0, i);
+        if (::mkdir(prefix.c_str(), 0700) != 0 && errno != EEXIST) {
+            RAD_WARN("keyring: cannot create state directory %s: %s", prefix.c_str(),
+                     std::strerror(errno));
+            return;
+        }
+    }
+}
+
 std::shared_ptr<Keyring> keyring_open(const std::string& api_key, std::string path) {
     if (path.empty()) path = keyring_default_dir() + "/keyring.json";
     /* The directory is the operator's state dir; make it 0700 when it does not exist. The
      * atomic writer handles the file's own 0600. */
-    const std::string dir = path.substr(0, path.find_last_of('/'));
-    if (!dir.empty()) {
-        std::string acc;
-        for (size_t i = 0; i < dir.size(); i++) {
-            acc += dir[i];
-            if (dir[i] == '/' && acc.size() > 1) {
-                acc.pop_back();
-                ::mkdir(acc.c_str(), 0700);
-                acc += '/';
-            }
-        }
-        ::mkdir(dir.c_str(), 0700);
-    }
+    make_state_dirs(path.substr(0, path.find_last_of('/')));
     auto ring = std::make_shared<Keyring>(path);
     if (!api_key.empty()) {
         if (ring->import_bootstrap(api_key, KeyScope::operator_))

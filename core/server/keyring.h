@@ -69,12 +69,16 @@ class Keyring {
      * taken. The plaintext is in the result exactly once — it is never written anywhere. */
     std::optional<CreatedKey> create(const std::string& name, KeyScope scope, std::string* err);
 
-    /* Remove the named key. False when absent — or when it is the ring's LAST key: keyed-ness
-     * is read off the ring's contents, so emptying the ring would fail the deployment OPEN,
-     * the one direction revocation must never move in. The flow for replacing a final key is
-     * create-then-revoke; the flow for retiring the ring itself is deleting the file on the
-     * box, a deliberately physical act. `err` carries the reason when given. */
-    bool revoke(const std::string& name, std::string* err = nullptr);
+    /* Remove the named key. The outcome is exact, never inferred from whether err is set:
+     * absent — no such key; invariant_refused — it is the ring's LAST key or last OPERATOR key
+     * (keyed-ness is read off the ring's contents, so emptying it would fail the deployment
+     * OPEN, and a ring without an operator is a deployment no one can administer — the flow
+     * for replacing either is create-then-revoke; retiring the ring itself is deleting the
+     * file on the box, a deliberately physical act); io_error — the write to disk failed and
+     * memory was rolled back to agree with the file. `err` carries the operator-readable
+     * reason for every non-ok outcome. */
+    enum class RevokeOutcome { ok, absent, invariant_refused, io_error };
+    RevokeOutcome revoke(const std::string& name, std::string* err = nullptr);
 
     /* Replace the named key with a freshly generated one in a single atomic write: the old
      * key dies in the same write that births the new, so no window exists where neither or
@@ -113,6 +117,8 @@ class Keyring {
     bool bootstrap_imported_ = false;
     bool loaded_corrupt_ = false;
 
+    const Record* find_by_name_locked(const std::string& name) const;
+    Record* find_by_name_locked(const std::string& name);
     void load_locked();
     bool persist_locked();            /* false on io error — caller reports */
     static std::string generate_plaintext();

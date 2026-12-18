@@ -65,13 +65,6 @@ TEST(sha3_rate_boundary_messages_match_the_reference) {
              std::string("2f25a6351abe05e289a0a3e65fef42db7d5fc314936bdee4f6d54d04fb20a609"));
 }
 
-TEST(sha3_ct_equal_constant_behavior) {
-    CHECK(sha3_ct_equal("aaaa", "aaaa"));
-    CHECK(!sha3_ct_equal("aaaa", "aaab"));
-    CHECK(!sha3_ct_equal("aaaa", "aaa"));
-    CHECK(!sha3_ct_equal("", "a"));
-    CHECK(sha3_ct_equal("", ""));
-}
 
 TEST(keyring_scope_names_roundtrip) {
     KeyScope s;
@@ -169,9 +162,9 @@ TEST(keyring_revoked_key_dies_and_stays_dead_across_reload) {
         CHECK(made.has_value());
         if (!made) return;
         plaintext = made->plaintext;
-        CHECK(ring.revoke("laptop"));
+        CHECK(ring.revoke("laptop") == Keyring::RevokeOutcome::ok);
         CHECK(!ring.authenticate(plaintext).has_value());
-        CHECK(!ring.revoke("laptop")); /* second revocation of an absent key is false */
+        CHECK(ring.revoke("laptop") == Keyring::RevokeOutcome::absent); /* the second revocation names its class */
     }
     Keyring reopened(path);
     CHECK(!reopened.authenticate(plaintext).has_value());
@@ -187,14 +180,14 @@ TEST(keyring_revoking_the_last_key_is_refused_so_the_ring_never_empties_open) {
 
     /* The invariant: keyed-ness is read off the ring's contents, so an emptied ring is an
      * OPEN deployment — revocation must never move in that direction. */
-    CHECK(!ring.revoke("only-key", &err));
+    CHECK(ring.revoke("only-key", &err) == Keyring::RevokeOutcome::invariant_refused);
     CHECK(has(err, "last key"));
     /* ...and the key still answers: nothing about the refusal was half-applied. */
     CHECK(ring.authenticate(made->plaintext).has_value());
 
     /* The supported flow: create the replacement first, then the revocation is legal. */
     CHECK(ring.create("successor", KeyScope::operator_, &err).has_value());
-    CHECK(ring.revoke("only-key"));
+    CHECK(ring.revoke("only-key") == Keyring::RevokeOutcome::ok);
     CHECK(!ring.authenticate(made->plaintext).has_value());
     CHECK_EQ(ring.size(), size_t(1));
 }
@@ -261,12 +254,12 @@ TEST(keyring_first_key_is_operator_and_the_last_operator_never_leaves) {
     /* The last operator key never leaves — even while other keys remain, since service
      * scope cannot administer. The flow is create-then-revoke. */
     err.clear();
-    CHECK(!ring.revoke("operator-main", &err));
+    CHECK(ring.revoke("operator-main", &err) == Keyring::RevokeOutcome::invariant_refused);
     CHECK(has(err, "last operator key"));
     CHECK(ring.create("operator-two", KeyScope::operator_, &err).has_value());
-    CHECK(ring.revoke("operator-main", &err));
+    CHECK(ring.revoke("operator-main", &err) == Keyring::RevokeOutcome::ok);
     /* Service keys face no such rule: scope membership is theirs to end. */
-    CHECK(ring.revoke("ci-runner", &err));
+    CHECK(ring.revoke("ci-runner", &err) == Keyring::RevokeOutcome::ok);
 }
 
 TEST(keyring_bootstrap_imports_once_and_the_tombstone_survives_revocation) {
@@ -290,7 +283,7 @@ TEST(keyring_bootstrap_imports_once_and_the_tombstone_survives_revocation) {
          * the ring never empties through revocation... */
         std::string err;
         CHECK(reopened.create("operator-main", KeyScope::operator_, &err).has_value());
-        CHECK(reopened.revoke("bootstrap"));
+        CHECK(reopened.revoke("bootstrap") == Keyring::RevokeOutcome::ok);
         CHECK(!reopened.authenticate(config_key).has_value());
     }
     {

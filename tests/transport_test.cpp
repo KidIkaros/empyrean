@@ -1081,7 +1081,7 @@ TEST(keyring_wired_gate_resolves_scopes_and_the_static_key_is_not_a_backdoor) {
     CHECK_EQ(probe("X-Api-Key: " + svc->plaintext + "\r\n").first, 200);
 
     /* Revocation bites without any restart: the wire answer changes in place. */
-    CHECK(ring->revoke("svc"));
+    CHECK(ring->revoke("svc") == server::Keyring::RevokeOutcome::ok);
     CHECK_EQ(probe("Authorization: Bearer " + svc->plaintext + "\r\n").first, 401);
 
     tr.stop();
