@@ -12,6 +12,25 @@
 - Runtime smoke test needs a pty (`script -qec` or a pty driver) — the app is a raw-mode TUI.
   Keys sent before ~3s of init are dropped.
 
+## Module map after the createRadTuiApp decomposition (2026-12-18)
+
+- `src/index.ts` is the composition root only (CC 4): it builds the layers and wires them.
+  Never put behavior, rendering, or key logic back into it.
+- `src/context.ts` — the state vocabulary (RadTuiAppContext, tab ids, createAppContext).
+  Dependency direction is one-way: context <- app-actions <- app-registry <- views/keys.
+- `src/app-actions.ts` — createAppActions: the ~27 behavior closures (the model lifecycle
+  state machine lives here, CC 262 — the known next refactor target). They capture each
+  other mutually inside one factory on purpose; split single closures out only when one
+  exceeds ~CC 15. Frame access injects through deps.getFrame.
+- `src/app-registry.ts` — createAppRegistry: the 64-entry action table + dispatch helpers.
+  keys.ts owns semantics; this owns wiring intent to behavior.
+- `src/views/frame.ts` — renderAppFrame: all chrome (top bar, body switch, tabs, footer,
+  overlays). Owns latestFrame; the clipboard copies read it through getLatestFrame.
+- `src/app-keys.ts` — createKeyHandler: after the mouse guard, global chords, and modal
+  absorption, keys reach NOTHING but registry.dispatch.
+- Verification loop for surgery here: tsc (command below) + npm test after EVERY increment;
+  the compiler is the capture-analysis oracle — let it list what a moved block references.
+
 ## Architecture invariants (do not regress)
 
 - `src/keys.ts` is the single source of truth for activation semantics: key dispatch,
@@ -118,6 +137,6 @@
   `/tmp/unclebob/dryer/dryer src`, mutation with `--no-coverage --max-workers 8 src/keys.ts`
   (68-69 sites, ~5-10 min; baseline must be green). Snapshots in .metrics/.
 - keys.ts mutation score 95.7% — remaining survivors are documented equivalent mutants.
-- Complexity hotspots crapper names: createRadTuiApp CC 487 (lines 255-1984 of index.ts —
+- Complexity hotspots crapper names: createRadTuiApp was CC 487, now decomposed (see module map) —
   the composition root swallowed the app), renderModelsView 158, runDoctorChecks 130.
   These are the refactor backlog, in order.
