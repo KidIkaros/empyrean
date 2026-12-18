@@ -244,6 +244,14 @@ the u2 draft head (50% error but fixing it changed nothing); fold semantics (kil
 no change); rope theta (matches); kernel-level w_thead direct mode hits an upstream
 kernel-selection bug (logits_gemm_i8 refuses at issue — "selected wrongly").
 
+RESOLUTION (2026-12-17, post-2.10.1-merge): the upstream llama_fp8 plugin now implements
+nanbeige-df2 natively and CORRECTLY — measured draft_accept 0.29 with healthy per-position
+decay (106/72/49/31/23 at positions 1-5) on production, even with the ORIGINAL u2-head
+container nanbeige-3b-iq8r-df2.rad. The bug was therefore in the fork's wip-branch in-plugin
+wiring, not the containers or the concept; the wip branch is now archaeological only. The
+upstream recipe uses the u2 head — the "u2 is broken" theory was wrong. nanbeige df2 is
+OPERATIONAL: 104 tok/s measured on the fibonacci-code probe (drafting active at depth 7).
+
 The resume experiment, fully staged: compare radiance's df_c internal projection against the
 offline reference (reference hidden states at /tmp/ref_inputs.npy volatile — regenerate with
 /tmp/ref_hooks.py pattern: forward hooks on each physical layer, 44 captures in unrolled order).
