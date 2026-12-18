@@ -4,6 +4,7 @@
  * BLOCK runs a context pass, then one pass that fills the whole block. The architecture plugin
  * declares which (rad_declare_drafter); nothing here depends on the model.
  */
+#include "rad_env.h"
 #include "engine_priv.h"
 
 #include "sample/mtp_couple_evidence.h"
@@ -216,7 +217,7 @@ int Engine::step_state_init() {
             depth_online_on_ = cfg_.draft_depth_load_online;
             draft_depth_online_begin(depth_cfg_, &depth_online_);
             depth_pend_.assign((size_t)n_slot, DepthPend{});
-            if (const char* e = std::getenv("RADIANCE_DEBUG_CONC_LOG"); e && *e) {
+            if (const char* e = rad_env("DEBUG_CONC_LOG"); e && *e) {
                 depth_log_ = std::fopen(e, "w");
                 if (depth_log_) std::setvbuf(depth_log_, nullptr, _IOFBF, 1 << 20);
             }
@@ -714,7 +715,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     /* RADIANCE_DEBUG_STAGE: running means of a draft pass's host time: batch + advance, greedy
      * sampler chain, barrier release and issue. They cost the step nothing until their sum exceeds
      * the previous pass's device time. */
-    static const bool stg = std::getenv("RADIANCE_DEBUG_STAGE") != nullptr;
+    static const bool stg = rad_env("DEBUG_STAGE") != nullptr;
     static double a_batch = 0, a_samp = 0, a_rel = 0, a_iss = 0;
     static long   n_pass = 0;
 

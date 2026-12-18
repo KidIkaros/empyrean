@@ -48,6 +48,7 @@
  * through the C-RADIO tower (radio.h) when the container holds it. A finite `time_step_limit` is
  * refused by name, and so is every other geometry the release does not have.
  * docs/ARCHITECTURES.md describes the model. */
+#include "rad_env.h"
 #include <arch/rad_block_attn_q.h>
 #include <arch/rad_block_moe_q.h>
 #include <arch/rad_block_vit.h>
@@ -1133,7 +1134,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * step, as `<DIR>/s<step>.t<rows>.l<layer>.r<rank>.bf16` ([rows, n_embd] bf16). A diagnostic for
  * comparing against a reference model block by block; it synchronises the stream. */
 static void dump(RadCtx* c, const RadBatch* batch, rad_buf x, int64_t E, int layer) {
-    static const char* dir = std::getenv("RADIANCE_DEBUG_NEMOTRONH_DUMP");
+    static const char* dir = rad_env("DEBUG_NEMOTRONH_DUMP");
     if (!dir || !*dir) return;
     const int64_t T = batch->n_tok;
     void* p = rad_buf_ptr(c, x);
@@ -1156,7 +1157,7 @@ static void dump(RadCtx* c, const RadBatch* batch, rad_buf x, int64_t E, int lay
  * proposal. With the trunk step's per-block dumps (the taps) a reference recomputes the pass. */
 static void dump_draft(RadCtx* c, const RadBatch* batch, const char* what, const void* p,
                        int64_t bytes, const char* dt) {
-    static const char* dir = std::getenv("RADIANCE_DEBUG_NEMOTRONH_DUMP");
+    static const char* dir = rad_env("DEBUG_NEMOTRONH_DUMP");
     if (!dir || !*dir || !p || bytes <= 0) return;
     std::vector<uint8_t> h((size_t)bytes);
     if (rad_memcpy_async(h.data(), p, bytes, rad_stream(c)) < 0) return;

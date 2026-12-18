@@ -80,6 +80,7 @@
 #define QWEN35_ARCH_ID "qwen35"
 #endif
 
+#include "rad_env.h"
 #include <arch/rad_arch.h>
 #include <arch/rad_block_attn_gated_q.h>
 #include <arch/rad_block_gdn_q.h>
@@ -2084,7 +2085,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * moe_router_gemm_topk_scatter_upto64 resolve `chain`): qwen3.5-35B-A3B on one RX 7900 XTX
      * decode 6.95 -> 6.14 ms/step. R9700 (libr4d) measured it 1-2% slower chained, so it is
      * opt-in until more boxes confirm. */
-    if (const char* s = std::getenv("RADIANCE_QWEN35_MOE_CHAIN"))
+    if (const char* s = rad_env("QWEN35_MOE_CHAIN"))
         if (!std::strcmp(s, "1")) out->chain_pays = RAD_CHAIN_ALWAYS;
 #endif
     const char* da = rad_meta_gets(meta, "draft.architectures", "");

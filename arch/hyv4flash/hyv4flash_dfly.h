@@ -53,6 +53,7 @@
 #ifndef HYV4FLASH_DFLY_H
 #define HYV4FLASH_DFLY_H
 
+#include "rad_env.h"
 #include "hyv4flash_indexer.h"
 #include "rad_spechub.h"
 
@@ -122,7 +123,7 @@ struct Dfly {
         };
         ids("dfly_target_kv_layers", kv);
         ids("dfly_target_index_layer", idx);
-        const char* e = std::getenv("RADIANCE_HY4_DFLY");
+        const char* e = rad_env("HY4_DFLY");
         char buf[256];
         why.clear();
         auto no = [&](const char* fmt, auto... a) {
@@ -136,7 +137,7 @@ struct Dfly {
                 why = buf;
             }
         };
-        if (const char* qt = std::getenv("RADIANCE_HY4_DFLY_QTEMP"); qt && *qt) {
+        if (const char* qt = rad_env("HY4_DFLY_QTEMP"); qt && *qt) {
             char* end = nullptr;
             const double v = std::strtod(qt, &end);
             if (end != qt && *end == 0 && v >= 0.05 && v <= 20.0) q_temp = v;

@@ -13,12 +13,13 @@
 #ifndef HYV4FLASH_ENGRAM_H
 #define HYV4FLASH_ENGRAM_H
 
+#include "rad_env.h"
 #include "hyv4flash_common.h"
 
 namespace hyv4flash {
 
 inline double engram_eps() {
-    const char* e = std::getenv("RADIANCE_HY4_ENGRAM_EPS");
+    const char* e = rad_env("HY4_ENGRAM_EPS");
     if (!e || !*e || !std::strcmp(e, "f32")) return 1.1920928955078125e-07;
     if (!std::strcmp(e, "bf16")) return 0.0078125;
     char* end = nullptr;

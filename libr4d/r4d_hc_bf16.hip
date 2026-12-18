@@ -54,6 +54,7 @@
 // model reads a bf16 N in both matrix products and the final multiply. This kernel narrows N, `d`
 // and sigmoid(u) in the same places. Sums of squares are f32 here and f64 there, within bf16
 // tolerance.
+#include "rad_env.h"
 #include <hip/hip_runtime.h>
 
 #include <atomic>
@@ -7786,7 +7787,7 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
     /* The shape the fused kernel is built for keeps its rows per-row to kFusedMaxRows, under the
      * two-grid pin too: the pinned pair is then the same bodies as the fused grid. */
     static const bool hcg_on = [] {
-        const char* e = std::getenv("RADIANCE_HC_G");
+        const char* e = rad_env("HC_G");
         return !(e && e[0] == '0' && !e[1]);
     }();
     const bool fuses  = hc == 4 && (n == 10LL * kThreads || (hcg_on && n == 8LL * kThreads));

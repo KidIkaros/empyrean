@@ -5,6 +5,7 @@
  * optimal YAML config, upsert into a fleet.yaml (--apply), and optionally run `rad-tune --cold-vram`
  * (--tune-kernels).
  */
+#include "rad_env.h"
 #include "iface.h"
 #include "rad_device.h"
 
@@ -898,7 +899,7 @@ int main(int argc, char** argv) {
      * not the mount point of the day — hardcoded /mnt paths are what broke the fleet every
      * time the drive mounted differently or not at all */
     std::string emit_model_path = model;
-    if (const char* rad_dir = std::getenv("RADIANCE_RAD_DIR")) {
+    if (const char* rad_dir = rad_env("RAD_DIR")) {
         const std::string rd = rad_dir;
         if (!rd.empty() && emit_model_path.rfind(rd + "/", 0) == 0) {
             emit_model_path = "${RADIANCE_RAD_DIR}/" + emit_model_path.substr(rd.size() + 1);

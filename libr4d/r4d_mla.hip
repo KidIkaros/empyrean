@@ -1,6 +1,7 @@
 /* Absorbed MLA keeps a single 512-wide latent per token. Decode splits the
  * selected history across waves, then merges FP32 softmax statistics. It never
  * materializes per-head K/V in the growing cache. */
+#include "rad_env.h"
 #include <hip/hip_runtime.h>
 #include "r4d_args.h"
 #include "r4d_common.h"
@@ -1700,7 +1701,7 @@ __global__ __launch_bounds__(HG * 128) void attend_rows(const uint16_t* q, const
 /* Read once: the launch path asks on every matrix launch. */
 bool stats_on() {
     static const bool on = [] {
-        const char* e = std::getenv("RADIANCE_MLA_CONFLICT_STATS");
+        const char* e = rad_env("MLA_CONFLICT_STATS");
         return e && *e && *e != '0';
     }();
     return on;

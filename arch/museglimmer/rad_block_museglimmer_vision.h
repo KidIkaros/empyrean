@@ -67,6 +67,7 @@
 #ifndef RAD_BLOCK_MUSEGLIMMER_VISION_H
 #define RAD_BLOCK_MUSEGLIMMER_VISION_H
 
+#include "rad_env.h"
 #include "arch/rad_arch.h"
 #include "arch/rad_linear.h"
 
@@ -633,8 +634,8 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
  * behind the producing op and synced, so it reads that op's output rather than whatever writes
  * the buffer later (the after-pass dump in core/engine_mm.cpp cannot see intermediates). */
 inline void muse_tap(RadCtx* c, const char* tag, rad_buf b, int64_t rows, int64_t cols) {
-    static const char* const dir = std::getenv("RADIANCE_DEBUG_MM_DUMP");
-    static const char* const env = std::getenv("RADIANCE_DEBUG_MM_BUFFERS");
+    static const char* const dir = rad_env("DEBUG_MM_DUMP");
+    static const char* const env = rad_env("DEBUG_MM_BUFFERS");
     if (!dir || !*dir || !env || !*env || rows <= 0 || cols <= 0 || rad_rank(c) != 0) return;
     bool want = false;
     const size_t tl = std::strlen(tag);

@@ -22,6 +22,7 @@
  * Every row is RAD_DOMAIN_DEVICE: libr4d is a gfx1201 kernel library with no host execution site.
  */
 
+#include "rad_env.h"
 #include "r4d_plugin.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
@@ -6242,7 +6243,7 @@ extern "C" int rad_kernel_chain(int i) {
     if (!k) return 0;
     /* RADIANCE_R4D_CHAIN_SKIP=row,row: rows kept plain for one run, to measure a row's chained
      * form against its plain one without a rebuild. */
-    if (const char* skip = std::getenv("RADIANCE_R4D_CHAIN_SKIP")) {
+    if (const char* skip = rad_env("R4D_CHAIN_SKIP")) {
         const size_t n = std::strlen(k->name);
         for (const char* p = skip; (p = std::strstr(p, k->name)) != nullptr; p += n)
             if ((p == skip || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return 0;
@@ -6470,7 +6471,7 @@ extern "C" int rad_kernel_chain(int i) {
      * there (gen_rows.cpp).
      * shortcut: an environment gate, move a shared row into kChained once every plugin issuing it is measured. */
     static const bool ds41_shared = [] {
-        const char* s = std::getenv("RADIANCE_DS41_CHAIN");
+        const char* s = rad_env("DS41_CHAIN");
         return s && !std::strcmp(s, "1");
     }();
     static const char* const kChainedDs41Own[] = {

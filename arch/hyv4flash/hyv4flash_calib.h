@@ -41,6 +41,7 @@
 #ifndef HYV4FLASH_CALIB_H
 #define HYV4FLASH_CALIB_H
 
+#include "rad_env.h"
 #include <arch/rad_calib_full.h>
 
 #include <mutex>
@@ -67,7 +68,7 @@ inline int map_cli_to_env(const RadBuildCtx* ctx) {
 }
 inline int map_cli_to_env_once(const RadBuildCtx* ctx) {
     if (!ctx->calib_dir || !*ctx->calib_dir) return RAD_OK;
-    const char* have = std::getenv("RADIANCE_CALIB_DIR");
+    const char* have = rad_env("CALIB_DIR");
     if (have && *have && std::strcmp(have, ctx->calib_dir) != 0) {
         fprintf(stderr, "radiance: hyv4flash: --calib-dir %s and RADIANCE_CALIB_DIR=%s name two "
                         "directories; the trunk and the experts record to one. Unset the variable "
@@ -77,13 +78,13 @@ inline int map_cli_to_env_once(const RadBuildCtx* ctx) {
     setenv("RADIANCE_CALIB_DIR", ctx->calib_dir, 0);
     if (ctx->calib_tokens > 0) {
         const std::string t = std::to_string((long long)ctx->calib_tokens);
-        const char* e = std::getenv("RADIANCE_CALIB_TOKENS");
+        const char* e = rad_env("CALIB_TOKENS");
         if (e && *e && std::atoll(e) != (long long)ctx->calib_tokens)
             fprintf(stderr, "radiance: hyv4flash: RADIANCE_CALIB_TOKENS=%s but the corpus has %s "
                             "tokens; the experts' Grams are written at the former\n", e, t.c_str());
         setenv("RADIANCE_CALIB_TOKENS", t.c_str(), 0);
     }
-    if (ctx->calib_layer_hi > 0 && !std::getenv("RADIANCE_CALIB_LAYERS")) {
+    if (ctx->calib_layer_hi > 0 && !rad_env("CALIB_LAYERS")) {
         const std::string r = std::to_string((int)ctx->calib_layer_lo) + "-" +
                               std::to_string((int)ctx->calib_layer_hi - 1);
         setenv("RADIANCE_CALIB_LAYERS", r.c_str(), 0);

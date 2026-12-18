@@ -1,4 +1,5 @@
 /* rad_util.cpp -- logging, string formatting, Geometry and constraint matching. */
+#include "rad_env.h"
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -24,7 +25,7 @@ namespace rad {
  * RAD_DEBUG / RAD_TRACE sites are reachable in any process. Read once at startup; log_set_level
  * overrides it (command-line -v, tests, embedding hosts). */
 static Log level_from_env() {
-    const char* v = std::getenv("RADIANCE_LOG");
+    const char* v = rad_env("LOG");
     if (!v || !*v) return Log::Info;
     if (!std::strcmp(v, "error")) return Log::Error;
     if (!std::strcmp(v, "warn"))  return Log::Warn;

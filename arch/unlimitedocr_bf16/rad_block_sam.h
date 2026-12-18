@@ -74,6 +74,7 @@
 #ifndef RAD_BLOCK_SAM_H
 #define RAD_BLOCK_SAM_H
 
+#include "rad_env.h"
 #include <arch/rad_arch.h>
 #include "rad_resample.h"
 
@@ -297,11 +298,11 @@ struct DeepEncoder {
      * issued on the pass's stream behind the producing op and synced, so it reads the op's output
      * (unlike the after-pass dump in core/engine_mm.cpp, which sees each buffer's last writer). */
     static const char* tap_dir() {
-        static const char* const dir = std::getenv("RADIANCE_DEBUG_MM_DUMP");
+        static const char* const dir = rad_env("DEBUG_MM_DUMP");
         return dir;
     }
     static bool tap_names(const char** list, size_t* n) {
-        static const char* const env = std::getenv("RADIANCE_DEBUG_MM_BUFFERS");
+        static const char* const env = rad_env("DEBUG_MM_BUFFERS");
         const char* const dir = tap_dir();
         *list = env;
         *n = 0;

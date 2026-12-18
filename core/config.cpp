@@ -3,6 +3,7 @@
  * and the operator's to make; re-optimising it quietly would make benchmarks irreproducible
  * (spec §6).
  */
+#include "rad_env.h"
 #include "rad_core.h"
 #include "sched/draft_depth.h"   /* the --draft-depth-load lists */
 #include "kld.h"
@@ -522,7 +523,7 @@ bool parse_draft_verify(const char*, const char* v, Config* c, ParseCtx*) {
 
 bool parse_api_key_env(const char*, const char* v, Config* c, ParseCtx*) {
     if (!*v) { RAD_ERR("--api-key-env takes the name of an environment variable"); return false; }
-    const char* k = std::getenv(v);
+    const char* k = rad_env_full(v);
     if (!k || !*k) {
         RAD_ERR("--api-key-env: %s is unset or empty; refusing to serve keyless under a "
                 "guarded-looking command line", v);
@@ -1915,13 +1916,15 @@ int config_parse(int argc, char** argv, Config* c) {
      * tools/iface.cpp), so a plugin validated with rad-kbench or rad-tune serves the same way. Set
      * but empty is unset, as for RADIANCE_KERNELS: an empty home would load no plugin at all. */
     if (c->radiance_home.empty()) {
-        const char* h = getenv("RADIANCE_HOME");
+        const char* h = rad_env("HOME");
         const bool set = h && *h;
         c->radiance_home = set ? h : RAD_DEFAULT_HOME;
-        if (set) c->given["--radiance-home"] = "environment (RADIANCE_HOME)";
+        if (set)
+            c->given["--radiance-home"] = std::getenv("EMPYREAN_HOME") ? "environment (EMPYREAN_HOME)"
+                                                                  : "environment (RADIANCE_HOME)";
     }
     if (c->kernel_hierarchy.empty()) {
-        const char* e = getenv("RADIANCE_KERNELS");
+        const char* e = rad_env("KERNELS");
         if (e && *e) {
             c->kernel_hierarchy = rad_split_kernel_list(e);
             c->given["--kernels"] = "environment (RADIANCE_KERNELS)";

@@ -1,4 +1,5 @@
 /* recipe.cpp -- see recipe.h. */
+#include "rad_env.h"
 #include "recipe.h"
 #include "../plugin/registry.h"
 
@@ -55,7 +56,7 @@ bool expand(const std::string& in, std::string* out, std::string* why) {
         }
         const std::string name = in.substr(b, e - b);
         if (name.empty()) { *why = "a bare $ in '" + in + "'"; return false; }
-        const char* v = std::getenv(name.c_str());
+        const char* v = rad_env_full(name.c_str());
         if (!v) { *why = "$" + name + " is not set"; return false; }
         out->append(v);
         i = braced ? e : e - 1;

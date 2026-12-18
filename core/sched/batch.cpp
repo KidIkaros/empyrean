@@ -1,5 +1,6 @@
 /* batch.cpp -- builds the step batch once per step. See batch.h.
  */
+#include "rad_env.h"
 #include "batch.h"
 #include "mm/processor.h"
 #include "derive.h"
@@ -1382,7 +1383,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         /* RADIANCE_DFLASH_TRACE logs each drafter pass's kind, positions and token ids. A wrong
          * anchor, mask id or position base shows only as near-zero acceptance with correct
          * output. */
-        static const bool trace = std::getenv("RADIANCE_DFLASH_TRACE") != nullptr;
+        static const bool trace = rad_env("DFLASH_TRACE") != nullptr;
         if (trace && plan.draft_pass != 0) {
             std::string ln = fmt("df %s seq %d pos %d..%d tok",
                                  plan.draft_pass > 0 ? "query  " : "context",

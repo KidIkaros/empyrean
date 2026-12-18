@@ -4,6 +4,7 @@
  *
  * Separate from engine.cpp (the hot step loop), with which it shares only the Engine's fields.
  */
+#include "rad_env.h"
 #include "engine_priv.h"
 #include <dlfcn.h>
 #include "rad_internal.h"
@@ -3635,7 +3636,7 @@ int Engine::start() {
     /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
      * --deterministic, since its sums run in another order than the card's and which experts it
      * takes follows the residency. */
-    if (const char* ct = getenv("RADIANCE_CPU_TAIL"); ct && atoi(ct) > 0) {
+    if (const char* ct = rad_env("CPU_TAIL"); ct && atoi(ct) > 0) {
         if (cfg_.deterministic)
             RAD_WARN("RADIANCE_CPU_TAIL is ignored under --deterministic: the CPU tail's rows are "
                      "not bit-identical to the card's");

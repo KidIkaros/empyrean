@@ -8,6 +8,7 @@
  *
  * which makes fusion a selection rather than a compiler pass (spec §2.3).
  */
+#include "rad_env.h"
 #include "rad_build.h"
 #include "kvstream/bringup.h"
 #include "lora/lora.h"
@@ -213,7 +214,7 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         const bool narrow = w.n_sel == 1 && d->dtype == RAD_BF16 && p0.dtype == RAD_F32;
         /* Optional load-time BF16 -> E4M3 quantisation for HC mixing matrices
          * (RADIANCE_HC_QUANT_E4M3=1), performed by the kernel's hcrows_relayout hook. */
-        const char* hcq_env = std::getenv("RADIANCE_HC_QUANT_E4M3");
+        const char* hcq_env = rad_env("HC_QUANT_E4M3");
         const bool hc_quant = w.n_sel == 1 && d->dtype == RAD_F8E4M3 && p0.dtype == RAD_BF16
                               && hcq_env && hcq_env[0] == '1' && !hcq_env[1];
         if (!widen && !narrow && !hc_quant) {

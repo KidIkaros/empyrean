@@ -1,6 +1,7 @@
 /* ctx.cpp -- the run phase outside the hot path: arena and plan bring-up, the step driver, the
  * routing handoff and opt-in per-op timing. The hot path is issue.cpp.
  */
+#include "rad_env.h"
 #include <vector>
 #include "ctx.h"
 #include "kvstream/bind.h"
@@ -737,7 +738,7 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
              * mean something outside this path overwrote the buffer, e.g. an expert plane declared
              * at max_tok rows but written rows * top_k deep (refused by the operand guard in
              * issue.cpp). */
-            static const char* dbg = std::getenv("RADIANCE_DEBUG_ROUTING");
+            static const char* dbg = rad_env("DEBUG_ROUTING");
             if (copy && dbg && layer == (int)std::strtol(dbg, nullptr, 10) && step < 3) {
                 RAD_TRY(route_flush());
                 rad_stream_sync(stream_);

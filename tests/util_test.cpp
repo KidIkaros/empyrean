@@ -11,6 +11,7 @@
  * No device, no model, no core: one translation unit and its header.
  */
 #include "rad_test.h"
+#include "rad_env.h"
 
 #include "rad_internal.h"
 #include "util/rowpool.h"
@@ -655,3 +656,40 @@ TEST(write_file_atomic_preserves_errno_and_leaks_zero_fds_on_failure) {
 }
 
 RAD_TEST_MAIN()
+
+/* The dual-read environment shim (abi/rad_env.h): EMPYREAN_ wins when both are set, RADIANCE_
+ * fallback otherwise, untouched names pass through rad_env_full as-is. Uses unique variable
+ * suffixes so nothing in the real environment can collide. */
+TEST(rad_env_dual_read_prefers_empyrean_then_radiance) {
+    const char* sfx = "SHIMTEST_XYZZY";
+    unsetenv("EMPYREAN_SHIMTEST_XYZZY");
+    unsetenv("RADIANCE_SHIMTEST_XYZZY");
+    CHECK_EQ(rad_env(sfx), nullptr);
+
+    setenv("RADIANCE_SHIMTEST_XYZZY", "legacy", 1);
+    CHECK_EQ(std::string(rad_env(sfx)), std::string("legacy"));
+
+    setenv("EMPYREAN_SHIMTEST_XYZZY", "empyrean", 1);
+    CHECK_EQ(std::string(rad_env(sfx)), std::string("empyrean"));
+
+    unsetenv("EMPYREAN_SHIMTEST_XYZZY");
+    CHECK_EQ(std::string(rad_env(sfx)), std::string("legacy"));
+    unsetenv("RADIANCE_SHIMTEST_XYZZY");
+    CHECK_EQ(rad_env(sfx), nullptr);
+}
+
+TEST(rad_env_full_handles_prefixed_and_unprefixed_names) {
+    unsetenv("EMPYREAN_SHIMTEST_FULL");
+    unsetenv("RADIANCE_SHIMTEST_FULL");
+    setenv("RADIANCE_SHIMTEST_FULL", "legacy", 1);
+    CHECK_EQ(std::string(rad_env_full("RADIANCE_SHIMTEST_FULL")), std::string("legacy"));
+    setenv("EMPYREAN_SHIMTEST_FULL", "empyrean", 1);
+    CHECK_EQ(std::string(rad_env_full("RADIANCE_SHIMTEST_FULL")), std::string("empyrean"));
+
+    /* unprefixed operational names read as-is — out of the rebrand's scope by design */
+    setenv("SHIMTEST_PLAIN", "plain", 1);
+    CHECK_EQ(std::string(rad_env_full("SHIMTEST_PLAIN")), std::string("plain"));
+    unsetenv("EMPYREAN_SHIMTEST_FULL");
+    unsetenv("RADIANCE_SHIMTEST_FULL");
+    unsetenv("SHIMTEST_PLAIN");
+}

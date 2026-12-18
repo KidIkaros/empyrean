@@ -66,6 +66,7 @@
  * - Ops wrong the same way on both sides (a shared misreading of the schema); rad-kbench's
  *   independent operands cover that.
  */
+#include "rad_env.h"
 #include "ctx.h"
 #include "format/encoding.h"
 #include "plugin/registry.h"
@@ -165,9 +166,9 @@ void Ctx::oracle_open() {
     /* Repeat mode shares arming, filtering and snapshots with the oracle and differs only in the
      * second run and the comparison: the oracle asks whether a kernel is right, repeat whether it
      * is deterministic. */
-    const char* spec = std::getenv("RADIANCE_OP_REPEAT");
+    const char* spec = rad_env("OP_REPEAT");
     const bool  rep  = spec && *spec;
-    if (!rep) spec = std::getenv("RADIANCE_OP_ORACLE");
+    if (!rep) spec = rad_env("OP_ORACLE");
     if (!spec || !*spec) return;
 
     oracle_ = new OracleState();
@@ -179,7 +180,7 @@ void Ctx::oracle_open() {
         s = *e ? e + 1 : e;
     }
     auto geti = [](const char* k, int64_t d) {
-        const char* v = std::getenv(k);
+        const char* v = rad_env_full(k);
         return (v && *v) ? (int64_t)std::strtoll(v, nullptr, 10) : d;
     };
     oracle_->budget = geti(rep ? "RADIANCE_OP_REPEAT_MAX" : "RADIANCE_OP_ORACLE_MAX", rep ? 1000000 : 32);
@@ -187,7 +188,7 @@ void Ctx::oracle_open() {
     oracle_->maxopd   = geti("RADIANCE_OP_ORACLE_MAXBYTES", 4LL << 30);
     oracle_->from   = geti(rep ? "RADIANCE_OP_REPEAT_FROM" : "RADIANCE_OP_ORACLE_FROM", 0);
     oracle_->to     = geti(rep ? "RADIANCE_OP_REPEAT_TO" : "RADIANCE_OP_ORACLE_TO", INT64_MAX);
-    if (const char* t = std::getenv("RADIANCE_OP_ORACLE_TOL")) oracle_->tol = std::strtod(t, nullptr);
+    if (const char* t = rad_env("OP_ORACLE_TOL")) oracle_->tol = std::strtod(t, nullptr);
 
     if (oracle_->repeat) {
         RAD_WARN("op REPEAT armed for {%s}: issues [%lld,%lld], at most %lld checks, operands up "

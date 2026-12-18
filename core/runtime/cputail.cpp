@@ -1,4 +1,5 @@
 /* cputail.cpp -- the CPU tail's host half: Ctx::ct_* and the worker pool. See cputail.h. */
+#include "rad_env.h"
 #include "ctx.h"
 #include "cputail_state.h"
 #include "rad_internal.h"
@@ -49,7 +50,7 @@ constexpr int kDnChunk = 64;     /* down weight rows an item */
 constexpr uint32_t kNapCycles = 20000;   /* MWAITX timer, TSC cycles (~4 us) */
 
 int env_int(const char* k, int dflt) {
-    const char* v = std::getenv(k);
+    const char* v = rad_env_full(k);
     return v && *v ? std::atoi(v) : dflt;
 }
 
@@ -287,7 +288,7 @@ int ct_isa() {
         unsigned a = 0, b = 0, c = 0, d = 0;
         const bool v256 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
                           has_7_1 && __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 4) & 1u);
-        const char* want = std::getenv("RADIANCE_CPU_TAIL_ISA");
+        const char* want = rad_env("CPU_TAIL_ISA");
         if (want && std::strcmp(want, "avx2") == 0) return v256 ? 1 : 0;
         if (want && std::strcmp(want, "avx512") == 0) return v512 ? 2 : 0;
         return v512 ? 2 : v256 ? 1 : 0;
@@ -335,7 +336,7 @@ std::vector<int> ct_hybrid_cpus() {
     const std::vector<int> pc = rd("/sys/devices/cpu_core/cpus");
     const std::vector<int> ec = rd("/sys/devices/cpu_atom/cpus");
     if (pc.empty() || ec.empty()) return {};
-    const char* want = std::getenv("RADIANCE_CPU_TAIL_CORES");
+    const char* want = rad_env("CPU_TAIL_CORES");
     return want && (want[0] == 'p' || want[0] == 'P') ? pc : ec;
 }
 }  // namespace

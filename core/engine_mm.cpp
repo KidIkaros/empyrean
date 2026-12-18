@@ -13,6 +13,7 @@
  * Every rank runs the whole tower from its own copy of the patches: every rank embeds every token,
  * so this costs compute per card instead of a transfer between them.
  */
+#include "rad_env.h"
 #include "engine_priv.h"
 
 #include "mm/processor.h"
@@ -34,7 +35,7 @@ int Engine::run_encodes() {
     /* Diagnostic: RADIANCE_DEBUG_MM_DUMP=<dir> writes each item's patches (`.pix.bf16`, processor
      * output in merge-block order) and rows (`.bf16`) as raw bf16, named by content key, for
      * comparison against a reference encoder. */
-    static const char* const dump_dir = std::getenv("RADIANCE_DEBUG_MM_DUMP");
+    static const char* const dump_dir = rad_env("DEBUG_MM_DUMP");
     auto dump = [&](const mm::Item& it, const char* ext, const uint16_t* p, size_t n) {
         char path[512];
         std::snprintf(path, sizeof path, "%s/mm_%016llx%016llx_%dx%dx%d%s", dump_dir,
@@ -56,7 +57,7 @@ int Engine::run_encodes() {
      * tower's per-stage intermediates are tapped inside the pass instead (rad_block_sam.h). */
     struct DumpBuf { std::string name; int64_t rows; };
     std::vector<DumpBuf> dump_bufs;
-    static const char* const dump_list = std::getenv("RADIANCE_DEBUG_MM_BUFFERS");
+    static const char* const dump_list = rad_env("DEBUG_MM_BUFFERS");
     if (dump_dir && *dump_dir && dump_list) {
         for (const char* s = dump_list; *s; ) {
             const char* e = s;

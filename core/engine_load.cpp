@@ -3,6 +3,7 @@
  * Extracted from core/engine_bringup.cpp; also included directly by loader unit tests under
  * RAD_LOADER_INTERNALS_TEST to test the private transfer/fill helpers.
  */
+#include "rad_env.h"
 #include "engine_priv.h"
 #include "rad_internal.h"
 #include "engine_hostmem.h"
@@ -1284,7 +1285,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * localise a stalled sweep. Every 8 GiB by default; RADIANCE_DEBUG_LOAD_EVERY_MIB sets a
          * finer interval. */
         int64_t kNoteEvery = 8LL << 30;
-        if (const char* e = getenv("RADIANCE_DEBUG_LOAD_EVERY_MIB")) {
+        if (const char* e = rad_env("DEBUG_LOAD_EVERY_MIB")) {
             const long long v = atoll(e);
             if (v > 0) kNoteEvery = (int64_t)v << 20;
         }

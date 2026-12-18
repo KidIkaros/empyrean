@@ -11,6 +11,7 @@
 #ifndef RAD_ARCH_H
 #define RAD_ARCH_H
 
+#include "rad_env.h"
 #include "rad_builder.h"
 #include "rad_device.h"
 #include "rad_runtime.h"
@@ -84,7 +85,7 @@ inline DbgStat dbg_row_stat(RadCtx* c, rad_buf b, int64_t n) {
 }
 
 inline bool dbg_resid_on() {
-    static const bool on = std::getenv("RADIANCE_DEBUG_RESID") != nullptr;
+    static const bool on = rad_env("DEBUG_RESID") != nullptr;
     return on;
 }
 
@@ -93,7 +94,7 @@ inline bool dbg_resid_on() {
  * RAD_BUF_PERSIST only during dump capture (0 B overhead otherwise). Dynamic getenv so unit
  * tests can toggle RADIANCE_DUMP_BUF without restart. */
 inline bool probe_buf_wants(const char* name) {
-    const char* names = std::getenv("RADIANCE_DUMP_BUF");
+    const char* names = rad_env("DUMP_BUF");
     if (!names || !*names || !name || !*name) return false;
     const std::string target(name);
     for (const char* s = names; *s; ) {
@@ -148,7 +149,7 @@ inline void dbg_resid(RadCtx* c, int layer, const char* site, int64_t n_embd,
  * the sum scales H by `world`; GPTQ is invariant to a positive scale (damping is a fraction of
  * the trace and the update uses ratios). */
 inline const char* calib_dir() {
-    static const char* d = std::getenv("RADIANCE_CALIB_DIR");
+    static const char* d = rad_env("CALIB_DIR");
     return d && *d ? d : nullptr;
 }
 
@@ -159,7 +160,7 @@ inline const char* calib_dir() {
 inline bool calib_layer_on(int layer) {
     static const std::vector<std::pair<int, int>> ranges = [] {
         std::vector<std::pair<int, int>> r;
-        const char* s = std::getenv("RADIANCE_CALIB_LAYERS");
+        const char* s = rad_env("CALIB_LAYERS");
         while (s && *s) {
             char* e = nullptr;
             const long lo = std::strtol(s, &e, 10);
@@ -176,7 +177,7 @@ inline bool calib_layer_on(int layer) {
         }
         return r;
     }();
-    if (!std::getenv("RADIANCE_CALIB_LAYERS")) return true;
+    if (!rad_env("CALIB_LAYERS")) return true;
     for (const auto& r : ranges)
         if (layer >= r.first && layer <= r.second) return true;
     return false;
@@ -186,7 +187,7 @@ inline bool calib_layer_on(int layer) {
  * 65536). Whether the tap runs at all is calib_dir()'s decision. */
 inline long long calib_target() {
     static const long long n = [] {
-        const char* s = std::getenv("RADIANCE_CALIB_TOKENS");
+        const char* s = rad_env("CALIB_TOKENS");
         const long long v = s ? std::atoll(s) : 0;
         return v > 0 ? v : 65536LL;
     }();
@@ -1997,7 +1998,7 @@ struct SideOps {
  * instrument for comparing that sequence with the forms above (the text must not move); read
  * once. */
 inline bool qsa_eager() {
-    static const bool on = std::getenv("RADIANCE_DEBUG_QSA_EAGER") != nullptr;
+    static const bool on = rad_env("DEBUG_QSA_EAGER") != nullptr;
     return on;
 }
 
@@ -2015,7 +2016,7 @@ inline const RadKVGroupBatch* kv_batch(const RadBatch* b, rad_kvgroup group) {
 inline int calib_layers(const char* who, const char* var, int64_t n, int64_t* lo, int64_t* hi) {
     *lo = 0;
     *hi = n;
-    const char* s = std::getenv(var);
+    const char* s = rad_env_full(var);
     if (!s) return RAD_OK;
     long long l = 0, h = 0;
     int used = 0;

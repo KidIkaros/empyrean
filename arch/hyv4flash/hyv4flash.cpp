@@ -49,6 +49,7 @@
  *
  * The geometry is read from the checkpoint's config and nothing is assumed about its size, so
  * the convert test and the parity harness run on a model of a few kilobytes. */
+#include "rad_env.h"
 #include "hyv4flash_common.h"
 #include "hyv4flash_attn.h"
 #include "hyv4flash_indexer.h"
@@ -960,10 +961,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.codes.rows = g.max_tok;
     const CodesScope codes_scope(&m.codes);
     {
-        const char* e = std::getenv("RADIANCE_HY4_PREFILL");
+        const char* e = rad_env("HY4_PREFILL");
         m.force_absorbed = e && !std::strcmp(e, "absorbed");
         /* The indexer's numerics: HF's (the default) or vLLM's FWHT + FP8 (hyv4flash_indexer.h). */
-        const char* ix = std::getenv("RADIANCE_HY4_INDEXER");
+        const char* ix = rad_env("HY4_INDEXER");
         if (ix && *ix && std::strcmp(ix, "exact") && std::strcmp(ix, "fp8") &&
             std::strcmp(ix, "int8"))
             return refuse("RADIANCE_HY4_INDEXER is 'exact' (the default), 'fp8' or 'int8'");

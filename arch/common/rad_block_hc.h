@@ -33,6 +33,7 @@
 #ifndef RAD_BLOCK_HC_H
 #define RAD_BLOCK_HC_H
 
+#include "rad_env.h"
 #include "rad_linear.h"
 
 #include <vector>
@@ -270,7 +271,7 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
     /* Optional load-time BF16 -> E4M3 quantisation of the HC mixing matrices: halves the
      * 640 MiB/step HC weight stream (to 320 MiB/step) and unlocks WMMA Form G + Kernel B3. */
     static const bool hc_quant_e4m3 = [] {
-        const char* e = std::getenv("RADIANCE_HC_QUANT_E4M3");
+        const char* e = rad_env("HC_QUANT_E4M3");
         return e && e[0] == '1' && !e[1];
     }();
     if (hc_quant_e4m3 && mdt == RAD_BF16 && c.hc >= 2 && c.hc <= 4

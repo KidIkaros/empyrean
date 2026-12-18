@@ -65,6 +65,7 @@
 #ifndef RAD_BLOCK_MOE_Q_H
 #define RAD_BLOCK_MOE_Q_H
 
+#include "rad_env.h"
 #include "rad_linear.h"
 #include "rad_block_glm_router.h"
 #include "rad_device.h"
@@ -95,7 +96,7 @@ static const int64_t kMoeRouterFusedRows = 64;
  * `f32`: the weights are f32 rather than bf16 (the sigmoid router). */
 inline void moe_debug_weights(RadCtx* c_, int layer, int64_t top_k, rad_buf ids, rad_buf ew,
                               bool f32 = false) {
-    static const char* dbg = std::getenv("RADIANCE_DEBUG_ROUTING");
+    static const char* dbg = rad_env("DEBUG_ROUTING");
     if (!dbg || !ids || !ew) return;
     static const int want = (int)std::strtol(dbg, nullptr, 10);
     if ((want >= 0 && layer != want) || !dbg_first(layer, "moe")) return;

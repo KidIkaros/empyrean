@@ -12,6 +12,7 @@
  * No allocation on the step path: the queue is a fixed-capacity ring of POD tasks, not
  * std::function, which would heap-allocate inside rad_memcpy_async.
  */
+#include "rad_env.h"
 #include "device.h"
 #include "cvt.h"
 #include "../rad_internal.h"
@@ -301,7 +302,7 @@ bool alloc_find(void* p, AllocRec* out, bool take = false) {
 /* ------------------------------------------------------------------ devices */
 
 int64_t env_i64(const char* key, int64_t dflt) {
-    const char* v = std::getenv(key);
+    const char* v = rad_env_full(key);
     if (!v || !*v) return dflt;
     char* end = nullptr;
     long long n = std::strtoll(v, &end, 10);

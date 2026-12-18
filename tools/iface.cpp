@@ -3,6 +3,7 @@
  * The plugin loader and declare phase stay in core/build/startup.h, shared with the engine: a
  * second copy could disagree on hierarchy order, which decides the layout baked into a container.
  */
+#include "rad_env.h"
 #include "iface.h"
 #include "util/kernel_list.h"
 
@@ -17,7 +18,7 @@ namespace rad {
  * install prefix; the home is a directory below it, so the tools would find a different plugin
  * tree. */
 std::string rad_home() {
-    if (const char* e = std::getenv("RADIANCE_HOME")) if (*e) return e;
+    if (const char* e = rad_env("HOME")) if (*e) return e;
 #ifdef RAD_DEFAULT_HOME
     return RAD_DEFAULT_HOME;
 #else
@@ -28,7 +29,7 @@ std::string rad_home() {
 std::vector<std::string> rad_split_list(const std::string& s) { return rad_split_kernel_list(s); }
 
 std::vector<std::string> rad_hierarchy_from_env() {
-    const char* e = std::getenv("RADIANCE_KERNELS");
+    const char* e = rad_env("KERNELS");
     return (e && *e) ? rad_split_list(e) : std::vector<std::string>{};
 }
 

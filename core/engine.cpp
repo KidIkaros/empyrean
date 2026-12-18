@@ -2,6 +2,7 @@
  * step loop and the server it runs under. Bring-up, the drafters and the buffer probe live in
  * their own files (engine_priv.h).
  */
+#include "rad_env.h"
 #include "engine_priv.h"
 #include "place/expert_memory.h"
 #include "gen/driver.h"
@@ -217,10 +218,16 @@ TpCardPause::~TpCardPause() {
     }
 }
 
-/* The operator's RADIANCE_* names, captured at construction for the diagnostics report. */
+/* The operator's RADIANCE_* and EMPYREAN_* names, captured at construction for the diagnostics
+ * report: the dual-read shim (abi/rad_env.h) answers either, so both belong in the report. */
 Engine::Engine(Config cfg)
     : cfg_(std::move(cfg)), owner_(g_next_owner.fetch_add(1)),
-      env_set_(diag::env_names(environ, "RADIANCE_")) {}
+      env_set_([](char* const* env) {
+          std::vector<std::string> v = diag::env_names(env, "RADIANCE_");
+          std::vector<std::string> e = diag::env_names(env, "EMPYREAN_");
+          v.insert(v.end(), e.begin(), e.end());
+          return v;
+      }(environ)) {}
 
 /* Every rank's compute stream, the mover's transfer stream and the KV tiers' copy stream,
  * synchronised. A tier copy reads the KV pool long after the step that issued it, and nothing on
@@ -1967,7 +1974,7 @@ int Engine::step_loop() {
 
         /* RADIANCE_LOG_STEPS: one line per step with its phase and each sequence's slot, query
          * length and context. Off by default (one line per decode step). */
-        static const bool log_steps = std::getenv("RADIANCE_LOG_STEPS") != nullptr;
+        static const bool log_steps = rad_env("LOG_STEPS") != nullptr;
         if (log_steps) {
             std::string s = fmt("step %d %s n_seq=%lld n_tok=%lld", b->step,
                                 b->phase == RAD_PHASE_PREFILL ? "prefill" :
@@ -2202,7 +2209,7 @@ int Engine::step_loop() {
          * synchronises around every launch (over a thousand per step on a large model), so a
          * profiled step is several times slower. */
         static const int prof_every = [] {
-            const char* v = std::getenv("RADIANCE_PROFILE_EVERY");
+            const char* v = rad_env("PROFILE_EVERY");
             const int n = (v && *v) ? (int)std::strtol(v, nullptr, 10) : 32;
             return n > 0 ? n : 32;
         }();
@@ -2682,7 +2689,7 @@ int Engine::save_checkpoints() {
                  * says what --checkpoint-dtype f16 would do to it. A debugging aid: it drains the
                  * streams. */
                 static const bool hash_on = [] {
-                    const char* h = std::getenv("RADIANCE_DEBUG_CKPT_HASH");
+                    const char* h = rad_env("DEBUG_CKPT_HASH");
                     return h && h[0] == '1';
                 }();
                 if (hash_on) {

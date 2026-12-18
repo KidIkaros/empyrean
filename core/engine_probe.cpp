@@ -1,6 +1,7 @@
 /* engine_probe.cpp -- RADIANCE_DUMP_BUF, the buffer probe. Debug-only; kept out of the step
  * loop's file because it decodes every dtype and buffer shape.
  */
+#include "rad_env.h"
 #include "engine_priv.h"
 
 #include "build/rad_build.h"
@@ -33,7 +34,7 @@ namespace rad {
 
 /* A positive integer from the environment, clamped to `hi`, or `dflt` when unset or not one. */
 static int64_t env_count(const char* name, int64_t dflt, int64_t hi) {
-    const char* s = std::getenv(name);
+    const char* s = rad_env_full(name);
     const long long v = (s && *s) ? std::strtoll(s, nullptr, 10) : 0;
     return v > 0 ? std::min<int64_t>(v, hi) : dflt;
 }
@@ -73,7 +74,7 @@ static void dump_row(int step, const char* phase, const char* name, uint32_t dty
      * moving by 1e-3 shifts a vocabulary's mean by 1e-8). */
     const uint64_t h = fnv1a64(raw.data(), raw.size());
     const int64_t good = cnt - bad;
-    if (const char* dir = std::getenv("RADIANCE_DUMP_DIR"); dir && *dir) {
+    if (const char* dir = rad_env("DUMP_DIR"); dir && *dir) {
         const std::string path = fmt("%s/%d-%s-%s.bin", dir, step, phase, name);
         if (FILE* f = std::fopen(path.c_str(), "wb")) {
             std::fwrite(raw.data(), 1, raw.size(), f);
@@ -167,7 +168,7 @@ static bool dump_at(Ctx& ctx, int step, const char* phase, const std::string& na
  * step loop's dump, after the trunk, shows the taps as written. A PERSIST buffer is never shared. */
 void dump_buffers(Ctx& ctx, int step, const char* phase) {
     if ((int)log_level() < (int)Log::Trace) return;
-    static const char* const names = std::getenv("RADIANCE_DUMP_BUF");
+    static const char* const names = rad_env("DUMP_BUF");
     if (!names || !*names) return;
     const Program& p = *ctx.program();
     for (const char* s = names; *s; ) {

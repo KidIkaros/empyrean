@@ -32,6 +32,7 @@
  * A chained kernel that has lost its barrier bit may go without the acquire (see "the acquire of a
  * chained launch"): it reads behind a wait in its own prologue, long after its packet's acquire.
  */
+#include "rad_env.h"
 #include "cvt.h"
 #include "device.h"
 
@@ -467,7 +468,7 @@ bool init_devices() {
                      "difference where the slot allows it",
                      i, bus);
         }
-        const char* fhk = std::getenv("RADIANCE_AQL_HOST_KARGS");
+        const char* fhk = rad_env("AQL_HOST_KARGS");
         if ((g_force_host_kargs.load(std::memory_order_acquire) || (fhk && fhk[0] == '1')) &&
             !g.dev[(size_t)i].host_kargs) {
             g.dev[(size_t)i].host_kargs = true;
@@ -1474,7 +1475,7 @@ inline int acquire_scope(Stream* s, uint64_t idx, bool forced, bool* asked) {
  * RADIANCE_AQL_CHAIN_FENCE=1 keeps it on every chained launch, to rule this out. */
 inline bool chain_bare(const Stream* s) {
     static const bool keep = [] {
-        const char* e = std::getenv("RADIANCE_AQL_CHAIN_FENCE");
+        const char* e = rad_env("AQL_CHAIN_FENCE");
         return e && *e == '1';
     }();
     if (keep || s->agent_only || rad_dev_chain_unfenced() == 0) return false;
@@ -1529,9 +1530,9 @@ static std::atomic<bool> g_cp_profiler{false};
 
 static bool env_cp_profiler() {
     static const bool on = [] {
-        const char* s = std::getenv("RADIANCE_AQL_STAMP");
+        const char* s = rad_env("AQL_STAMP");
         if (s && std::atoi(s) > 0) return true;
-        const char* p = std::getenv("RADIANCE_AQL_PROFILE");
+        const char* p = rad_env("AQL_PROFILE");
         if (p && *p && std::strcmp(p, "0") != 0) return true;
         return false;
     }();
@@ -2295,7 +2296,7 @@ int a_stream_create(RadStream* out, int high_priority) {
     s->chain_ctr = reinterpret_cast<uint64_t*>(s->karg + (size_t)(s->mask + 1) * kKargSlot);
     *reinterpret_cast<volatile uint64_t*>(s->chain_ctr) = 0;
     {
-        const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
+        const char* hc = rad_env("AQL_HOST_CHAIN");
         /* On low-CU parts (e.g. 2-CU iGPUs) a successor chained kernel spinning in its prologue
          * can occupy every wave slot on the device before all blocks of its predecessor have been
          * scheduled, causing a forward-progress GPU deadlock. Keep chaining off below 16 CUs
@@ -2925,9 +2926,9 @@ void stamps_close();
 Stamps& stamps() {
     static Stamps* st = [] {
         Stamps* x = new Stamps();
-        const char* n = std::getenv("RADIANCE_AQL_STAMP");
+        const char* n = rad_env("AQL_STAMP");
         x->every = n ? std::max(0, std::atoi(n)) : 0;
-        const char* o = std::getenv("RADIANCE_AQL_STAMP_OUT");
+        const char* o = rad_env("AQL_STAMP_OUT");
         x->path = o && *o ? std::string(o) : fmt("/tmp/radiance-stamps-%d.csv", (int)getpid());
         if (x->every) {
             RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
@@ -5423,7 +5424,7 @@ int current_card_numa_node() {
  * what it pins after, not what was pinned before. */
 int pinned_host_numa_node() {
     static const int env_node = [] {
-        const char* e = std::getenv("RADIANCE_PINNED_NUMA_NODE");
+        const char* e = rad_env("PINNED_NUMA_NODE");
         if (!e || !*e) return -1;
         char* end = nullptr;
         errno = 0;
@@ -5847,7 +5848,7 @@ int chains(void* stream) {
 
 bool chain_env_off() {
     static const bool off = [] {
-        const char* e = std::getenv("RADIANCE_AQL_CHAIN");
+        const char* e = rad_env("AQL_CHAIN");
         return e && e[0] == '0' && e[1] == '\0';
     }();
     return off;
@@ -5855,7 +5856,7 @@ bool chain_env_off() {
 
 const char* chain_blocked_why() {
     if (!G().ok || G().dev.empty()) return nullptr;
-    const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
+    const char* hc = rad_env("AQL_HOST_CHAIN");
     if (hc && hc[0] == '1') return nullptr;
     bool any_host = false, any_low_cu = false;
     for (const Dev& d : G().dev) {

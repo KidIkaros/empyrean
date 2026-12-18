@@ -15,6 +15,7 @@
 #ifndef RAD_QSA_H
 #define RAD_QSA_H
 
+#include "rad_env.h"
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
 
@@ -564,7 +565,7 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
     /* RADIANCE_DEBUG_QSA: prints the first few selections (nc, nsel, sequ, leading sel and score
      * entries) to tell a divergence from intended dropping (`nc` above `topk`). Synchronises the
      * stream; off unless set. */
-    static const bool dbg = std::getenv("RADIANCE_DEBUG_QSA") != nullptr;
+    static const bool dbg = rad_env("DEBUG_QSA") != nullptr;
     if (dbg) {
         static std::atomic<int> seen{0};
         if (seen.fetch_add(1) < 6) {

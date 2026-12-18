@@ -1,5 +1,6 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
+#include "rad_env.h"
 #include "scheduler.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
@@ -4593,7 +4594,7 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
 
 const RadBatch* Scheduler::serial_batch(int round, int step) {
     /* RADIANCE_DEBUG_STAGE, below. Read before the lock so the timer covers the wait for it. */
-    static const bool stg = std::getenv("RADIANCE_DEBUG_STAGE") != nullptr;
+    static const bool stg = rad_env("DEBUG_STAGE") != nullptr;
     const auto t_stage0 = stg ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
     std::lock_guard<std::mutex> lk(mu_);
@@ -4802,7 +4803,7 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
         const bool ok_ctx  = draft_ctx_fits(next_hi + block);
         const bool ok_kv   = ok_room && ok_ctx && !acc_off &&
                              kv_->ensure_from(r.id, next_hi + block, r.n_computed) >= 0;
-        static const bool dbg = [] { const char* v = std::getenv("RADIANCE_DEBUG_DRAFT");
+        static const bool dbg = [] { const char* v = rad_env("DEBUG_DRAFT");
                                      return v && *v && *v != '0'; }();
         if (dbg) {
             static int64_t n_call = 0, n_depth = 0, n_tok = 0, n_reach = 0, n_room = 0, n_acc = 0, n_kv = 0, n_ok = 0;

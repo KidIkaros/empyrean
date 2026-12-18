@@ -1,4 +1,5 @@
 /* stage.cpp -- see stage.h, which states the ordering rule. */
+#include "rad_env.h"
 #include "kvstream/stage.h"
 
 #include "device/device.h"
@@ -92,7 +93,7 @@ StageState* stage_state(const Ctx* c, bool create) {
 }
 
 bool trace_stage() {
-    static const bool on = std::getenv("RADIANCE_KV_STAGE_TRACE") != nullptr;
+    static const bool on = rad_env("KV_STAGE_TRACE") != nullptr;
     return on;
 }
 

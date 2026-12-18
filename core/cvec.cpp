@@ -1,5 +1,6 @@
 /* cvec.cpp -- loading and validating a GGUF control vector (core/cvec.h). The reader is
  * core/text/gguf.cpp, which maps the file and sizes its tensors. */
+#include "rad_env.h"
 #include "cvec.h"
 #include "rad_core.h"
 
@@ -2000,7 +2001,7 @@ CastDevLayout cast_dev_layout(const ControlVector& cv) {
 }  /* namespace */
 
 bool control_vector_cast_trace_enabled() {
-    const char* e = std::getenv("RADIANCE_CAST_TRACE");
+    const char* e = rad_env("CAST_TRACE");
     return e && *e && e[0] != '0';
 }
 

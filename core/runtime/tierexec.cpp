@@ -1,3 +1,4 @@
+#include "rad_env.h"
 #include "runtime/tierexec.h"
 
 #include "device/device.h"
@@ -94,7 +95,7 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
     }
     entry_bytes_ = off;
 
-    verify_ = std::getenv("RADIANCE_DEBUG_TIER_VERIFY") != nullptr;
+    verify_ = rad_env("DEBUG_TIER_VERIFY") != nullptr;
     verify_rep_ = verify_ && !leader_ && rep_bytes_ > 0;
 
     /* Pre-allocate staging and index buffers at bring-up so VRAM is claimed before the card fills,

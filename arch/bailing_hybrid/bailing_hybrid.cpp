@@ -63,6 +63,7 @@
  * drafter around GlmMtp, declared when the deployment speculates.
  *
  * docs/ARCHITECTURES.md describes the model and its traps. */
+#include "rad_env.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1274,7 +1275,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * stream. */
 static void dump(RadCtx* c, const RadBatch* batch, rad_buf x, int64_t E, int layer,
                  const char* site) {
-    static const char* dir = std::getenv("RADIANCE_LING_DUMP");
+    static const char* dir = rad_env("LING_DUMP");
     if (!dir || !*dir) return;
     const int64_t T = batch->n_tok;
     void* p = rad_buf_ptr(c, x);

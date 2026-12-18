@@ -9,6 +9,7 @@
  * prepare, and the only device call besides the launch is rad_event_wait, which does not block
  * the host. See ctx.h for the cost budget (spec §3.2).
  */
+#include "rad_env.h"
 #include <algorithm>
 #include <cstdint>
 #include <chrono>
@@ -304,7 +305,7 @@ int Ctx::bind_weight_tables() {
     return RAD_OK;
 }
 
-static const bool g_dbg_issue = std::getenv("RADIANCE_DEBUG_ISSUE") != nullptr;
+static const bool g_dbg_issue = rad_env("DEBUG_ISSUE") != nullptr;
 
 int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n,
                               RadTensor* out) {

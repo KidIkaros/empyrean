@@ -19,6 +19,7 @@
  *      relative bias, and O^T = V^T*P^T via RDNA4 16x16x16 WMMA.
  *   3. Generic fallback (`rel_kernel`): serves f32 operands, gqa > 8, bs != 16, or unaligned views.
  */
+#include "rad_env.h"
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -2127,7 +2128,7 @@ static void launch_vfy(bool chain, dim3 grid, hipStream_t hs, const RelArgs& A) 
  * sequence's 8-row verify over 46K-95K keys then runs 9-18% faster a step with RADIANCE_REL_VARIANT=2. */
 static int rel_compact_min(int wgps) {
     static const int v = [] {
-        const char* e = std::getenv("RADIANCE_REL_COMPACT_MIN");
+        const char* e = rad_env("REL_COMPACT_MIN");
         return e ? std::atoi(e) : 0;
     }();
     return v > 0 ? v : (wgps > 0 ? wgps : 32);
@@ -2144,7 +2145,7 @@ static int rel_compact_min(int wgps) {
  * scratch budget caps every variant, at 16 splits for 16 rows and 4 for 64. */
 static int rel_variant() {
     static const int v = [] {
-        const char* e = std::getenv("RADIANCE_REL_VARIANT");
+        const char* e = rad_env("REL_VARIANT");
         const int x = e ? std::atoi(e) : 0;
         return x >= 0 && x <= 3 ? x : 0;
     }();

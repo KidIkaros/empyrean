@@ -6,6 +6,7 @@
  * A build with HIP still runs the host backend when no device is visible (e.g. a CI container
  * with ROCm headers and no /dev/kfd); the chosen backend is logged at Info.
  */
+#include "rad_env.h"
 #include "device.h"
 #include "aql.h"
 #include "directio.h"
@@ -203,7 +204,7 @@ std::atomic<int64_t> g_host_blocks{0};
 
 int64_t trace_floor() {
     static const int64_t v = [] {
-        const char* e = std::getenv("RADIANCE_TRACE_ALLOC");
+        const char* e = rad_env("TRACE_ALLOC");
         if (!e || !*e) return (int64_t)-1;
         const long long x = std::atoll(e);
         return x >= 0 ? (int64_t)x : (int64_t)0;
@@ -214,7 +215,7 @@ int64_t trace_floor() {
 /* -1 when off; otherwise the byte. */
 int poison_byte() {
     static const int v = [] {
-        const char* e = std::getenv("RADIANCE_DEBUG_POISON_ALLOC");
+        const char* e = rad_env("DEBUG_POISON_ALLOC");
         if (!e || !*e) return -1;
         char* end = nullptr;
         const long x = std::strtol(e, &end, 0);
@@ -230,7 +231,7 @@ int poison_byte() {
 /* [lo, hi) over device-allocation ordinals; the whole run when unset. */
 bool poison_in_range(int64_t ordinal) {
     static const std::pair<int64_t, int64_t> r = [] {
-        const char* e = std::getenv("RADIANCE_DEBUG_POISON_RANGE");
+        const char* e = rad_env("DEBUG_POISON_RANGE");
         long long lo = 0, hi = INT64_MAX;
         if (e && *e && (std::sscanf(e, "%lld:%lld", &lo, &hi) != 2 || lo < 0 || hi <= lo)) {
             RAD_ERR("RADIANCE_DEBUG_POISON_RANGE=%s is not lo:hi with 0 <= lo < hi", e);

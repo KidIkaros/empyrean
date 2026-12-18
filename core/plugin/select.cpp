@@ -5,6 +5,7 @@
  * one. A match is necessary, not sufficient: strides, contiguity, alignment and buffer sizes are
  * properties of a call, and the entry point still rejects what it cannot run.
  */
+#include "rad_env.h"
 #include "../device/device.h"
 #include "registry.h"
 
@@ -366,7 +367,7 @@ Resolved Registry::resolve(std::string_view op, const Geometry& g, int domain, S
          * An unknown key or a value the axis does not offer is a hard error: a pin that silently
          * did not take is worse than none. A kernel with no axes is not a failed pin (libref
          * declares none), so a device pin does not remove the host band. */
-        static const char* const pin = std::getenv("RADIANCE_TUNE");
+        static const char* const pin = rad_env("TUNE");
         if (pin) {
             const std::string want = tune_pin_for(pin, op);
             for (const auto& kv : TuneCache::parse_choice(want)) {

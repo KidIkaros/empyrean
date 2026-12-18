@@ -89,3 +89,32 @@ load — passes 3/3 isolated; not a merge issue). gpu tier: kbench + kbench_moe 
 (the merged gemm/moe dispatch validated on silicon). r4d_selftest DEFERRED — it is a
 30+ minute marathon and upstream release-tests the kernel bodies anyway; run it as
 an overnight soak when convenient, not as merge gate.
+
+## The Empyrean rebrand (2026-12-18, staged)
+
+The fork's public identity is Empyrean; "Radiance" remains upstream's project name and
+the INTERNAL symbol space (rad_/r4d_ prefixes, rad-* tool names, the RADIANCE_ env-var
+spelling inside dual-read shims) — that last deliberately, so upstream diffs stay
+greppable and merges apply clean. The rebrand is operational surface only, staged so
+every commit is independently safe:
+
+- stage 1 (done): abi/rad_env.h dual-read shim — EMPYREAN_<name> wins, RADIANCE_<name>
+  fallback — across all 83 literal getenv sites + 8 indirect helpers in core/libr4d/
+  arch/tools. Inert until anyone sets an EMPYREAN_ variable: behavior with none set is
+  byte-identical to before. rad_env("HOME") style suffixes for literals, rad_env_full()
+  for runtime-constructed names (per-arch calib helpers). The engine diagnostics collect
+  both prefixes. Tests: util_test rad_env_dual_read cases.
+- stage 1 companion (done): forward-compat in operational tooling — serve script accepts
+  either binary basename and dual-reads env/config paths, rad-memory has the python
+  rad_env() twin, radtui accepts either exe basename (both sides of the rename are the
+  serving fleet), radunload dual-reads its key vars.
+- stage 2 (pending): binary output rename radiance -> empyrean via CMake OUTPUT_NAME
+  (target keeps the upstream name for merge-tracking). One production restart.
+- stage 3 (pending, delicate): paths migration ~/.config|share/radiance ->
+  ~/.config|share/empyrean — dual-path reads first, migration second, never break the
+  running deployment. fleet.env moves only with a fallback chain already live everywhere.
+- stage 4 (pending): systemd units rad-memory/radtui-radiance -> empyrean-* — runtime
+  operation: write new units, restart onto them, disable old.
+- explicitly NOT rebranded: internal C symbol prefixes, abi/ header names, the rad-*
+  tool filenames in-tree (upstream merge surface), radiance-rad/ marker dirs on model
+  drives (user data layout), upstream attribution (LICENSE/NOTICE stay verbatim).

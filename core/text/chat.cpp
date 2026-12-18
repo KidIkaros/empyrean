@@ -1,3 +1,4 @@
+#include "rad_env.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"
 
@@ -60,7 +61,7 @@ int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
      * swallows every exception, so a template without tool support and one that throws on the
      * probe both report tools=0; this trace tells them apart. Very verbose: it logs every
      * statement of every render, serving ones included. */
-    if (const char* dbg = std::getenv("RADIANCE_DEBUG_JINJA"); dbg && *dbg && *dbg != '0')
+    if (const char* dbg = rad_env("DEBUG_JINJA"); dbg && *dbg && *dbg != '0')
         jinja::enable_debug(true);
 
     const bool fallback = jinja_source.empty();

@@ -5,6 +5,7 @@
 #ifndef HYV4FLASH_COMMON_H
 #define HYV4FLASH_COMMON_H
 
+#include "rad_env.h"
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
 
@@ -448,7 +449,7 @@ struct Lin : LinearQ {
  * and a copy into it behind the producing op. Read back through the engine's buffer probe
  * (RADIANCE_DUMP_BUF / RADIANCE_DUMP_DIR). Off, nothing is declared. */
 inline bool taps_on() {
-    const char* e = std::getenv("RADIANCE_HY4_TAPS");
+    const char* e = rad_env("HY4_TAPS");
     return e && *e && std::strcmp(e, "0") != 0;
 }
 
@@ -457,7 +458,7 @@ inline bool taps_on() {
  * a ~12.4 GiB activation arena -- more than the cards have left after the weights. The cvec tap
  * is shallow (one scroll of 192 rows) and costs ~4.7 MiB a layer. */
 inline bool cvec_taps_on() {
-    const char* e = std::getenv("RADIANCE_HY4_CVEC_TAPS");
+    const char* e = rad_env("HY4_CVEC_TAPS");
     return e && *e && std::strcmp(e, "0") != 0;
 }
 

@@ -82,6 +82,7 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
+#include "rad_env.h"
 #include <atomic>
 #include <cstdlib>
 #include <string>
@@ -321,7 +322,7 @@ struct Model {
 /* hc_write_read's rows: decode and verify steps (several sequences at depth 3 included). */
 constexpr int64_t kHcWreadRows = 16;
 static bool hc_wread_on() {
-    const char* e = getenv("RADIANCE_HC_WRITE_READ");
+    const char* e = rad_env("HC_WRITE_READ");
     return !(e && e[0] == '0');
 }
 
@@ -394,7 +395,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     o.kv_repl_ok   = true;
     o.allow_couple = true;
     {
-        const char* re = std::getenv("RADIANCE_DF2_REPL");
+        const char* re = rad_env("DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
         if (repl_ok && m.g.world > 1 && m.g.n_embd <= 2048) o.repl_layers = true;
     }

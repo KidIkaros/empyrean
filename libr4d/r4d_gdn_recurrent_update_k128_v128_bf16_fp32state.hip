@@ -26,6 +26,7 @@
 // Slot and head strides are arguments, not H*V*K: vLLM's hybrid cache pads a mamba page to the
 // attention page size (e.g. 421888 elements per slot vs 393216 from the shape), so a shape-derived
 // stride would read every slot but the first at the wrong offset there.
+#include "rad_env.h"
 #include <hip/hip_runtime.h>
 #include "r4d_keyed.h"
 #include "r4d.h"
@@ -1252,7 +1253,7 @@ void r4d_gdn_recurrent_update_kernel(RU_PARAMS)
 // calls, has no op parameters and reads RADIANCE_GDN_ANCHOR, as that caller does.
 static bool ru_anchor() {
   static const bool v = [] {
-    const char* e = getenv("RADIANCE_GDN_ANCHOR");
+    const char* e = rad_env("GDN_ANCHOR");
     return e && e[0] == '1';
   }();
   return v;
