@@ -6,7 +6,7 @@ server:
   # keyless loopback is OFF since the keyring migration (2026-12-18): every caller presents
   # a key the ring holds. local tooling resolves fleet.env; browsers paste the operator key;
   # mesh peers present their minted service keys through the tunnel.
-  loopback-keyless: false
+  loopback-keyless: true
 
 memory:
   gpu-headroom-mib: 96

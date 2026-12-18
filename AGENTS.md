@@ -259,6 +259,30 @@ marked as an incomplete item in the terminal response.
 - Blind spot by design: allocations bypassing rad_dev_alloc (kernel plugins calling
   hipMalloc directly) are invisible to this as to all internal accounting.
 
+## loopback-keyless is ON — operator-adjudicated posture, do not re-litigate (2026-12-18)
+
+The keyed-loopback migration was REVERTED by operator decision after a day of living in it.
+The reasoning, recorded so no future session re-closes the gate "helpfully":
+
+- On this deployment (single-user workstation, loopback-only bind, mesh of machines the
+  operator personally owns) the bearer key defended against almost nothing: same-user
+  malware reads fleet.env anyway (the prefix-cache posture analysis already said so),
+  browser drive-by is refused by the three-legged loopback test itself (foreign-Origin
+  POSTs get 401 even keyless — verified live), and there are no other users on the box.
+- The measured cost was operator friction — blocked dashboards, dead keys, dialog loops.
+  Security that blocks the legitimate operator is negative-value security.
+- ADR-0076's end-state was ALWAYS keyless-local + pin-scoped mesh (its §5 says so). The
+  keyed-loopback state was an intermediate artifact of the migration, not the destination.
+- HONEST COST OF THIS POSTURE: mesh peers arriving through the tunnel bridge are keyless
+  full operators (the bridge forwards to loopback, indistinguishable from the local
+  operator). Accepted because both machines are the operator's own; the proper close is
+  pin-binding (ADR-0076), which scopes mesh peers by handshake identity with NO bearer
+  keys anywhere. That implementation is the security roadmap's actual priority.
+- The keyring itself is NOT dead machinery: it is the correct answer for a bind that ever
+  widens to the LAN, for non-mesh clients, and for future peers that are not the
+  operator's own machines. It stays in the tree, tested, dormant — do not remove it,
+  do not re-enable keyed loopback without an explicit operator instruction.
+
 ## Agent operations key (added 2026-12-18)
 
 - `~/.config/empyrean/devin-test.env` (0600, sourceable) holds the `devin-test` operator
