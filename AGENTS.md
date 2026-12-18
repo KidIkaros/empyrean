@@ -259,6 +259,18 @@ marked as an incomplete item in the terminal response.
 - Blind spot by design: allocations bypassing rad_dev_alloc (kernel plugins calling
   hipMalloc directly) are invisible to this as to all internal accounting.
 
+## Agent operations key (added 2026-12-18)
+
+- `~/.config/empyrean/devin-test.env` (0600, sourceable) holds the `devin-test` operator
+  key — the credential agent sessions use for fleet operations. Source it instead of
+  minting ephemeral keys or borrowing workstation-tooling; if it ever leaks, ROTATE it
+  (`POST /admin/keys/devin-test/rotate`), don't delete-and-remint.
+- `operator-main` was minted and revoked unsaved — the operator mints their own key
+  when production-ready; the ring must never carry agent-minted dead weight.
+- `#key=` launcher handoff: hash-only navigation reuses the dashboard tab without
+  reloading — the handoff fires on hashchange (bfa45c1a). A 401 with a stored key
+  renders "Stored key refused" in the dialog — different from the no-key prompt.
+
 ## Memory subsystem — LIVE IN PRODUCTION (verified end-to-end 2026-12-17)
 
 - fleet.yaml carries `memory-url: "http://127.0.0.1:18100"` in the server block; the sidecar
