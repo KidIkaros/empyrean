@@ -140,3 +140,21 @@
 - Complexity hotspots crapper names: createRadTuiApp was CC 487, now decomposed (see module map) —
   the composition root swallowed the app), renderModelsView 158, runDoctorChecks 130.
   These are the refactor backlog, in order.
+
+## radcore tunnel operations (added 2026-12-18, first cross-machine test)
+
+- The tunnel is production infrastructure managed by systemd user units
+  (`radcore-tunnel.service` on both domain and skygyard) — never leave it as a
+  stray process: the original serve was a mutation-worker leftover that became
+  production by accident. Mutation/test workers must not bind the real ports
+  (9443/8098); the daemon spawn path in `cli.ts` has no isolation overrides yet.
+- `tunnel allow` hot-reloads into running servers within ~2s (mtime watch) —
+  no restart needed since commit bc3b792. Handshake failures and unauthorized
+  peer hints are logged on both sides; check `journalctl --user -u radcore-tunnel`
+  first when debugging.
+- Machine A (domain) runs ufw: inbound 9443/tcp must be allowed or cross-machine
+  connects die silently while loopback tests pass — a loopback test can never
+  prove network reachability.
+- vallum-protocol is a git dependency; the checkout lives under
+  ~/.cargo/git/checkouts/vallum-protocol-*/. VRL1 presence work (ADR-0075)
+  will require either a path override or upstream-first development.
