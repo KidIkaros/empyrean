@@ -984,6 +984,26 @@ TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
 TEST(resolve_matches_ids_and_aliases_as_inference_does) {
     rad::fleet::FleetResolveTestAccess::exercise();
 }
+TEST(access_reach_reads_the_bind_host_honestly) {
+    using namespace rad::fleet;
+    CHECK_EQ(std::string(access_reach("127.0.0.1")), std::string("loopback"));
+    CHECK_EQ(std::string(access_reach("127.0.1.1")), std::string("loopback"));
+    CHECK_EQ(std::string(access_reach("::1")), std::string("loopback"));
+    CHECK_EQ(std::string(access_reach("localhost")), std::string("loopback"));
+    CHECK_EQ(std::string(access_reach("0.0.0.0")), std::string("network"));
+    CHECK_EQ(std::string(access_reach("::")), std::string("network"));
+    CHECK_EQ(std::string(access_reach("")), std::string("network"));
+    CHECK_EQ(std::string(access_reach("192.168.1.40")), std::string("interface"));
+    CHECK(access_host_wildcard("0.0.0.0"));
+    CHECK(access_host_wildcard("::"));
+    CHECK(!access_host_wildcard("127.0.0.1"));
+    /* lan_addresses never names a loopback — the access view builds reachable URLs from it. */
+    for (const std::string& a : rad::server::lan_addresses()) {
+        CHECK(a.rfind("127.", 0) != 0);
+        in_addr v4{};
+        CHECK_EQ(inet_pton(AF_INET, a.c_str(), &v4), 1);
+    }
+}
 TEST(host_floor_is_the_host_margin) {
     rad::fleet::FleetHostFloorTestAccess::floor_is_the_host_margin();
 }

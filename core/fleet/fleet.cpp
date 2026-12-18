@@ -18,6 +18,8 @@
 
 #include "util/json.h"
 
+#include <arpa/inet.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -735,8 +737,10 @@ private:
      * the per-request operator rule reads it without a lock; `view_` changes on reload. */
     struct OperatorView {
         std::string              host, api_key;
+        int                      port = 0;
         std::vector<std::string> allow_hosts;
         bool                     keyless_remote_access = false;
+        bool                     loopback_keyless = false;
     };
     struct View {
         std::vector<Group> groups;
@@ -805,7 +809,9 @@ private:
 Fleet::Fleet(FleetConfig fc)
     : fc_(std::move(fc)),
       op_{ fc_.models.front().cfg.host, fc_.models.front().cfg.api_key,
-           fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access },
+           fc_.models.front().cfg.port,
+           fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access,
+           fc_.models.front().cfg.loopback_keyless },
       caps_cache_(fc_.capabilities_cache),
       card_headroom_mib_(fc_.card_headroom_mib),
       host_floor_(fc_.host_floor_mib * kMiB),
@@ -4310,6 +4316,22 @@ MemoryStatusMemo& memory_status_memo() {
     return memo;
 }
 
+/* The access view's reach vocabulary, pure of anything but the bind host: loopback is this
+ * box only, network is a wildcard bind (every interface), interface is one specific
+ * non-loopback address the operator named. */
+static bool access_host_wildcard(const std::string& host) {
+    return host == "0.0.0.0" || host == "::" || host.empty();
+}
+
+static const char* access_reach(const std::string& host) {
+    if (access_host_wildcard(host)) return "network";
+    in_addr v4{};
+    if (inet_pton(AF_INET, host.c_str(), &v4) == 1)
+        return (ntohl(v4.s_addr) >> 24) == 127 ? "loopback" : "interface";
+    if (host == "::1" || host == "localhost") return "loopback";
+    return "interface";
+}
+
 bool Fleet::operator_ok(const server::HttpRequest& q) const {
     return op_.api_key.empty()
         ? server::local_operator(q, op_.host, op_.allow_hosts, op_.keyless_remote_access)
@@ -4373,6 +4395,31 @@ void Fleet::add_routes() {
         for (const LogRingEntry& e : entries)
             arr.push_back({ { "seq", e.seq }, { "ts", e.wall_s }, { "level", e.level }, { "text", e.text } });
         json body = { { "entries", arr }, { "newest", newest } };
+        return server::HttpResponse::json_body(200, body.dump());
+    });
+    /* How the server can be reached: bind posture, key posture, and the interface addresses
+     * only the engine can enumerate — the dashboard's access view renders these into endpoints
+     * and client snippets. Static per process (reload refuses a server: change), so a page asks
+     * once. The key itself rides along only because everyone this route answers already holds it:
+     * keyed deployments authenticate the caller, keyless ones have no key to tell. */
+    front_.route("GET", "/admin/access", [this, guard](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const bool keyed = !op_.api_key.empty();
+        const auto lan = server::lan_addresses();
+        json lan_arr = json::array();
+        for (const std::string& a : lan) lan_arr.push_back(a);
+        const bool wildcard = access_host_wildcard(op_.host);
+        json body = {
+            { "bind_host", op_.host },
+            { "port", op_.port },
+            { "keyed", keyed },
+            { "keyless_remote_access", op_.keyless_remote_access },
+            { "loopback_keyless", op_.loopback_keyless },
+            { "wildcard", wildcard },
+            { "lan_addresses", lan_arr },
+            { "reach", access_reach(op_.host) },
+        };
+        if (keyed) body["api_key"] = op_.api_key;
         return server::HttpResponse::json_body(200, body.dump());
     });
     /* A command run by the scheduler thread, its answer awaited. */

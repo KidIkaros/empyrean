@@ -107,6 +107,10 @@ bool local_operator(const HttpRequest& req, const std::string& bind_host,
  * the concrete risks. `host` is the bind address, `port` the one actually bound. */
 void warn_keyless_remote_access(const std::string& host, int port);
 
+/* The machine's non-loopback IPv4 interface addresses, for the access surface's reachable
+ * URLs: the engine alone can know them, a browser page never can. */
+std::vector<std::string> lan_addresses();
+
 /* The caller a proxy chain vouches for. `raw_addr` is the socket peer (no port), `xff` the
  * request's X-Forwarded-For value ("" when there is none), `trusted` the vouched CIDRs.
  * Nothing is read from the header unless the socket itself belongs to a vouched CIDR -- an

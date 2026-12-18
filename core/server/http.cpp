@@ -6,6 +6,7 @@
 #include "cpp-httplib/httplib.h"
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 
 #include <algorithm>
@@ -63,6 +64,23 @@ bool HttpRequest::peer_is_loopback() const {
     if (inet_pton(AF_INET6, addr.c_str(), &v6) != 1) return false;
     if (IN6_IS_ADDR_LOOPBACK(&v6)) return true;
     return IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127;
+}
+
+std::vector<std::string> lan_addresses() {
+    std::vector<std::string> out;
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) != 0) return out;
+    for (const ifaddrs* it = list; it; it = it->ifa_next) {
+        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+        if (!(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK)) continue;
+        char buf[INET_ADDRSTRLEN] = {};
+        const auto* a = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
+        if (!inet_ntop(AF_INET, &a->sin_addr, buf, sizeof(buf))) continue;
+        const std::string addr = buf;
+        if (std::find(out.begin(), out.end(), addr) == out.end()) out.push_back(addr);
+    }
+    freeifaddrs(list);
+    return out;
 }
 
 /* The parsed form of one "--trusted-proxy CIDR": network, prefix length, family. */
