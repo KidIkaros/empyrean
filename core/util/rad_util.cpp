@@ -4,6 +4,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include "../rad_internal.h"
 
@@ -154,6 +155,15 @@ int read_text_file(const std::string& path, std::string& out, size_t cap) {
     return read_file_bytes(path, &out) ? RAD_OK : RAD_E_IO;
 }
 
+namespace {
+/* The ring /admin/logs reads. Insertion is the only locked section and it is short — logging
+ * threads never queue behind each other's formatting. */
+std::mutex              g_ring_mu;
+std::vector<LogRingEntry> g_ring;
+uint64_t                g_ring_seq = 0;
+constexpr size_t        kRingCap = 1024;
+}  /* namespace */
+
 void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
     const char* base = std::strrchr(file, '/');
     base = base ? base + 1 : file;
@@ -192,11 +202,42 @@ void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
         fprintf(stderr, "%s%s%s%s %s:%d  %s\n", col, level_tag(l), rank, rst, base, line, msg);
     else
         fprintf(stderr, "%s%s%s%s %s\n", col, level_tag(l), rank, rst, msg);
+
+    /* The ring gets the plain rendering: what the line says, not how the terminal paints it.
+     * The level tag is part of the text, so a reader filtering by level still sees it. */
+    {
+        std::lock_guard<std::mutex> lk(g_ring_mu);
+        LogRingEntry e;
+        e.seq = ++g_ring_seq;
+        e.mono_ns = (int64_t)rad_mono_ns();
+        e.wall_s = (int64_t)std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        e.level = (int)l;
+        e.text = std::string(level_tag(l)) + rank + " " + msg;
+        if ((int)l >= (int)Log::Debug)
+            e.text += "  (" + std::string(base) + ":" + std::to_string(line) + ")";
+        g_ring.push_back(std::move(e));
+        if (g_ring.size() > kRingCap) g_ring.erase(g_ring.begin(), g_ring.begin() + (g_ring.size() - kRingCap));
+    }
     g_last_line_ns.store(rad_mono_ns(), std::memory_order_relaxed);
     if (l == Log::Error && g_errors) {
         if (!g_errors->empty()) *g_errors += "; ";
         *g_errors += msg;
     }
+}
+
+std::vector<LogRingEntry> log_ring_read(uint64_t since, size_t max, uint64_t* newest) {
+    std::lock_guard<std::mutex> lk(g_ring_mu);
+    *newest = g_ring_seq;
+    /* One rule covers every reader: the newest `max` entries strictly newer than `since`, in
+     * chronological order. A poller at the tip gets its few increments; a fresh reader
+     * (since 0) or one whose mark aged out of the ring gets the tail — which is what a tail
+     * means. Entries skipped over by the cap never come back, but seq gaps make that visible. */
+    std::vector<LogRingEntry> out;
+    for (const LogRingEntry& e : g_ring)
+        if (e.seq > since) out.push_back(e);
+    if (out.size() > max) out.erase(out.begin(), out.begin() + (out.size() - max));
+    return out;
 }
 
 void fatal(const char* fmt, ...) {

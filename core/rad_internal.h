@@ -30,6 +30,20 @@ void log_emit(Log l, const char* file, int line, const char* fmt, ...)
  * the first. */
 uint64_t log_last_line_ns();
 
+/* The in-process log ring: every emitted line, rendered plain (no colour), with its level and
+ * a monotonic sequence number. The dashboard cannot tail the server's stderr file — it is the
+ * server — so /admin/logs reads this instead. Capacity is fixed; the oldest entries fall off.
+ * `since` is a sequence number: the reader gets everything newer, plus the sequence of the
+ * newest entry written so far whether or not anything matched (a heartbeat for polling). */
+struct LogRingEntry {
+    uint64_t    seq;
+    int64_t     mono_ns;
+    int64_t     wall_s;     /* unix seconds — mono orders, but the reader displays wall clock */
+    int         level;      /* Log as int: 0 error, 1 warn, 2 info, 3 debug, 4 trace */
+    std::string text;       /* the rendered line: tag, optional model/rank, message */
+};
+std::vector<LogRingEntry> log_ring_read(uint64_t since, size_t max, uint64_t* newest);
+
 /* A copy safe to interpolate into a log line: every byte below 0x20 but '\t', and DEL, becomes
  * '?'. Client-controlled text reaches the log -- session labels, echoed request fields -- and an
  * unfiltered newline forges a line while an ESC sequence drives the terminal that reads it.

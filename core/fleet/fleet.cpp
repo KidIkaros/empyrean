@@ -388,6 +388,7 @@ private:
     friend struct FleetConfigCheckTestAccess;
     friend struct FleetHostFillTestAccess;
     friend struct FleetHostFloorTestAccess;
+    friend struct FleetResolveTestAccess;
     friend struct FleetLoadCancelTestAccess;
     friend struct FleetLoadRetryTestAccess;
     friend struct FleetMemoryTestAccess;
@@ -4350,6 +4351,29 @@ void Fleet::add_routes() {
             return server::HttpResponse::json_body(200, history_.model_body(it->second, since));
         if (auto g = guard(q)) return *g;
         return server::HttpResponse::json_body(200, history_.fleet_body(since));
+    });
+    /* The server's own recent log lines, newest-last, from the in-process ring (rad_internal.h):
+     * the dashboard cannot tail the server's stderr file — it IS the server — so this is how a
+     * browser reads what the engine says. `since` is a sequence number for incremental polls,
+     * `tail` caps the count (default 200, most 1024). Reading the ring touches nothing: no model
+     * wakes, nothing blocks. As guarded as /admin/fleet — the lines name paths, models, errors. */
+    front_.route("GET", "/admin/logs", [this, guard](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        uint64_t since = 0;
+        size_t tail = 200;
+        if (auto it = q.query.find("since"); it != q.query.end()) since = std::strtoull(it->second.c_str(), nullptr, 10);
+        if (auto it = q.query.find("tail"); it != q.query.end()) {
+            tail = (size_t)std::strtoul(it->second.c_str(), nullptr, 10);
+            if (tail < 1) tail = 1;
+            if (tail > 1024) tail = 1024;
+        }
+        uint64_t newest = 0;
+        const auto entries = log_ring_read(since, tail, &newest);
+        json arr = json::array();
+        for (const LogRingEntry& e : entries)
+            arr.push_back({ { "seq", e.seq }, { "ts", e.wall_s }, { "level", e.level }, { "text", e.text } });
+        json body = { { "entries", arr }, { "newest", newest } };
+        return server::HttpResponse::json_body(200, body.dump());
     });
     /* A command run by the scheduler thread, its answer awaited. */
     auto run_cmd = [this](std::function<std::string()> f, int64_t wait_ms) -> std::pair<bool, std::string> {

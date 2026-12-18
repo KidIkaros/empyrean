@@ -86,6 +86,34 @@ TEST(rad_mono_ns_moves_forward_and_is_not_the_wall_clock) {
     CHECK(a < 1000000000000000000ull);
 }
 
+TEST(log_ring_captures_what_log_emit_says) {
+    uint64_t newest = 0;
+    log_ring_read(0, 1, &newest);          /* the mark: everything so far is not ours */
+    log_emit(Log::Info, __FILE__, __LINE__, "ringprobe-one");
+    log_emit(Log::Error, __FILE__, __LINE__, "ringprobe-two %d", 42);
+    const auto entries = log_ring_read(newest, 16, &newest);
+    REQUIRE(entries.size() >= 2);
+    /* Our two lines, in order, ahead of anything else the process happened to say. */
+    size_t one = entries.size(), two = entries.size();
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].text.find("ringprobe-one") != std::string::npos) one = i;
+        if (entries[i].text.find("ringprobe-two 42") != std::string::npos) two = i;
+    }
+    REQUIRE(one < entries.size());
+    REQUIRE(two < entries.size());
+    CHECK(one < two);
+    CHECK(entries[one].level == (int)Log::Info);
+    CHECK(entries[two].level == (int)Log::Error);
+    /* Wall clock is a unix time, mono is not zero; the text carries the level tag but no colour. */
+    CHECK(entries[one].wall_s > 1700000000);
+    CHECK(entries[one].mono_ns > 0);
+    CHECK(entries[one].text.find("\033") == std::string::npos);
+    CHECK(entries[two].text.rfind("E", 0) == 0 || entries[two].text.find("E ") == 0);
+    /* since = the tip means nothing new — the steady-state poll. */
+    const auto none = log_ring_read(newest, 16, &newest);
+    for (const auto& e : none) CHECK(e.text.find("ringprobe") == std::string::npos);
+}
+
 /* split_ws also splits on commas, which RAD_C_IN depends on: a kernel writing
  * RAD_CIN("dtype", "bf16,fp8") and one writing "bf16 fp8" mean the same set. */
 TEST(split_ws_takes_spaces_tabs_and_commas) {
