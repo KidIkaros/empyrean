@@ -304,6 +304,10 @@ tap convention, and "the draft has no head of its own" (the copy is a conversion
 - Engine already enforces the browser-write security posture: mutating admin routes are
   loopback-or-key always, foreign-Origin is refused on every route even keyless-remote —
   do not weaken either leg for convenience.
+- Logs page: GET /admin/logs serves the in-process ring (1024 entries, seq-numbered,
+  since/tail params; capture point is log_emit in core/util/rad_util.cpp). The page polls
+  incrementally with since — never re-fetch wholesale. The ring is process-local and
+  ephemeral; the on-disk log stays the durable record.
 
 ## Upstream 2.10.x merge notes (2026-12-17)
 
