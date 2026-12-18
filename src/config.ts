@@ -148,6 +148,7 @@ export const PATHS = {
   userConfigFile: join(homedir(), ".config", "radtui", "config.json"),
   envFile: join(homedir(), ".config", "radtui", "env"),
   radianceFleetEnvFile: process.env.RADTUI_FLEET_ENV_FILE || join(homedir(), ".config", "radiance", "fleet.env"),
+  empyreanFleetEnvFile: process.env.RADTUI_EMPYREAN_FLEET_ENV_FILE || join(homedir(), ".config", "empyrean", "fleet.env"),
   systemdUserDir: join(homedir(), ".config", "systemd", "user"),
 } as const
 
@@ -183,18 +184,19 @@ export interface RadianceApiKeyResolution {
 export function resolveRadianceApiKeyDetail(
   configured = "",
   env: NodeJS.ProcessEnv = process.env,
-  files: string[] = [PATHS.radianceFleetEnvFile, PATHS.envFile],
+  files: string[] = [PATHS.empyreanFleetEnvFile, PATHS.radianceFleetEnvFile, PATHS.envFile],
 ): RadianceApiKeyResolution {
   const explicit = configured.trim()
   if (explicit) return { key: explicit, source: "configured", path: PATHS.userConfigFile }
-  const fromProcess = (env.RADIANCE_API_KEY ?? "").trim()
-  if (fromProcess) return { key: fromProcess, source: "process-env", path: "RADIANCE_API_KEY" }
+  /* the rebrand dual-read, same rule as the engine's rad_env shim: EMPYREAN_ wins where set */
+  const fromProcess = (env.EMPYREAN_API_KEY ?? env.RADIANCE_API_KEY ?? "").trim()
+  if (fromProcess) return { key: fromProcess, source: "process-env", path: env.EMPYREAN_API_KEY ? "EMPYREAN_API_KEY" : "RADIANCE_API_KEY" }
   for (const path of files) {
-    const fromFile = readEnvFileValue(path, "RADIANCE_API_KEY").trim()
+    const fromFile = (readEnvFileValue(path, "EMPYREAN_API_KEY") || readEnvFileValue(path, "RADIANCE_API_KEY")).trim()
     if (fromFile) {
       return {
         key: fromFile,
-        source: path === PATHS.radianceFleetEnvFile ? "fleet-env" : "radtui-env",
+        source: path === PATHS.empyreanFleetEnvFile || path === PATHS.radianceFleetEnvFile ? "fleet-env" : "radtui-env",
         path,
       }
     }
@@ -205,7 +207,7 @@ export function resolveRadianceApiKeyDetail(
 export function resolveRadianceApiKey(
   configured = "",
   env: NodeJS.ProcessEnv = process.env,
-  files: string[] = [PATHS.radianceFleetEnvFile, PATHS.envFile],
+  files: string[] = [PATHS.empyreanFleetEnvFile, PATHS.radianceFleetEnvFile, PATHS.envFile],
 ): string {
   return resolveRadianceApiKeyDetail(configured, env, files).key
 }

@@ -130,14 +130,20 @@ pub fn resolve_api_key(cli_key: Option<&str>) -> Option<String> {
     if let Some(key) = cli_key.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(key.to_string());
     }
-    if let Some(key) = env::var("RADIANCE_API_KEY")
+    // the rebrand dual-read, same rule as the engine's rad_env shim:
+    // EMPYREAN_ wins where set, RADIANCE_ keeps working
+    if let Some(key) = env::var("EMPYREAN_API_KEY")
         .ok()
+        .or_else(|| env::var("RADIANCE_API_KEY").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
         return Some(key);
     }
     let mut candidates = Vec::new();
+    if let Some(path) = home_config_file(&[".config", "empyrean", "fleet.env"]) {
+        candidates.push(path);
+    }
     if let Some(path) = home_config_file(&[".config", "radiance", "fleet.env"]) {
         candidates.push(path);
     }
@@ -146,7 +152,10 @@ pub fn resolve_api_key(cli_key: Option<&str>) -> Option<String> {
     }
     candidates
         .iter()
-        .find_map(|path| read_env_file_value(path, "RADIANCE_API_KEY"))
+        .find_map(|path| {
+            read_env_file_value(path, "EMPYREAN_API_KEY")
+                .or_else(|| read_env_file_value(path, "RADIANCE_API_KEY"))
+        })
 }
 
 pub async fn probe_radiance(
