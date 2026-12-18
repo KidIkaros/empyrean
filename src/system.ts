@@ -149,12 +149,18 @@ export interface MemorySnapshot {
   namespaces: string[]
   augments: number
   archives: number
+  compactorErrors: number
+  compactorErrorLast: string
 }
 
 export function parseMemoryStatus(raw: unknown): MemorySnapshot | null {
   if (!raw || typeof raw !== "object") return null
   const obj = raw as Record<string, unknown>
   const ops = (obj.operations && typeof obj.operations === "object" ? obj.operations : {}) as Record<string, unknown>
+  /* compactor_errors is the sidecar's own ring of compaction failures — the silent mode where
+   * archiving works but compression never lands: it only surfaces here, so the snapshot carries
+   * it rather than letting the archive grow unbounded behind a healthy-looking augment count. */
+  const compactorErrors = Array.isArray(obj.compactor_errors) ? obj.compactor_errors.filter((e): e is string => typeof e === "string") : []
   return {
     configured: obj.configured === true,
     reachable: obj.reachable === true,
@@ -166,6 +172,8 @@ export function parseMemoryStatus(raw: unknown): MemorySnapshot | null {
     namespaces: Array.isArray(obj.namespaces) ? obj.namespaces.filter((n): n is string => typeof n === "string") : [],
     augments: typeof ops.augments === "number" ? ops.augments : 0,
     archives: typeof ops.archives === "number" ? ops.archives : 0,
+    compactorErrors: compactorErrors.length,
+    compactorErrorLast: compactorErrors.length ? compactorErrors[compactorErrors.length - 1]! : "",
   }
 }
 

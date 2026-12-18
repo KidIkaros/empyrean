@@ -75,6 +75,7 @@ function memoryValue(tel: TelemetrySnapshot | null): string {
   if (!mem) return "…"
   if (!mem.configured) return "off · stateless serving"
   if (!mem.reachable) return "sidecar unreachable!"
+  if (mem.compactorErrors > 0) return `on · compactor failing (${mem.compactorErrors}×)`
   if (mem.entries > 0) return `on · ${mem.entries} entries`
   return "on · empty archive"
 }
@@ -95,7 +96,10 @@ function memoryDetail(tel: TelemetrySnapshot | null): string {
     mem.namespaces.length ? `in namespaces: ${mem.namespaces.join(", ")}` : "in one namespace",
     `${mem.augments} augmentations and ${mem.archives} archived answers since the sidecar started`,
   ]
-  return parts.join("; ") + ". Retrieval and forgetting stay deliberate operator acts: scripts/rad-memory ask|forget."
+  const tail = mem.compactorErrors > 0
+    ? ` WARNING: the compactor has failed ${mem.compactorErrors} time(s) — most recently "${mem.compactorErrorLast.slice(0, 140)}". Archiving still works, but conversations are never compressed, so the archive grows unboundedly and retrieval quality decays. The usual cause is upstream auth: the sidecar's fallback key must be a full Bearer header (fixed in current radiance scripts/rad-memory — restart rad-memory.service).`
+    : " Retrieval and forgetting stay deliberate operator acts: scripts/rad-memory ask|forget."
+  return parts.join("; ") + "." + tail
 }
 
 export function buildSettingsRows(cfg: RadTuiUserConfig, st: SettingsState, tel: TelemetrySnapshot | null = null): SettingRow[] {

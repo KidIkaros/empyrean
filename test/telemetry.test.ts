@@ -10,7 +10,7 @@ import { join } from "node:path"
 
 import { DEFAULT_USER_CONFIG } from "../src/config.ts"
 import { PATHS } from "../src/config.ts"
-import { detectVramLeakSignature, humanizeFleetError, manageFleetModel, pollTelemetry, verifyFleetHasModel, type TelemetrySnapshot } from "../src/system.ts"
+import { detectVramLeakSignature, humanizeFleetError, manageFleetModel, parseMemoryStatus, pollTelemetry, verifyFleetHasModel, type TelemetrySnapshot } from "../src/system.ts"
 
 async function withFakeRadiance(
   expectedKey: string,
@@ -321,4 +321,33 @@ test("a radiance binary deleted underneath a running server still counts as a se
   } finally {
     child.kill()
   }
+})
+
+test("parseMemoryStatus carries the compactor failure ring — the silent degradation mode", () => {
+  const healthy = parseMemoryStatus({
+    configured: true, reachable: true, entries: 21, messages: 40, summaries: 4,
+    namespaces: ["default"], operations: { augments: 16, archives: 18 }, compactor_errors: [],
+  })
+  assert.ok(healthy)
+  assert.equal(healthy.compactorErrors, 0)
+  assert.equal(healthy.compactorErrorLast, "")
+  assert.equal(healthy.augments, 16)
+
+  const failing = parseMemoryStatus({
+    configured: true, reachable: true, entries: 21, messages: 40, summaries: 0,
+    namespaces: ["default"], operations: { augments: 16, archives: 18 },
+    compactor_errors: [
+      "2026-12-17T17:01:22: upstream 401: invalid api key",
+      "2026-12-17T22:04:31: upstream 401: invalid api key",
+    ],
+  })
+  assert.ok(failing)
+  assert.equal(failing.compactorErrors, 2)
+  assert.ok(failing.compactorErrorLast.includes("22:04"), "last error is the most recent")
+  assert.ok(failing.compactorErrorLast.includes("401"), "the message content survives")
+
+  /* a missing ring (older sidecar) reads as zero, not as absent data */
+  const legacy = parseMemoryStatus({ configured: true, reachable: true, entries: 3, operations: {} })
+  assert.ok(legacy)
+  assert.equal(legacy.compactorErrors, 0)
 })
