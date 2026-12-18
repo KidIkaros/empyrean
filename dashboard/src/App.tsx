@@ -69,7 +69,7 @@ export default function App() {
                 <SidebarMenu>
                   {models.map((m) => (
                     <SidebarMenuItem key={m.id}>
-                      <SidebarMenuButton isActive={shown === m.id} tooltip={m.error ?? stateOf(m.state).label} render={<a href={hrefOf(m.id, route.model ? route.tab : "performance")} />}>
+                      <SidebarMenuButton isActive={shown === m.id} tooltip={`${m.id} — ${m.error ?? stateOf(m.state).label}`} render={<a href={hrefOf(m.id, route.model ? route.tab : "performance")} />}>
                         <span className="grid size-4 place-items-center"><StateDot state={m.state} busy={(m.in_flight ?? 0) > 0} /></span>
                         <span className="sr-only">{stateOf(m.state).label}</span>{" "}
                         <span className="truncate">{m.id}</span>

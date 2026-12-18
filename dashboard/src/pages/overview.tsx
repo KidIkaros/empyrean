@@ -68,11 +68,11 @@ export function Overview() {
         </a>
       ))}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-        <Kpi label="VRAM in use" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models · ${fBytes(vram)} in all`} />
+        <Kpi label="VRAM in use" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models resident · ${fBytes(vram)} total`} />
         <Kpi label="Active requests" value={fNum(flight)} detail={waiting ? `${waiting} waiting` : "being served now"} />
         <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
         <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
-        <Kpi label="Restores" value={fNum(returns)} detail={cold.length ? `${cold.length} not loaded` : "from parked to loaded"} />
+        <Kpi label="Restores" hint="Times a model came back from its parked memory copy instead of cold-loading from disk" value={fNum(returns)} detail={cold.length ? `${cold.length} not loaded` : "from parked to loaded"} />
         <Kpi label="Power draw" value={power > 0 ? fNum(power) : "–"} unit={power > 0 ? "W" : undefined} detail={`across ${f.cards.length} accelerator${f.cards.length === 1 ? "" : "s"}`} />
       </div>
 
@@ -130,7 +130,7 @@ export function Overview() {
                                 </span>
                               } />
                               <TooltipContent>
-                                {g.kind === "exclusive" ? "Exclusive" : "Together"} group{peers.length ? ` · with ${peers.join(", ")}` : ""}
+                                {g.kind === "exclusive" ? "Exclusive group — reserves the whole card on load, whatever the weights cost" : "Together group — members share the card"}{peers.length ? ` · with ${peers.join(", ")}` : ""}
                               </TooltipContent>
                             </Tooltip>
                           )

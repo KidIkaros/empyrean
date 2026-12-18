@@ -4,10 +4,10 @@ import { Card, CardContent, CardHeader, CardTitle, CardAction, CardDescription }
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 
-export function Kpi({ label, value, unit, detail, className }: { label: string; value: ReactNode; unit?: string; detail?: ReactNode; className?: string }) {
+export function Kpi({ label, value, unit, detail, hint, className }: { label: string; value: ReactNode; unit?: string; detail?: ReactNode; hint?: string; className?: string }) {
   return (
     <div className={cn("flex min-w-0 flex-col gap-1 rounded-xl border bg-card px-4 py-3.5", className)}>
-      <span className="truncate text-xs font-medium text-muted-foreground">{label}</span>
+      <span className="truncate text-xs font-medium text-muted-foreground" title={hint}>{label}</span>
       <span className="num flex items-baseline gap-1 text-2xl leading-none font-semibold tracking-tight">
         <span>{value}</span>
         {unit && <span className="text-sm font-normal text-muted-foreground">{unit}</span>}
