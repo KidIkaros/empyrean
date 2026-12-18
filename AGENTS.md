@@ -324,7 +324,10 @@ verified, system_fingerprint radiance-2.10.1.
   which false-negatives during the nohup exec window and once deleted a healthy
   server's pid file. It now uses kill -0 in that loop (correct: pid is a direct
   child, recycling impossible).
-- memory compactor 401s predate the merge (upstream auth in the sidecar) —
-  unresolved pre-existing issue, compactions silently fail while augments work.
+- memory compactor 401s FIXED (same commit series): load_radiance_key() returned the bare
+  key, upstream_json writes the authorization header verbatim, and the engine requires
+  'Bearer <key>' — so background compactions 401'd while request-path augments (inheriting
+  the client's full header) worked. load_radiance_authorization() now prefixes Bearer;
+  regression coverage in --selftest.
 - pre-merge binary backup at /tmp/radiance-premerge-backup (volatile, /tmp) —
   rollback = copy over build/bin/radiance + restart.

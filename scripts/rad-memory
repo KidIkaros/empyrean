@@ -680,6 +680,18 @@ def load_radiance_key():
     return ""
 
 
+def load_radiance_authorization():
+    """The fallback authorization HEADER value for upstream calls: a full 'Bearer <key>'
+    string, since upstream_json writes it verbatim and the engine refuses a bare key
+    (401 invalid api key). The background compactor has no client request to inherit
+    one from, so without the prefix every compaction 401s while augments -- which run
+    in the request path with the client's own header -- look fine."""
+    key = load_radiance_key()
+    if not key:
+        return ""
+    return key if key.lower().startswith("bearer ") else "Bearer " + key
+
+
 def split_upstream(upstream):
     parsed = urllib.parse.urlsplit(upstream if "://" in upstream else "http://" + upstream)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -1282,7 +1294,7 @@ def cmd_serve(args):
         upstream, store, enabled=not args.no_compact,
         threshold_tokens=args.compact_after_tokens,
         batch_tokens=args.compact_batch_tokens,
-        authorization=load_radiance_key(),
+        authorization=load_radiance_authorization(),
         model=args.memory_model or "",
     )
     server = MemoryProxyServer((host, port), ProxyHandler)
@@ -1293,7 +1305,7 @@ def cmd_serve(args):
     server.context_resolver = ContextResolver(
         upstream, args.context_tokens,
         enabled=not args.no_auto_context,
-        authorization=load_radiance_key(),
+        authorization=load_radiance_authorization(),
     )
     print(f"rad-memory: archive {store.db_path}")
     print(f"rad-memory: serving http://{host}:{port} -> {args.upstream} (memory proxy; use this as the OpenAI base URL)")
@@ -1436,6 +1448,17 @@ def selftest():
         secret = "API_KEY=sk-" + "a" * 30 + " and hf_" + "b" * 35
         redacted = redact_text(secret)
         assert "sk-" not in redacted and "hf_" not in redacted, redacted
+
+        # The upstream authorization fallback must be a full header value: the engine 401s a
+        # bare key, and the background compactor has no client header to inherit one from.
+        key = load_radiance_key()
+        auth = load_radiance_authorization()
+        if key:
+            assert auth.lower().startswith("bearer "), auth
+            assert key in auth, auth
+        else:
+            assert auth == "", auth
+        assert load_radiance_authorization() == load_radiance_authorization(), "deterministic"
 
         fact = "Move the dev server off port 8080 because the Zebra scanner bridge hard-codes 8080; we chose 47831."
         assert store.add_entry("default", "message", "conv", "user", fact) is not None
