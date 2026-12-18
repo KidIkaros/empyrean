@@ -132,6 +132,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp)
   # ENABLE_EXPORTS: the architecture plugin binds the declare-phase C ABI back to this binary at
   # dlopen (tools/CMakeLists.txt).
   set_target_properties(radiance PROPERTIES
+    # Empyrean rebrand stage 2: the binary's public name. The CMake target keeps the
+    # upstream spelling so merges against this file stay trivial; detection everywhere
+    # (serve script, radtui) accepts either basename.
+    OUTPUT_NAME empyrean
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     ENABLE_EXPORTS ON)
   # Installed beside the tools. RUNTIME rather than a bare DESTINATION, so the rule that carries

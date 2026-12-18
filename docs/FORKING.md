@@ -108,8 +108,15 @@ every commit is independently safe:
   either binary basename and dual-reads env/config paths, rad-memory has the python
   rad_env() twin, radtui accepts either exe basename (both sides of the rename are the
   serving fleet), radunload dual-reads its key vars.
-- stage 2 (pending): binary output rename radiance -> empyrean via CMake OUTPUT_NAME
-  (target keeps the upstream name for merge-tracking). One production restart.
+- stage 2 (done): binary output rename radiance -> empyrean via CMake OUTPUT_NAME
+  (target keeps the upstream name for merge-tracking). Production restarted onto it:
+  /proc/pid/exe reads build/bin/empyrean, generation + memory verified live. Rollback
+  binaries in /tmp (volatile): radiance-premerge-backup, radiance-preshim-backup.
+- stage 2 companion note: system_fingerprint still reads "radiance-<version>" in API
+  responses. That is an open VERSIONING-POLICY question, not an oversight: whether the fork
+  versions as empyrean-<upstream>-forkN or independent semver is the operator's call, and
+  until then the upstream spelling is the truthful one. Same question applies to the
+  dashboard/TUI visual identity (stage 5, unstarted).
 - stage 3 (pending, delicate): paths migration ~/.config|share/radiance ->
   ~/.config|share/empyrean — dual-path reads first, migration second, never break the
   running deployment. fleet.env moves only with a fallback chain already live everywhere.
