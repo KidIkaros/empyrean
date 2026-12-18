@@ -284,3 +284,22 @@ tap convention, and "the draft has no head of its own" (the copy is a conversion
 - Engine already enforces the browser-write security posture: mutating admin routes are
   loopback-or-key always, foreign-Origin is refused on every route even keyless-remote —
   do not weaken either leg for convenience.
+
+## Upstream 2.10.x merge notes (2026-12-17)
+
+- moe_iqr wide-K dispatch: upstream's rewritten heuristic taken wholesale; our wgp16-specific
+  condition (N>=3072, N%64==0 -> narrow) was dropped. If MoE decode perf regresses vs pre-merge,
+  re-tune with rad-hillclimb before re-adding fork-local dispatch.
+- gemm_iqr m16 dispatch is a UNION: wgp16 fast path first, then upstream's widened
+  N>=4096 || (N>=2048 && nkb<=8) condition. Hillclimb can re-verify.
+- nanbeige df2: upstream's path runs the trunk through arch/llama_fp8 (loop-aware KV slots),
+  NOT arch/nanbeige (which declares draft_depth=0 and refuses drafting). The shelved
+  nanbeige-df2-wip branch's in-plugin wiring is superseded — after merge verification, test the
+  upstream recipe path (u2 draft head, codes=i8 group=256 fwht128) instead of resuming the
+  branch debugging. Upstream recipe: data/recipes/nanbeige4.3-3b-iq8r-df2.recipe.
+- ABI is 51: all plugins must be rebuilt; stale .so files fail silently in odd ways.
+- arch/nanbeige DELETED at the 2.10 merge: upstream's llama_fp8 subsumes the looped trunk
+  (num_loops metadata, loop_final_norm, distinct KV per loop, logical tap mapping) AND claims
+  the nanbeige registration keys — the plugins cannot coexist. Verified empirically: the existing
+  iq8r container loads under llama_fp8 and generates correctly (Paris test). nanbeige.cpp
+  history lives on the nanbeige-df2-wip branch only.
