@@ -77,6 +77,10 @@ struct FleetConfigCheckTestAccess {
                   "host-floor-mib belongs under memory:") != std::string::npos);
         CHECK(fleet.check("memory:\n  host-flor-mib: 4096\n" + original, path, &nf).find(
                   "did you mean host-floor-mib?") != std::string::npos);
+        /* The fleet's own per-model keys misplaced under server: must say where they belong —
+         * before the misplaced() fleet-key check this read as a bare "not a server key". */
+        CHECK(fleet.check("server:\n  preload: false\n" + original, path, &nf).find(
+                  "preload is a per-model key; put it under the model or defaults:") != std::string::npos);
         CHECK(fleet.check("memory:\n  host-floor-mib: 1024\n" + original, path, &nf).find(
                   "memory.host-floor-mib must be in [2048, ") != std::string::npos);
         unchanged();

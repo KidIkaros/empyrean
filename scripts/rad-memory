@@ -75,6 +75,12 @@ STOPWORDS = {
     "their", "from", "about", "into", "have", "has", "had", "not", "any", "all", "can", "could",
     "would", "should", "will", "just", "than", "then", "them", "they", "me", "my", "i", "why",
     "find", "tell", "show", "remember", "memory", "past", "earlier", "previous", "session",
+    # Formatting instructions carry zero retrieval value yet appear in a large share of real
+    # questions ("answer in one word", "one sentence") — left in, they cross-match every
+    # similarly-phrased probe in the store and pass the bm25 floor on junk signal (measured
+    # live: "one" alone ranked -5.5, past the -4.0 floor).
+    "one", "two", "word", "words", "sentence", "sentences", "answer", "brief", "briefly",
+    "short", "paragraph", "exactly", "please",
 }
 
 # Conservative local secret stripping. This is a filter, not a guarantee; the privacy posture is
@@ -402,6 +408,18 @@ class MemoryStore:
                 count += 1
         return count
 
+    # Relevance gating, two independent paths a hit can pass (measured 2026-12-18):
+    #  - bm25 strong-match: ranks more-negative = better; on the production store incidental
+    #    noise lands at -1.5..-3.2 while genuine recall sits at -5.4 and beyond. Corpus-scale
+    #    dependent — a tiny test store compresses every score toward zero — so it cannot be
+    #    the only gate.
+    #  - term coverage: the corpus-independent signal. Noise hits match ONE common term of a
+    #    multi-term query ("best" out of four); genuine recall covers half or more. Without
+    #    either gate every unrelated question injected up to max_tokens of noise into the
+    #    prompt (observed ~400 tokens on a capital-of-Norway probe).
+    RANK_FLOOR = -4.0
+    COVERAGE_MIN = 0.5
+
     def retrieve(self, namespace, query, *, max_hits=6, max_tokens=1200, include_compacted=True):
         namespace = valid_namespace(namespace) or "default"
         terms = query_terms(query)
@@ -431,6 +449,15 @@ class MemoryStore:
         per_conv = {}
         token_total = 0
         for row in rows:
+            rank = float(row["rank"] or 0)
+            if rank <= MemoryStore.RANK_FLOOR:
+                relevant = True
+            else:
+                covered = sum(1 for t in terms
+                              if re.search(r"(?<![\w])" + re.escape(t) + r"(?![\w])", row["content"].lower()))
+                relevant = len(terms) > 1 and covered >= 2 and covered / len(terms) >= MemoryStore.COVERAGE_MIN
+            if not relevant:
+                continue
             conv = row["conversation"]
             if per_conv.get(conv, 0) >= 2:
                 continue

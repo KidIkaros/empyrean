@@ -343,6 +343,12 @@ private:
             return key + " belongs under memory:";
         if (level != "model" && flags_.count(key))
             return key + " is a per-model key; put it under the model or defaults:";
+        /* The fleet's own per-model keys (preload, ttl, aliases, ...) are not engine flags, so the
+         * check above misses them — without this a stray `preload` under server: reads as a bare
+         * "not a server key" with no guidance at all. plugin-options has its own more precise
+         * guidance just below and is excepted. */
+        if (level != "model" && key != "plugin-options" && in(kModelFleetKeys, key))
+            return key + " is a per-model key; put it under the model or defaults:";
         if (level != "top" && level != "model" && key == "plugin-options")
             return "plugin-options belongs at the top level or under a model";
         return "";
