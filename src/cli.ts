@@ -69,13 +69,13 @@ function colorize(enable: boolean, code: string, s: string): string {
 }
 
 export function formatHelpText(): string {
-  return `radtui — Empyrean Control Center & Post-Quantum Tunnel (RX 9060 XT)
+  return `empyrean-tui — Empyrean Control Center & Post-Quantum Tunnel (RX 9060 XT)
 
 Usage:
-  radtui                          Open the 6-Tab Workspace TUI (1-6 Tabs, Ctrl+K Palette, ? Help)
+  empyrean-tui                          Open the 6-Tab Workspace TUI (1-6 Tabs, Ctrl+K Palette, ? Help)
 
 Server & Model Lifecycle:
-  radtui start [preset]           Start Empyrean (interactive picker if preset omitted)
+  empyrean-tui start [preset]           Start Empyrean (interactive picker if preset omitted)
     --tailnet                     Bind directly to Tailscale IP (100.x.y.z) for tailnet clients
     --lan                         Bind 0.0.0.0 (reachable on LAN IP + Tailscale IP + localhost)
     --localhost                   Bind 127.0.0.1 only (private to this machine)
@@ -84,47 +84,47 @@ Server & Model Lifecycle:
     --ctx N                       Context window override (default 65536)
     --kv i8|i4r|bf16              KV cache quantization override
     --api-key KEY                 Require Bearer password (passed via RADIANCE_API_KEY env)
-  radtui stop [--force]           Cleanly stop Empyrean and free GPU VRAM
-  radtui status [--json]          Show running state, VRAM, live /stats, Tailscale, Tunnel & URLs
-  radtui test                     Run live /health, /v1/models, /stats, and 1-shot reply test
+  empyrean-tui stop [--force]           Cleanly stop Empyrean and free GPU VRAM
+  empyrean-tui status [--json]          Show running state, VRAM, live /stats, Tailscale, Tunnel & URLs
+  empyrean-tui test                     Run live /health, /v1/models, /stats, and 1-shot reply test
 
 OMH (oh-my-hermes) Synergy:
-  radtui omh [preset] [opts]      Start model (if needed), launch local OMH/Hermes, clean stop on exit
+  empyrean-tui omh [preset] [opts]      Start model (if needed), launch local OMH/Hermes, clean stop on exit
     --keep-alive                  Leave Empyrean running after OMH exits
     --profile PATH                Use specific HERMES_HOME (default ~/.hermes/profiles/omh-tui)
     -- <hermes-args>              Pass extra flags directly to 'hermes chat' (e.g. -- -Q -q "hi")
-  radtui hermes ...               Alias for 'radtui omh'
-  radtui omh-snippet              Print YAML snippets for local & second-workstation OMH config.yaml
+  empyrean-tui hermes ...               Alias for 'empyrean-tui omh'
+  empyrean-tui omh-snippet              Print YAML snippets for local & second-workstation OMH config.yaml
 
 Endpoints, Vallum PQC Tunnel & Agent Tools:
-  radtui url                      Print OpenAI /v1, Anthropic /v1/messages, Dashboard /, and OMH cmds
-  radtui tunnel status [--json|--full-pin|--pin-only]
-                                  Show native radcore Vallum 0x0007 identity pin, peers & tunnel status
-  radtui tunnel allow <pin>       Authorize a remote workstation's vallum1:0007:... identity pin
-  radtui tunnel serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon]
+  empyrean-tui url                      Print OpenAI /v1, Anthropic /v1/messages, Dashboard /, and OMH cmds
+  empyrean-tui tunnel status [--json|--full-pin|--pin-only]
+                                  Show native empyrean-mesh Vallum 0x0007 identity pin, peers & tunnel status
+  empyrean-tui tunnel allow <pin>       Authorize a remote workstation's vallum1:0007:... identity pin
+  empyrean-tui tunnel serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon]
                                   Start post-quantum encrypted reverse proxy (decaf448+sntrup761+HQC)
-  radtui tunnel connect <host:port> --peer <pin> [--listen 127.0.0.1:8098]
+  empyrean-tui tunnel connect <host:port> --peer <pin> [--listen 127.0.0.1:8098]
                                   Connect a workstation to a remote Empyrean server via Vallum 0x0007
-  radtui tunnel stop              Stop background Vallum PQC tunnel daemon
-  radtui https enable|disable|status [--https-port 8443]
+  empyrean-tui tunnel stop              Stop background Vallum PQC tunnel daemon
+  empyrean-tui https enable|disable|status [--https-port 8443]
                                   Expose local :8098 over Tailscale TLS without changing port 443
-  radtui proxy start|stop|status  Manage named local URL (http://radiance.localhost:1355 via portless)
-  radtui mcp                      Run stdio MCP server (tui/agent) for driving a live radtui UI
+  empyrean-tui proxy start|stop|status  Manage named local URL (http://radiance.localhost:1355 via portless)
+  empyrean-tui mcp                      Run stdio MCP server (tui/agent) for driving a live empyrean-tui UI
 
 Multi-Model Auto-Switch & Native Tuning:
-  radtui fleet [status]           Inspect loaded/standby models, aliases, and live queues
-  radtui fleet warm|unload|park <model>
+  empyrean-tui fleet [status]           Inspect loaded/standby models, aliases, and live queues
+  empyrean-tui fleet warm|unload|park <model>
                                   Pre-warm or unload a model immediately (free VRAM without exit)
-  radtui fleet reload             Hot-reload fleet.yaml via POST /admin/reload without dropping clients
-  radtui models [--json]          Scan local PC & SSDs for .rad containers + convertible HF/GGUF models
-  radtui autotune <model.rad> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx] [--json]
+  empyrean-tui fleet reload             Hot-reload fleet.yaml via POST /admin/reload without dropping clients
+  empyrean-tui models [--json]          Scan local PC & SSDs for .rad containers + convertible HF/GGUF models
+  empyrean-tui autotune <model.rad> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx] [--json]
                                   Run native rad-autotune on a .rad (and register for auto-switch)
 
 Hugging Face Download, Hardware Fit & Conversion:
-  radtui fit [--perfect|--runnable|--all] [--source all|rad|local|installed] [--sort score|tps|mem|params] [--search Q] [--ctx 65536] [--raw] [--json]
-                                  llmfit-style hardware scoring (Auto-Tuned vs --raw) for 35+ Radiance HF repos + local drives
-  radtui search <query> [--limit N]  Search Hugging Face repos ([RAD] vs [AUTO-CONVERT])
-  radtui download <org/repo>      Download via hf CLI; auto-converts non-.rad weights to .rad
+  empyrean-tui fit [--perfect|--runnable|--all] [--source all|rad|local|installed] [--sort score|tps|mem|params] [--search Q] [--ctx 65536] [--raw] [--json]
+                                  llmfit-style hardware scoring (Auto-Tuned vs --raw) for 35+ Empyrean HF repos + local drives
+  empyrean-tui search <query> [--limit N]  Search Hugging Face repos ([RAD] vs [AUTO-CONVERT])
+  empyrean-tui download <org/repo>      Download via hf CLI; auto-converts non-.rad weights to .rad
     --file FILE                   Pick a specific .gguf or .rad file inside the repo
     --recipe NAME                 Override recipe file (default: auto-matched or pack-as-is)
     --ctx N                       Target context length for conversion (default 65536)
@@ -134,21 +134,21 @@ Hugging Face Download, Hardware Fit & Conversion:
     --force                       Download even if matching .rad already exists locally
 
 Monitoring & Systemd Service:
-  radtui watch [--once] [--interval 2] [--lines 8]
+  empyrean-tui watch [--once] [--interval 2] [--lines 8]
                                   Stream live GPU VRAM, /stats queue/stalls, and log tail
-  radtui service <action>         install|start|stop|status|uninstall radtui-radiance.service
+  empyrean-tui service <action>         install|start|stop|status|uninstall radtui-radiance.service
     --fleet                       Enable native multi-model scheduler daemon under systemd
     --preset ID                   Preset to run under systemd (default: qwen38)
     --tailnet | --lan | --localhost
     --port N                      Listen port (default: 8098)
 
 Diagnostics & Guides:
-  radtui doctor [--json]          Check radcore, drives, VRAM/ports, Tailscale/UFW, Vallum PQC, OMH
-  radtui --doctor                 Same as 'radtui doctor'
-  radtui guide                    Print plain-English daily cheat sheet
-  radtui --check                  Print compact JSON environment summary
-  radtui --version                Print the installed radtui version
-  radtui --help                   Show this help`
+  empyrean-tui doctor [--json]     Check empyrean-mesh, drives, VRAM/ports, Tailscale/UFW, Vallum PQC, OMH
+  empyrean-tui --doctor                 Same as 'empyrean-tui doctor'
+  empyrean-tui guide                    Print plain-English daily cheat sheet
+  empyrean-tui --check                  Print compact JSON environment summary
+  empyrean-tui --version                Print the installed empyrean-tui version
+  empyrean-tui --help                   Show this help`
 }
 
 export function formatGuideText(): string {
@@ -159,46 +159,46 @@ export function formatGuideText(): string {
 1. Best Daily Models (Native Auto-Switch & Idle VRAM Unload Included)
    • qwen38    Qwen 3.8 27B + DFlash2  [★ Best for OMH & coding]
                Fits 100% in VRAM at 64K ctx · 62-82 tok/s · passes OMH 3/3
-               Always pass '--reasoning medium' (radtui omh adds it automatically!)
+               Always pass '--reasoning medium' (empyrean-tui omh adds it automatically!)
    • gemma4    Gemma 4 E4B W4A8        [⚡ Fastest / lightest · Text + Vision]
                ~64 tok/s at 64K ctx · 10.5 GB container · ~5s cold prefill
    • qwen4-df2 Qwen 4 35B MoE DFlash2  [Large MoE, hybrid GPU + RAM]
    • qwen4     Qwen 4 35B MoE MTP      [Large MoE, hybrid GPU + RAM]
 
 2. Everyday OMH & Multi-Model Flow
-   radtui start qwen38                 Starts daemon & warms Qwen 3.8 (auto-swaps/unloads idle VRAM)
-   radtui fleet status | reload        Inspect resident/standby models or hot-reload fleet.yaml
-   radtui https enable                 Expose HTTPS URL via Tailscale (:8443 -> :8098)
-   radtui omh qwen38                   Start Qwen 3.8 27B -> open OMH -> auto-stop on exit
-   radtui omh qwen38 --keep-alive      Keep Empyrean loaded after OMH exits
-   radtui stop                         Stop Empyrean manually and free GPU VRAM
+   empyrean-tui start qwen38                 Starts daemon & warms Qwen 3.8 (auto-swaps/unloads idle VRAM)
+   empyrean-tui fleet status | reload        Inspect resident/standby models or hot-reload fleet.yaml
+   empyrean-tui https enable                 Expose HTTPS URL via Tailscale (:8443 -> :8098)
+   empyrean-tui omh qwen38                   Start Qwen 3.8 27B -> open OMH -> auto-stop on exit
+   empyrean-tui omh qwen38 --keep-alive      Keep Empyrean loaded after OMH exits
+   empyrean-tui stop                         Stop Empyrean manually and free GPU VRAM
 
 3. Server Management & Live Check
-   radtui start                        Pick a model interactively and start in background
-   radtui status                       Check running model, GPU VRAM, and live tok/s + KV cache
-   radtui watch [--once]               Live monitor: VRAM, /stats queue/stalls & log tail
-   radtui test                         Verify /health, /v1/models, and measure TTFT + tok/s
-   radtui url                          Print OpenAI /v1, Anthropic /v1/messages & Dashboard / URLs
+   empyrean-tui start                        Pick a model interactively and start in background
+   empyrean-tui status                       Check running model, GPU VRAM, and live tok/s + KV cache
+   empyrean-tui watch [--once]               Live monitor: VRAM, /stats queue/stalls & log tail
+   empyrean-tui test                         Verify /health, /v1/models, and measure TTFT + tok/s
+   empyrean-tui url                          Print OpenAI /v1, Anthropic /v1/messages & Dashboard / URLs
 
 4. Second Workstation OMH Setup (Home LAN / Vallum PQC 0x0007 / Tailscale)
    a) Open Tab [2] Access (or press Ctrl+K) -> pick Home LAN or Vallum PQC
-   b) For post-quantum tunnel: radtui tunnel serve --daemon  (client: radtui tunnel connect <ip>:9443 --peer <pin>)
+   b) For post-quantum tunnel: empyrean-tui tunnel serve --daemon  (client: empyrean-tui tunnel connect <ip>:9443 --peer <pin>)
    c) Export RADIANCE_API_KEY="your-secret" (never stored in YAML!)
    d) Print exact remote commands & YAML config:
-      radtui url
-      radtui omh-snippet
+      empyrean-tui url
+      empyrean-tui omh-snippet
 
 5. Named Local URL (portless), Service & Health Check
-   radtui proxy start                  Expose http://radiance.localhost:1355/v1 (no port hunting)
-   radtui service install              Install optional user systemd unit (radtui-radiance.service)
-   radtui doctor                       Diagnose drives, competing ports (8097/8099), UFW, OMH
+   empyrean-tui proxy start                  Expose http://radiance.localhost:1355/v1 (no port hunting)
+   empyrean-tui service install              Install optional user systemd unit (radtui-radiance.service)
+   empyrean-tui doctor                       Diagnose drives, competing ports (8097/8099), UFW, OMH
 
 6. Download, Hardware Fit & Native Auto-Tuning (llmfit + PC/SSD Scan)
-   radtui fit                          Score 35+ official Radiance HF repos + local models for your RX 9060 XT
-   radtui models                       Scan PC & mounted SSDs for all .rad & convertible models
-   radtui autotune <model.rad> --apply Generate optimal YAML, update fleet.yaml & hot-reload
-   radtui search "qwen4"               Search Hugging Face dynamically ([RAD] vs [AUTO-CONVERT])
-   radtui download org/model           Pull via hf CLI -> auto-converts -> autotunes cleanly`
+   empyrean-tui fit                          Score 35+ official Empyrean HF repos + local models for your RX 9060 XT
+   empyrean-tui models                       Scan PC & mounted SSDs for all .rad & convertible models
+   empyrean-tui autotune <model.rad> --apply Generate optimal YAML, update fleet.yaml & hot-reload
+   empyrean-tui search "qwen4"               Search Hugging Face dynamically ([RAD] vs [AUTO-CONVERT])
+   empyrean-tui download org/model           Pull via hf CLI -> auto-converts -> autotunes cleanly`
 }
 
 function runScriptCommand(cmd: string, args: string[], envOverrides?: Record<string, string | undefined>): Promise<number> {
@@ -263,7 +263,7 @@ export async function cmdDoctor(cfg: RadTuiUserConfig, asJson: boolean): Promise
   }
 
   const useColor = Boolean(process.stdout.isTTY)
-  console.log(colorize(useColor, C.bold, "Empyrean Diagnostics (radtui doctor)\n"))
+  console.log(colorize(useColor, C.bold, "Empyrean Diagnostics (empyrean-tui doctor)\n"))
   for (const ch of checks) {
     const badge =
       ch.status === "pass"
@@ -381,7 +381,7 @@ export async function cmdUrl(cfg: RadTuiUserConfig): Promise<number> {
 export async function cmdTest(cfg: RadTuiUserConfig): Promise<number> {
   const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   if (!tel.serverRunning && !tel.healthOk) {
-    console.error(`Radiance does not appear to be running on port ${cfg.port}. Start it with: radtui start qwen38`)
+    console.error(`Empyrean does not appear to be running on port ${cfg.port}. Start it with: empyrean-tui start qwen38`)
     return 1
   }
   const spin = process.stdout.isTTY ? spinner({ message: "Testing /health, /v1/models, /stats, and live inference..." }) : null
@@ -510,7 +510,7 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
   scriptArgs.push(...extraFlags)
 
   const spin = process.stdout.isTTY
-    ? spinner({ message: useNativeScheduler ? `Starting Radiance & warming ${pickedPreset?.friendlyName ?? target}...` : `Starting Radiance (${target})...` })
+    ? spinner({ message: useNativeScheduler ? `Starting Empyrean & warming ${pickedPreset?.friendlyName ?? target}...` : `Starting Empyrean (${target})...` })
     : null
   const { code, lines } = await captureStartScript(scriptArgs, (line) => {
     if (spin) {
@@ -537,7 +537,7 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
     }
   }
 
-  spin?.stop(`Radiance (${pickedPreset?.friendlyName ?? target}) is ready!`)
+  spin?.stop(`Empyrean (${pickedPreset?.friendlyName ?? target}) is ready!`)
   const postTel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   const info = buildEndpointInfo(cfg, postTel)
   console.log(`  OpenAI Base URL  : ${info.openAiBaseUrl}`)
@@ -559,8 +559,8 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
         : `sudo ufw allow in on tailscale0 to any port ${info.port} proto tcp`
     console.log(`  Firewall hint    : if remote times out, run '${fwRule}'`)
   }
-  console.log(`  Run OMH now      : radtui omh`)
-  console.log(`  Stop cleanly     : radtui stop`)
+  console.log(`  Run OMH now      : empyrean-tui omh`)
+  console.log(`  Stop cleanly     : empyrean-tui stop`)
   return 0
 }
 
@@ -613,7 +613,7 @@ export async function cmdOmh(cfg: RadTuiUserConfig, args: string[]): Promise<num
     const startRc = await cmdStart(cfg, [target])
     if (startRc !== 0) return startRc
   } else if (target) {
-    console.log(`Using already-running Radiance (${initialTel.loadedModelId || initialTel.serverTarget}).`)
+    console.log(`Using already-running Empyrean (${initialTel.loadedModelId || initialTel.serverTarget}).`)
   }
 
   const activeTel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
@@ -662,7 +662,7 @@ export async function cmdOmh(cfg: RadTuiUserConfig, args: string[]): Promise<num
   if (!wasAlreadyRunning && !keepAlive) {
     await cleanup()
   } else {
-    console.log("\nRadiance left running in background (stop anytime with 'radtui stop').")
+    console.log("\nRadiance left running in background (stop anytime with 'empyrean-tui stop').")
   }
   return rc
 }
@@ -673,7 +673,7 @@ export async function cmdProxy(cfg: RadTuiUserConfig, args: string[]): Promise<n
     return 1
   }
   const sub = args[0] || "status"
-  const name = cfg.portlessName || "radiance"
+  const name = cfg.portlessName || "empyrean"
   if (sub === "start") {
     const startRc = await runScriptCommand(PATHS.portlessBin, ["proxy", "start", "-p", "1355", "--no-tls"])
     if (startRc !== 0) return startRc
@@ -726,7 +726,7 @@ export async function cmdSearch(args: string[]): Promise<number> {
             : "[HF->RAD]     "
       console.log(`  ${badge}  ${h.id.padEnd(48)}  ♥ ${String(h.likes).padStart(4)}  ↓ ${h.downloads}`)
     }
-    console.log("\nDownload & auto-convert with:  radtui download <repo-id>")
+    console.log("\nDownload & auto-convert with:  empyrean-tui download <repo-id>")
     return 0
   } catch (err) {
     console.error(`HF search failed: ${String(err)}`)
@@ -766,7 +766,7 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
   }
 
   if (!repoId) {
-    console.error("Usage: radtui download <org/repo> [--file FILE] [--recipe NAME] [--ctx N] [--no-convert] [--dest DIR] [--dry-run]")
+    console.error("Usage: empyrean-tui download <org/repo> [--file FILE] [--recipe NAME] [--ctx N] [--no-convert] [--dest DIR] [--dry-run]")
     return 1
   }
 
@@ -820,7 +820,7 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
     console.log(`Selected File: ${plan.selectedFile}`)
   }
   if (ins.format === "rad") {
-    console.log(`Auto-Convert : Not needed (already Radiance .rad)`)
+    console.log(`Auto-Convert : Not needed (already Empyrean .rad)`)
     console.log(`Output Path  : ${plan.outputRadPath}`)
   } else if (plan.autoConvert) {
     console.log(`Auto-Convert : YES (${plan.recipeName}, ${Math.round(plan.maxCtx / 1024)}K ctx)`)
@@ -846,7 +846,7 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
     })
     if (existing) {
       console.log(`\nAlready installed: ${existing.friendlyName} (${existing.radPath})`)
-      console.log(`Serve directly with: radtui start ${existing.id}`)
+      console.log(`Serve directly with: empyrean-tui start ${existing.id}`)
       console.log("Pass --force to download anyway.")
       return 0
     }
@@ -861,7 +861,7 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
       onDone: (res) => {
         console.log(`\n${res.ok ? "✔" : "✖"} ${res.message}`)
         if (res.ok && res.finalRadPath && !dryRun) {
-          console.log(`  Serve now with:  radtui start ${res.finalRadPath}`)
+          console.log(`  Serve now with:  empyrean-tui start ${res.finalRadPath}`)
         }
         resolve(res.code)
       },
@@ -875,7 +875,7 @@ async function renderWatchSnapshot(cfg: RadTuiUserConfig, tailLines: number, cle
   const now = new Date().toLocaleTimeString()
   const usedGB = (tel.vramUsedBytes / 1024 ** 3).toFixed(2)
   const totalGB = (tel.vramTotalBytes / 1024 ** 3).toFixed(2)
-  lines.push(`Radiance Live Monitor (${now})`)
+  lines.push(`Empyrean Live Monitor (${now})`)
   lines.push(
     `Server : ${tel.apiReady ? "READY" : tel.serverRunning ? "STARTING" : "STOPPED"}${tel.serverPid ? ` (PID ${tel.serverPid})` : ""} · ${tel.loadedModelId || tel.serverTarget || "none"} · ${tel.serverHost}:${tel.serverPort}`,
   )
@@ -1005,7 +1005,7 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
     if (reload !== 0) return reload
     const enable = await runScriptCommand("systemctl", ["--user", "enable", unitName])
     if (enable !== 0) return enable
-    console.log(`Enabled ${unitName}. Start when ready with: radtui service start`)
+    console.log(`Enabled ${unitName}. Start when ready with: empyrean-tui service start`)
     console.log(
       `Optional API key: printf 'RADIANCE_API_KEY=your-secret\\n' > ${PATHS.envFile} && chmod 600 ${PATHS.envFile}`,
     )
@@ -1014,7 +1014,7 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
 
   if (sub === "start") {
     if (!fsExists(unitPath)) {
-      console.error(`Service unit not installed (${unitPath}). Run: radtui service install`)
+      console.error(`Service unit not installed (${unitPath}). Run: empyrean-tui service install`)
       return 1
     }
     return runScriptCommand("systemctl", ["--user", "start", unitName])
@@ -1026,7 +1026,7 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
 
   if (sub === "status") {
     if (!fsExists(unitPath)) {
-      console.log(`Service unit not installed (${unitPath}). Run 'radtui service install' to set it up.`)
+      console.log(`Service unit not installed (${unitPath}). Run 'empyrean-tui service install' to set it up.`)
       return 1
     }
     return runScriptCommand("systemctl", ["--user", "status", unitName, "--no-pager"])
@@ -1043,7 +1043,7 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
   }
 
   console.error(
-    "Usage: radtui service install|start|stop|status|uninstall [--fleet] [--preset id] [--tailnet|--lan|--localhost] [--port N]",
+    "Usage: empyrean-tui service install|start|stop|status|uninstall [--fleet] [--preset id] [--tailnet|--lan|--localhost] [--port N]",
   )
   return 1
 }
@@ -1052,7 +1052,7 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
   const sub = args[0] && !args[0].startsWith("-") ? args[0] : "status"
   const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   if (!tel.healthOk && !tel.serverRunning) {
-    console.error(`Radiance does not appear to be running on port ${cfg.port}. Start Radiance with: radtui start qwen38`)
+    console.error(`Empyrean does not appear to be running on port ${cfg.port}. Start Empyrean with: empyrean-tui start qwen38`)
     return 1
   }
 
@@ -1069,7 +1069,7 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
   if (sub === "warm" || sub === "load" || sub === "unload" || sub === "evict" || sub === "park") {
     const targetArg = args[1]
     if (!targetArg) {
-      console.error(`Usage: radtui fleet ${sub} <model-id-or-alias>`)
+      console.error(`Usage: empyrean-tui fleet ${sub} <model-id-or-alias>`)
       return 1
     }
     const matched = tel.fleet?.models.find((m) => m.id === targetArg || m.aliases.includes(targetArg))
@@ -1092,7 +1092,7 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
       if (tel.loadedModelId) console.log(`  Active model: ${tel.loadedModelId}`)
       return 0
     }
-    console.log(`Radiance Fleet (version ${tel.fleet.version || "?"}, uptime ${Math.round(tel.fleet.uptimeS)}s):`)
+    console.log(`Empyrean Fleet (version ${tel.fleet.version || "?"}, uptime ${Math.round(tel.fleet.uptimeS)}s):`)
     for (const m of tel.fleet.models) {
       const aliasStr = m.aliases.length > 0 ? ` · aliases: ${m.aliases.join(", ")}` : ""
       const phaseStr = m.loadPhase ? ` · phase: ${m.loadPhase}` : ""
@@ -1103,7 +1103,7 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
     return 0
   }
 
-  console.error("Usage: radtui fleet [status|warm <model>|unload <model>|park <model>|reload]")
+  console.error("Usage: empyrean-tui fleet [status|warm <model>|unload <model>|park <model>|reload]")
   return 1
 }
 
@@ -1188,7 +1188,7 @@ export async function cmdModels(cfg: RadTuiUserConfig, args: string[]): Promise<
       console.log(`    ${p.radPath}`)
     }
   }
-  console.log(`\nConvertible HF/GGUF models on drives: ${compatSources.length} ready (${incompatCount} unsupported hidden · run 'radtui' -> Convert)`)
+  console.log(`\nConvertible HF/GGUF models on drives: ${compatSources.length} ready (${incompatCount} unsupported hidden · run 'empyrean-tui' -> Convert)`)
   return 0
 }
 
@@ -1220,7 +1220,7 @@ export async function cmdAutotune(cfg: RadTuiUserConfig, args: string[]): Promis
   }
 
   if (!targetArg) {
-    console.error("Usage: radtui autotune <model.rad|preset-id> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx] [--json]")
+    console.error("Usage: empyrean-tui autotune <model.rad|preset-id> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx] [--json]")
     return 1
   }
 
@@ -1365,7 +1365,7 @@ export async function cmdTunnel(cfg: RadTuiUserConfig, args: string[]): Promise<
   if (sub === "status") {
     const st = await fetchVallumTunnelStatus()
     if (!st) {
-      console.error("Native radcore binary not found. Build with: cargo build --release --manifest-path radcore/Cargo.toml")
+      console.error("Native empyrean-mesh binary not found. Build with: cargo build --release --manifest-path radcore/Cargo.toml")
       return 1
     }
     if (args.includes("--pin-only")) {
@@ -1395,7 +1395,7 @@ export async function cmdTunnel(cfg: RadTuiUserConfig, args: string[]): Promise<
   if (sub === "allow") {
     const pin = args[1] ?? ""
     if (!pin) {
-      console.error("Usage: radtui tunnel allow <vallum1:0007:...>")
+      console.error("Usage: empyrean-tui tunnel allow <vallum1:0007:...>")
       return 1
     }
     const res = await allowVallumPeerPin(pin)
@@ -1427,7 +1427,7 @@ export async function cmdTunnel(cfg: RadTuiUserConfig, args: string[]): Promise<
   }
 
   console.error(
-    "Usage: radtui tunnel [status [--json] | allow <pin> | serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon] | connect <host:port> --peer <pin> [--listen 127.0.0.1:8098] | stop]",
+    "Usage: empyrean-tui tunnel [status [--json] | allow <pin> | serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon] | connect <host:port> --peer <pin> [--listen 127.0.0.1:8098] | stop]",
   )
   return 1
 }
@@ -1444,7 +1444,7 @@ export async function dispatchCliSubcommand(
     return { handled: true, exitCode: 0 }
   }
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log(`radtui ${readPkgVersion()}`)
+    console.log(`empyrean-tui ${readPkgVersion()}`)
     return { handled: true, exitCode: 0 }
   }
   if (cmd === "guide") {

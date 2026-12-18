@@ -124,7 +124,7 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     repoId: "StillDeadcode/qwen3.8-27b-iqr-v4",
     maxCtx: 131072,
     kvRecommended: "i4r",
-    notes: "Official Radiance Qwen 3.8 27B (vision in RAM, DFlash2, 64K i4r KV in VRAM).",
+    notes: "Official Empyrean Qwen 3.8 27B (vision in RAM, DFlash2, 64K i4r KV in VRAM).",
     benchKey: "radiance-qwen38-tuned",
     localAliasId: "qwen38",
     hasVision: true,
@@ -434,7 +434,7 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     repoId: "gostar77/ERNIE-5.5-Flash-Preview-radiance",
     maxCtx: 65536,
     kvRecommended: "i8",
-    notes: "ERNIE-5.5-Flash-Preview native Radiance container + DSpark.",
+    notes: "ERNIE-5.5-Flash-Preview native Empyrean container + DSpark.",
   },
   {
     id: "hf:gostar77/ernie-5.5-flash-iq8r-dspark-radiance",
@@ -1099,7 +1099,7 @@ export function buildUnifiedFitCatalog(opts: {
   const seenRepos = new Set<string>()
   const matchedLocalPresetIds = new Set<string>()
 
-  // 1. Official Radiance HF Catalog (StillDeadcode/radiance README + community .rad repos)
+  // 1. Official Empyrean HF Catalog (StillDeadcode/radiance README + community .rad repos)
   for (const spec of OFFICIAL_RADIANCE_HF_CATALOG) {
     seenRepos.add(spec.repoId.toLowerCase())
     const repoLeaf = spec.repoId.split("/")[1]?.toLowerCase() ?? ""
@@ -1370,10 +1370,10 @@ export function buildRadConvertCommandPreview(
   opts?: { recipeName?: string; maxCtx?: number; outDir?: string; draftModel?: string },
 ): string {
   if (entry.sourceKind === "rad-hf" || entry.sourceKind === "hf-live") {
-    return `radtui download ${entry.repoId}`
+    return `empyrean-tui download ${entry.repoId}`
   }
   if (entry.sourceKind === "local-rad") {
-    return entry.presetId ? `radtui start ${entry.presetId}` : `rad-info ${entry.radPath}`
+    return entry.presetId ? `empyrean-tui start ${entry.presetId}` : `rad-info ${entry.radPath}`
   }
   if (!entry.compatible) {
     return `# Incompatible: ${entry.incompatibleReason || "Unsupported format for rad-convert"}`

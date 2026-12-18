@@ -1,8 +1,8 @@
 [package]
-name = "radcore"
+name = "empyrean-mesh"
 version = "0.2.0"
 edition = "2021"
-description = "Rust hardware telemetry, deduplicated model scanner, and post-quantum Vallum tunnel core for radtui"
+description = "Empyrean mesh bridge: hardware telemetry, deduplicated model scanner, and post-quantum Vallum tunnel core"
 
 [dependencies]
 anyhow = "1"

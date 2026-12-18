@@ -54,7 +54,7 @@ export function createInitialDownloadState(recipes: RecipeItem[], defaultAutoCon
     inputActive: false,
     searching: false,
     inspecting: false,
-    feedTab: "radiance",
+    feedTab: "empyrean",
     feedLoaded: false,
     feedItems: [],
     searchHits: [],
@@ -129,7 +129,7 @@ export async function loadDynamicFeed(
   st.searchHits = []
   st.query = ""
   st.searching = true
-  const tabLabel = tab === "radiance" ? "Live Radiance .rad" : tab === "gguf" ? "Trending GGUF" : "Trending HF"
+  const tabLabel = tab === "empyrean" ? "Live Empyrean .rad" : tab === "gguf" ? "Trending GGUF" : "Trending HF"
   st.statusLine = `Loading ${tabLabel} feed from Hugging Face...`
   onRedraw()
   try {
@@ -160,7 +160,7 @@ export async function submitQueryOrRepo(
   const raw = st.query.trim()
   if (!raw) {
     st.searchHits = []
-    st.statusLine = "Showing curated Radiance models."
+    st.statusLine = "Showing curated Empyrean models."
     onRedraw()
     return
   }
@@ -331,7 +331,7 @@ export function renderDownloadView(
               },
             },
             { id: "hf-cycle-feed", label: "[f] Feed:", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("hf-feed") },
-            feedButton("radiance", ".rad"),
+            feedButton("empyrean", ".rad"),
             feedButton("gguf", "GGUF"),
             feedButton("trending", "Trending"),
             { id: "hf-refresh-feed", label: "r refresh", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("hf-refresh") },
@@ -355,9 +355,9 @@ export function renderDownloadView(
         value: h.id,
         label: `${tag} ${h.id}  (♥ ${h.likes})`,
         hint: h.isRadiance
-          ? `Radiance repo (${h.downloads.toLocaleString()} dl) — downloads .rad & autotunes into Fleet`
+          ? `Empyrean repo (${h.downloads.toLocaleString()} dl) — downloads .rad & autotunes into Fleet`
           : h.formatHint === "gguf"
-            ? `GGUF repo (${h.downloads.toLocaleString()} dl) — downloads raw GGUF (use .rad or HF BF16 for Radiance conversion)`
+            ? `GGUF repo (${h.downloads.toLocaleString()} dl) — downloads raw GGUF (use .rad or HF BF16 for Empyrean conversion)`
             : `HF repo (${h.downloads.toLocaleString()} dl) — downloads, converts to .rad & autotunes into Fleet`,
       }
     }
@@ -491,16 +491,16 @@ export function renderDownloadView(
       const isRad = ins.format === "rad"
       const unsupportedConvert = ins.needsConvert && !ins.convertSupported
       const panelTitle = isRad
-        ? "✓ Already Radiance (.rad) — Ready to Serve After Download"
+        ? "✓ Already Empyrean (.rad) — Ready to Serve After Download"
         : ins.format === "unknown"
           ? "⚠ Unknown Format — Nothing Convertible Detected"
           : unsupportedConvert
             ? ins.format === "gguf"
-              ? "⚠ GGUF Usually Not Convertible to .rad — Downloads Raw GGUF Only (use .rad or HF BF16 for Radiance)"
+              ? "⚠ GGUF Usually Not Convertible to .rad — Downloads Raw GGUF Only (use .rad or HF BF16 for Empyrean)"
               : "⚠ Unsupported HF Quant/Architecture — Not Directly Convertible to .rad"
             : "⚡ Not in .rad Format — Will Auto-Convert After Download"
       const autoLabel = !ins.needsConvert
-        ? "Skipped (already Radiance .rad)"
+        ? "Skipped (already Empyrean .rad)"
         : unsupportedConvert
           ? st.autoConvert
             ? "Forced ON (experimental — may be refused)  ([a] toggle)"

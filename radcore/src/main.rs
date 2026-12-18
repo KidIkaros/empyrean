@@ -15,7 +15,7 @@ use serde::Serialize;
 
 #[derive(Parser)]
 #[command(
-    name = "radcore",
+    name = "empyrean-mesh",
     version,
     about = "Rust core for Radiance RX 9060 XT + Vallum PQC tunnel"
 )]
@@ -110,7 +110,7 @@ enum TunnelCommands {
         #[arg(long)]
         mesh_attest: bool,
     },
-    /// Connect local HTTP endpoint to a remote radcore Vallum PQC tunnel
+    /// Connect local HTTP endpoint to a remote empyrean-mesh Vallum PQC tunnel
     Connect {
         remote_addr: String,
         #[arg(long)]
@@ -118,7 +118,7 @@ enum TunnelCommands {
         #[arg(long, default_value = "127.0.0.1:8098")]
         listen: String,
     },
-    /// Stop background radcore Vallum tunnel process
+    /// Stop background empyrean-mesh Vallum tunnel process
     Stop,
 }
 

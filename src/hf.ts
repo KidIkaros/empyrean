@@ -8,7 +8,7 @@ import { type RecipeItem, runRadAutotune, runRadConvert, verifyRadContainer } fr
 const execFileAsync = promisify(execFile)
 
 export type HfRepoFormat = "rad" | "hf" | "gguf" | "unknown"
-export type HfFeedTab = "radiance" | "gguf" | "trending"
+export type HfFeedTab = "empyrean" | "gguf" | "trending"
 
 export interface HfSearchHit {
   id: string
@@ -106,7 +106,7 @@ export function matchRecipeForHfRepo(
   const has = (needle: string) => recipes.find((r) => usable(r) && r.name.toLowerCase().includes(needle))?.name ?? ""
 
   if (format === "rad") {
-    return { recipe: "", note: "Already in Radiance .rad format — ready to serve without conversion.", convertSupported: true }
+    return { recipe: "", note: "Already in Empyrean .rad format — ready to serve without conversion.", convertSupported: true }
   }
   if (format === "gguf") {
     if (hay.includes("hy-memory") || hay.includes("hy_memory")) {
@@ -125,7 +125,7 @@ export function matchRecipeForHfRepo(
     }
     return {
       recipe: "(pack-as-is)",
-      note: "GGUF repos are usually NOT convertible to .rad (Radiance serves pre-built .rad or Hugging Face BF16 weights). Download raw for rxinfer/llama.cpp.",
+      note: "GGUF repos are usually NOT convertible to .rad (Empyrean serves pre-built .rad or Hugging Face BF16 weights). Download raw for rxinfer/llama.cpp.",
       convertSupported: false,
     }
   }
@@ -140,7 +140,7 @@ export function matchRecipeForHfRepo(
   if (quantMethod === "bitsandbytes" || hay.includes("bnb-4bit") || hay.includes("bitsandbytes")) {
     return {
       recipe: "(pack-as-is)",
-      note: "BitsAndBytes HF quant is not supported by Radiance — pick unquantised BF16 HF weights or a pre-built .rad.",
+      note: "BitsAndBytes HF quant is not supported by Empyrean — pick unquantised BF16 HF weights or a pre-built .rad.",
       convertSupported: false,
     }
   }
@@ -257,7 +257,7 @@ export function classifyRepoFiles(
 
   const formatSummary =
     format === "rad"
-      ? `Already Radiance .rad (${radFiles.length} file${radFiles.length === 1 ? "" : "s"}) — skips conversion`
+      ? `Already Empyrean .rad (${radFiles.length} file${radFiles.length === 1 ? "" : "s"}) — skips conversion`
       : format === "hf"
         ? `Hugging Face Safetensors (${safetensorsFiles.length} file${safetensorsFiles.length === 1 ? "" : "s"}) — ${matched.convertSupported ? "auto-converts to .rad" : "not directly convertible"}`
         : format === "gguf"
@@ -417,9 +417,9 @@ function mapHubRows(
       const tags = Array.isArray(r.tags) ? r.tags : []
       const low = id.toLowerCase()
       const isRadiance =
-        r.library_name === "radiance" ||
-        tags.includes("radiance") ||
-        low.includes("radiance") ||
+        r.library_name === "empyrean" ||
+        tags.includes("empyrean") ||
+        low.includes("empyrean") ||
         low.includes("iqr") ||
         low.includes("iq8r") ||
         low.includes("iq6r") ||
@@ -459,7 +459,7 @@ async function queryHfHubApi(params: Record<string, string>): Promise<HfSearchHi
 export async function fetchDynamicHfFeed(tab: HfFeedTab, limit = 18): Promise<HfSearchHit[]> {
   const lim = String(Math.max(5, Math.min(40, limit)))
   try {
-    if (tab === "radiance") {
+    if (tab === "empyrean") {
       const rows = await queryHfHubApi({ search: "radiance", sort: "lastModified", direction: "-1", limit: lim })
       if (rows.length > 0) return rows
     } else if (tab === "gguf") {
@@ -474,7 +474,7 @@ export async function fetchDynamicHfFeed(tab: HfFeedTab, limit = 18): Promise<Hf
   } catch {
     // fallback to hf CLI below
   }
-  const fallbackQuery = tab === "radiance" ? "radiance" : tab === "gguf" ? "gguf" : ""
+  const fallbackQuery = tab === "empyrean" ? "empyrean" : tab === "gguf" ? "gguf" : ""
   return searchHfModels(fallbackQuery, limit)
 }
 
@@ -686,7 +686,7 @@ export function runDownloadAndAutoConvert(
               finalRadPath,
               converted,
               code: tuneRes.code,
-              message: `${basename(finalRadPath)} converted fine, but auto-tune FAILED (exit ${tuneRes.code}) — it is NOT in the Fleet and will not hot-swap. Inspect: radtui autotune ${basename(finalRadPath)} --apply`,
+              message: `${basename(finalRadPath)} converted fine, but auto-tune FAILED (exit ${tuneRes.code}) — it is NOT in the Fleet and will not hot-swap. Inspect: empyrean-tui autotune ${basename(finalRadPath)} --apply`,
             })
           }
         },
@@ -715,7 +715,7 @@ export function runDownloadAndAutoConvert(
         finishWithOptionalAutotune(
           foundRad,
           false,
-          `Already Radiance (.rad) — verified, ready to serve: ${basename(foundRad)}`,
+          `Already Empyrean (.rad) — verified, ready to serve: ${basename(foundRad)}`,
         )
       })
       return

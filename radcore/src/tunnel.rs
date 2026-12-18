@@ -59,11 +59,11 @@ pub struct TunnelStatus {
 fn config_dir() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("radtui");
+            return PathBuf::from(xdg).join("empyrean").join("mesh");
         }
     }
     let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".config").join("radtui")
+    PathBuf::from(home).join(".config").join("empyrean").join("mesh")
 }
 
 fn identity_path() -> PathBuf {
@@ -479,7 +479,7 @@ pub async fn cmd_tunnel_serve(
     let _ = fs::write(PID_META_FILE, serde_json::to_string_pretty(&st)?);
 
     eprintln!(
-        "radcore Vallum PQ tunnel listening on {} -> {} (suite 0x{:04x}, {} peer pin(s))",
+        "empyrean-mesh Vallum PQ tunnel listening on {} -> {} (suite 0x{:04x}, {} peer pin(s))",
         actual_listen,
         target_addr,
         suite.id(),
@@ -651,7 +651,7 @@ pub async fn cmd_tunnel_connect(
     let _ = fs::write(PID_META_FILE, serde_json::to_string_pretty(&st)?);
 
     eprintln!(
-        "radcore Vallum PQ client listening on http://{}/v1 -> {} (suite 0x{:04x})",
+        "empyrean-mesh Vallum PQ client listening on http://{}/v1 -> {} (suite 0x{:04x})",
         actual_listen,
         remote_addr,
         suite.id()

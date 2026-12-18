@@ -103,8 +103,8 @@ export interface RadcoreScanResult {
 export function findRadcoreBin(): string | null {
   const candidates = [
     PATHS.radcoreBin,
-    join(PATHS.appRoot, "radcore", "target", "release", "radcore"),
-    join(homedir(), ".local", "bin", "radcore"),
+    join(PATHS.appRoot, "radcore", "target", "release", "empyrean-mesh"),
+    join(homedir(), ".local", "bin", "empyrean-mesh"),
   ]
   for (const c of candidates) {
     if (c && c.includes("/") && existsSync(c)) return c
@@ -252,7 +252,7 @@ export async function fetchVallumTunnelStatus(): Promise<RadcoreTunnelStatus | n
 
 export async function allowVallumPeerPin(pin: string): Promise<{ ok: boolean; message: string }> {
   const bin = findRadcoreBin()
-  if (!bin) return { ok: false, message: "radcore binary not built yet" }
+  if (!bin) return { ok: false, message: "empyrean-mesh binary not built yet" }
   try {
     const { stdout } = await execFileAsync(bin, ["tunnel", "allow", pin.trim()], { timeout: 3000 })
     return { ok: true, message: stdout.trim() }
@@ -268,7 +268,7 @@ export function startVallumTunnelServer(opts: {
   allowPins?: string[]
 }): { ok: boolean; message: string } {
   const bin = findRadcoreBin()
-  if (!bin) return { ok: false, message: "radcore binary not built yet" }
+  if (!bin) return { ok: false, message: "empyrean-mesh binary not built yet" }
   const args = ["tunnel", "serve", "--listen", opts.listenAddr, "--target", opts.targetAddr]
   for (const p of opts.allowPins ?? []) {
     if (p.trim()) args.push("--allow-pin", p.trim())
@@ -280,7 +280,7 @@ export function startVallumTunnelServer(opts: {
 
 export async function stopVallumTunnelDaemon(): Promise<{ ok: boolean; message: string }> {
   const bin = findRadcoreBin()
-  if (!bin) return { ok: false, message: "radcore binary not found" }
+  if (!bin) return { ok: false, message: "empyrean-mesh binary not found" }
   try {
     const { stdout } = await execFileAsync(bin, ["tunnel", "stop"], { timeout: 3000 })
     return { ok: true, message: stdout.trim() }

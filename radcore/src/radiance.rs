@@ -147,7 +147,7 @@ pub fn resolve_api_key(cli_key: Option<&str>) -> Option<String> {
     if let Some(path) = home_config_file(&[".config", "radiance", "fleet.env"]) {
         candidates.push(path);
     }
-    if let Some(path) = home_config_file(&[".config", "radtui", "env"]) {
+    if let Some(path) = home_config_file(&[".config", "empyrean", "env"]) {
         candidates.push(path);
     }
     candidates

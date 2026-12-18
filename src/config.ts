@@ -117,13 +117,13 @@ export interface RadTuiUserConfig {
 export const PATHS = {
   appRoot: APP_ROOT,
   radianceRoot: RADIANCE_ROOT,
-  radcoreBin: existsSync(join(APP_ROOT, "radcore", "target", "release", "radcore"))
-    ? join(APP_ROOT, "radcore", "target", "release", "radcore")
-    : existsSync(join(homedir(), ".local", "bin", "radcore"))
-      ? join(homedir(), ".local", "bin", "radcore")
-      : "radcore",
+  radcoreBin: existsSync(join(APP_ROOT, "radcore", "target", "release", "empyrean-mesh"))
+    ? join(APP_ROOT, "radcore", "target", "release", "empyrean-mesh")
+    : existsSync(join(homedir(), ".local", "bin", "empyrean-mesh"))
+      ? join(homedir(), ".local", "bin", "empyrean-mesh")
+      : "empyrean-mesh",
   serveScript: process.env.RADTUI_SERVE_SCRIPT || join(RADIANCE_ROOT, "scripts", "rx9060xt-serve.sh"),
-  radianceBin: join(RADIANCE_ROOT, "build", "bin", "radiance"),
+  radianceBin: join(RADIANCE_ROOT, "build", "bin", "empyrean"),
   radConvertBin: join(RADIANCE_ROOT, "build", "bin", "rad-convert"),
   radInfoBin: join(RADIANCE_ROOT, "build", "bin", "rad-info"),
   radTuneBin: join(RADIANCE_ROOT, "build", "bin", "rad-tune"),
@@ -143,11 +143,11 @@ export const PATHS = {
   hermesHomeDefault: join(homedir(), ".hermes"),
   hfBin: "hf",
   portlessBin: join(APP_ROOT, "node_modules", ".bin", "portless"),
-  nativeBin: join(APP_ROOT, "dist", "radtui"),
-  userConfigDir: join(homedir(), ".config", "radtui"),
-  userConfigFile: join(homedir(), ".config", "radtui", "config.json"),
-  envFile: join(homedir(), ".config", "radtui", "env"),
-  radianceFleetEnvFile: process.env.RADTUI_FLEET_ENV_FILE || join(homedir(), ".config", "radiance", "fleet.env"),
+  nativeBin: join(APP_ROOT, "dist", "empyrean-tui"),
+  userConfigDir: join(homedir(), ".config", "empyrean-tui"),
+  userConfigFile: join(homedir(), ".config", "empyrean-tui", "config.json"),
+  envFile: join(homedir(), ".config", "empyrean-tui", "env"),
+  radianceFleetEnvFile: process.env.RADTUI_FLEET_ENV_FILE || join(homedir(), ".config", "empyrean", "fleet.env"),
   empyreanFleetEnvFile: process.env.RADTUI_EMPYREAN_FLEET_ENV_FILE || join(homedir(), ".config", "empyrean", "fleet.env"),
   systemdUserDir: join(homedir(), ".config", "systemd", "user"),
 } as const
@@ -227,7 +227,7 @@ export const DEFAULT_USER_CONFIG: RadTuiUserConfig = {
   kvOverride: "",
   genUiEnabled: true,
   telemetryMode: "normal",
-  portlessName: "radiance",
+  portlessName: "empyrean",
   omhProfileDir: join(homedir(), ".hermes", "profiles", "omh-tui"),
   hfDownloadDir: PATHS.defaultHfDownloadDir,
   autoConvertDownloads: true,

@@ -323,7 +323,7 @@ export function createAppRegistry(
     { id: "hf-feed", keys: ["f"], scope: "hub:hf", label: "feed tab",
       when: () => ctx.download.step === 1 && !ctx.download.inputActive,
       run: () => {
-        const order = ["radiance", "gguf", "trending"] as const
+        const order = ["empyrean", "gguf", "trending"] as const
         const nextFeed = order[(order.indexOf(ctx.download.feedTab) + 1) % order.length]!
         void loadDynamicFeed(ctx.download, nextFeed, () => hooks?.redraw?.())
       } },
@@ -467,7 +467,7 @@ export function createAppRegistry(
       },
     },
     { id: "copy-omh", category: "Action", label: "Copy Remote OMH Command", run: () => copyRemoteOmh() },
-    { id: "test-api", category: "Action", label: "Test Live Radiance API", run: () => { switchWorkspaceTab("network"); runLiveApiTest() } },
+    { id: "test-api", category: "Action", label: "Test Live Empyrean API", run: () => { switchWorkspaceTab("network"); runLiveApiTest() } },
     {
       id: "rescan",
       category: "Action",

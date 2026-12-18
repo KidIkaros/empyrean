@@ -188,7 +188,7 @@ export function createAppActions(
     const effectiveTarget = autoWarmFleetId ? "fleet" : rawTarget
     const cleanProgress = (line: string) => line.replace(/\b0\.0\.0\.0\b/g, displayHost)
     ctx.models.busyMessage = autoWarmFleetId
-      ? `Starting Radiance & warming ${friendly} on ${displayHost}:${ctx.userConfig.port}...`
+      ? `Starting Empyrean & warming ${friendly} on ${displayHost}:${ctx.userConfig.port}...`
       : `Starting ${friendly} on ${displayHost}:${ctx.userConfig.port} (~35–95s)...`
     notify(`Starting ${friendly}...`)
     startRadianceServer(
@@ -354,7 +354,7 @@ export function createAppActions(
        * unauthorized, /admin/fleet is invisible and telemetry.fleet is null — but null means
        * "cannot see", not "single-model". Treating an unseen fleet as a single-model server
        * and stopping it to "switch" is exactly how a fleet dies from one click. A server is
-       * identified when radtui started it (serverTarget) or its api answers what is loaded;
+       * identified when empyrean-tui started it (serverTarget) or its api answers what is loaded;
        * anything else is a guess, and a guess must never be destructive. */
       const serverUnidentified = !ctx.telemetry.serverTarget && !ctx.telemetry.loadedModelId
       if (serverUnidentified && !ctx.telemetry.apiReady) {
@@ -504,7 +504,7 @@ export function createAppActions(
     ctx.network.apiTestRunning = true
     ctx.network.apiTestLine = "Testing /health, /v1/models & live reply..."
     ctx.settings.debugLine = "Testing /health, /v1/models & live reply..."
-    notify("Testing Radiance API...")
+    notify("Testing Empyrean API...")
     void testRadianceApi(ctx.userConfig, ctx.telemetry).then((res) => {
       ctx.network.apiTestRunning = false
       const line = res.ok
@@ -556,7 +556,7 @@ export function createAppActions(
       case "agent-access": {
         const mode = cycleAgentAccess(ctx.userConfig)
         persistConfig()
-        notify(`Agent socket: ${mode} — applies on next radtui launch`)
+        notify(`Agent socket: ${mode} — applies on next empyrean-tui launch`)
         return
       }
       case "bind-mode":

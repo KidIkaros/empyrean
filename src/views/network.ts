@@ -56,7 +56,7 @@ export async function toggleVallumTunnelServer(
   tel: TelemetrySnapshot,
 ): Promise<void> {
   if (!findRadcoreBin()) {
-    st.notice = "Native radcore binary not built yet — run cargo build --release in radcore/."
+    st.notice = "Native empyrean-mesh binary not built yet — run cargo build --release in radcore/."
     return
   }
   if (tel.tunnelRunning) {
@@ -148,7 +148,7 @@ export function getVallumCopyCommand(cfg: RadTuiUserConfig, tel: TelemetrySnapsh
   const modelId = tel.loadedModelId || "qwen3.8-27b-iq3r-s-v4"
   const reasoningFlag = needsMediumReasoning(modelId) ? " --reasoning medium" : ""
   const pinArg = tel.tunnelPublicLine || "<HOST_VALLUM_PIN>"
-  const connectCmd = `radtui tunnel connect ${hostIp}:9443 --peer "${pinArg}" --listen 127.0.0.1:${localPort}`
+  const connectCmd = `empyrean-tui tunnel connect ${hostIp}:9443 --peer "${pinArg}" --listen 127.0.0.1:${localPort}`
   const omhCmd = `hermes chat --provider custom --base-url http://127.0.0.1:${localPort}/v1 --api-key ${cfg.apiKey || "local"} -m ${modelId}${reasoningFlag}`
   return {
     hostIp,
@@ -258,10 +258,10 @@ export function renderNetworkView(
         y++,
         truncate(
           hasNativeRadcore
-            ? `Native radcore PQC: ${tel.tunnelRunning ? `● RUNNING (${tel.tunnelListenAddr} -> ${tel.tunnelTargetAddr})` : "○ STANDBY (press [s] to start server)"}`
+            ? `Native empyrean-mesh PQC: ${tel.tunnelRunning ? `● RUNNING (${tel.tunnelListenAddr} -> ${tel.tunnelTargetAddr})` : "○ STANDBY (press [s] to start server)"}`
             : tel.vallumAvailable
               ? "vallum-demo: Installed and ready"
-              : "vallum-protocol native tunnel offline (build radcore)",
+              : "vallum-protocol native tunnel offline (build empyrean-mesh)",
           w,
         ),
         tel.tunnelRunning ? frame.theme.success : hasNativeRadcore ? frame.theme.primary : frame.theme.warning,
@@ -321,7 +321,7 @@ export function renderNetworkView(
 
     if (cmdRect) {
       const vCopy = getVallumCopyCommand(cfg, tel)
-      const displayConnectCmd = `radtui tunnel connect ${vCopy.hostIp}:9443 --peer "$(radtui tunnel status --pin-only)" --listen 127.0.0.1:${vCopy.localPort}`
+      const displayConnectCmd = `empyrean-tui tunnel connect ${vCopy.hostIp}:9443 --peer "$(empyrean-tui tunnel status --pin-only)" --listen 127.0.0.1:${vCopy.localPort}`
       const fallbackCmd = buildVallumBridgeCommand(cfg.vallum, cfg.port, tel.tailscaleIp || getDisplayHost(cfg.bindMode, tel))
       const spec: Spec = {
         root: "v-cmd",
@@ -331,7 +331,7 @@ export function renderNetworkView(
             props: {
               title: "Second Workstation Command (End-to-End Post-Quantum Encrypted)",
               code: hasNativeRadcore
-                ? `# 1. On host, copy pin: [y] or 'radtui tunnel status --pin-only'\n# 2. On remote workstation:\n${displayConnectCmd}\n# 3. Point OMH at localhost:\n${vCopy.omhCmd}`
+                ? `# 1. On host, copy pin: [y] or 'empyrean-tui tunnel status --pin-only'\n# 2. On remote workstation:\n${displayConnectCmd}\n# 3. Point OMH at localhost:\n${vCopy.omhCmd}`
                 : fallbackCmd,
             },
           },
@@ -536,7 +536,7 @@ export function renderNetworkView(
           ? `Running (${tel.tunnelListenAddr})`
           : hasNativeTunnel
             ? "Ready (decaf448 + sntrup761 + HQC-128)"
-            : "Install radcore"
+            : "Install empyrean-mesh"
       }`,
     },
     {

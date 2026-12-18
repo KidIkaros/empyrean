@@ -172,7 +172,7 @@ function auditAgentAction(entry: Record<string, unknown>): void {
 async function runCli(): Promise<void> {
   const userConfigForAgent = loadUserConfig()
   const agent = agentServer({
-    name: "radtui",
+    name: "empyrean-tui",
     allow: (action) => {
       const mode = userConfigForAgent.agentAccess ?? "full"
       const permitted = mode === "full"

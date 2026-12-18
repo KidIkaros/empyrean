@@ -32,7 +32,7 @@ function authHeaders(apiKey: string): Record<string, string> {
 }
 
 /* The engine's error envelope is {"error":{"message","type"}}; anything else is not
- * a radiance answer and the raw text says more than a parse failure would. */
+ * a empyrean answer and the raw text says more than a parse failure would. */
 function errorMessage(body: string, fallback: string): string {
   try {
     const parsed = JSON.parse(body) as { error?: { message?: unknown } }
@@ -91,7 +91,7 @@ async function call<T>(
   try {
     payload = JSON.parse(text)
   } catch {
-    return { kind: "error", status: resp.status, message: "the answer was not json — is this really a radiance fleet?" }
+    return { kind: "error", status: resp.status, message: "the answer was not json — is this really a empyrean fleet?" }
   }
   const value = parse(payload)
   if (value === null)

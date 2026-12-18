@@ -265,7 +265,7 @@ export function renderChatView(
       const lines: Line[] = []
       const wrapW = Math.max(12, transcriptRect.columns - 3)
       for (const msg of st.messages) {
-        const header = msg.role === "user" ? "**You**" : `**Radiance**${msg.meta ? ` _(${msg.meta})_` : ""}`
+        const header = msg.role === "user" ? "**You**" : `**Empyrean**${msg.meta ? ` _(${msg.meta})_` : ""}`
         lines.push(...md.lines(header, wrapW))
         if (msg.content.trim()) {
           lines.push(...md.lines(msg.content, wrapW))

@@ -4,7 +4,7 @@ import { Button, type ChangeDetails, type Frame, type Rect, type StyleInput, tex
  * Semantic mouse/keyboard interaction helpers.
  *
  * The framework intentionally gives list rows the same `onValueChange` path for Enter
- * and mouse presses. Radiance rows often represent expensive actions (start/download/
+ * and mouse presses. Empyrean rows often represent expensive actions (start/download/
  * convert), so a data-row click must mean "select"; a quick second click means "open".
  * Buttons, tabs and command-palette rows remain single-click activation because their
  * semantic role is already an action rather than a selectable datum.

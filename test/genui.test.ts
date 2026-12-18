@@ -27,7 +27,7 @@ test("createGenUiStreamState separates prose and RFC6902 patches and renders in 
     '{"op":"add","path":"/elements/b1","value":{"type":"StatusBadge","props":{"label":"Tailscale OK","status":"ok"},"children":[]}}\n',
     '{"op":"add","path":"/elements/kv1","value":{"type":"KeyValueList","props":{"items":[{"key":"Model","value":"qwen3.8-27b"}]},"children":[]}}\n',
     '{"op":"add","path":"/elements/t1","value":{"type":"TableView","props":{"columns":["Model","Score"],"rows":[["qwen38","3/3"]]},"children":[]}}\n',
-    '{"op":"add","path":"/elements/c1","value":{"type":"CodeBlock","props":{"title":"Cmd","code":"radtui --check"},"children":[]}}\n',
+    '{"op":"add","path":"/elements/c1","value":{"type":"CodeBlock","props":{"title":"Cmd","code":"empyrean-tui --check"},"children":[]}}\n',
     '{"op":"add","path":"/elements/a1","value":{"type":"AlertBanner","props":{"title":"Tip","message":"All resident in VRAM","severity":"info"},"children":[]}}\n',
     '{"op":"add","path":"/elements/btn1","value":{"type":"ActionButton","props":{"label":"Launch Qwen3.8","action":"start_preset","params":{"preset":"qwen38"}},"children":[]}}\n',
     "```\n",

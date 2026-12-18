@@ -497,10 +497,10 @@ test("Home shows live /stats, Share shows OpenAI/Anthropic/Dashboard URLs, Docto
     assert.ok(["pass", "warn", "fail"].includes(c.status))
   }
 
-  assert.ok(formatHelpText().includes("radtui doctor"))
-  assert.ok(formatHelpText().includes("radtui omh"))
-  assert.ok(formatHelpText().includes("radtui watch"))
-  assert.ok(formatHelpText().includes("radtui service"))
+  assert.ok(formatHelpText().includes("empyrean-tui doctor"))
+  assert.ok(formatHelpText().includes("empyrean-tui omh"))
+  assert.ok(formatHelpText().includes("empyrean-tui watch"))
+  assert.ok(formatHelpText().includes("empyrean-tui service"))
   assert.ok(formatGuideText().includes("qwen38"))
 
   /* content assertion on the REAL script, not PATHS.serveScript: tests override the latter
@@ -860,11 +860,11 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   assert.ok(dlScreen.includes("[GGUF · raw]"), `Expected [GGUF · raw] in:\n${dlScreen}`)
   assert.ok(dlScreen.includes("org/example-gguf-model"))
 
-  assert.ok(formatHelpText().includes("radtui models"))
-  assert.ok(formatHelpText().includes("radtui tunnel"))
-  assert.ok(formatHelpText().includes("radtui autotune"))
+  assert.ok(formatHelpText().includes("empyrean-tui models"))
+  assert.ok(formatHelpText().includes("empyrean-tui tunnel"))
+  assert.ok(formatHelpText().includes("empyrean-tui autotune"))
   assert.ok(!formatHelpText().includes("Paid-API"))
-  assert.ok(formatGuideText().includes("radtui autotune"))
+  assert.ok(formatGuideText().includes("empyrean-tui autotune"))
   assert.ok(!formatGuideText().includes("Paid-API"))
 })
 
@@ -972,12 +972,12 @@ test("LAN mode is not hijacked by Tailscale HTTPS, recipes parse $CALIB/--set fl
   assert.ok(convScreen.includes("bad-unsupported.gguf"))
 })
 
-test("CLI help & subcommand dispatch support radtui tunnel and radtui fit", async () => {
+test("CLI help & subcommand dispatch support empyrean-tui tunnel and empyrean-tui fit", async () => {
   const help = formatHelpText()
-  assert.ok(help.includes("radtui tunnel status"))
-  assert.ok(help.includes("radtui tunnel serve"))
-  assert.ok(help.includes("radtui tunnel connect"))
-  assert.ok(help.includes("radtui fit"))
+  assert.ok(help.includes("empyrean-tui tunnel status"))
+  assert.ok(help.includes("empyrean-tui tunnel serve"))
+  assert.ok(help.includes("empyrean-tui tunnel connect"))
+  assert.ok(help.includes("empyrean-tui fit"))
   assert.ok(help.includes("--raw"))
   const helpRes = await dispatchCliSubcommand(["--help"], DEFAULT_USER_CONFIG)
   assert.equal(helpRes.handled, true)
@@ -1352,7 +1352,7 @@ function resetStubLog() {
 }
 
 test("activating a model never stops an unidentified server (the fleet-killer regression)", async () => {
-  /* 2026-12-17: a server started outside radtui, probed with a missing/unauthorized key,
+  /* 2026-12-17: a server started outside empyrean-tui, probed with a missing/unauthorized key,
    * yields fleet=null — which the switch logic misread as "single-model server" and STOPPED
    * it on any model click. The guard: no identification (serverTarget/loadedModelId) plus no
    * working API means refuse, never stop. Asserted against the stub control plane: the test
@@ -1391,7 +1391,7 @@ test("activating a model never stops an unidentified server (the fleet-killer re
     `no stop may reach the control plane for an unidentified server, stub log: ${readStubLog()}`,
   )
 
-  /* control case: an identified single-model server (radtui started it — serverTarget set)
+  /* control case: an identified single-model server (empyrean-tui started it — serverTarget set)
    * keeps the switch behavior; the guard must not blanket-disable switching. */
   resetStubLog()
   ctx.telemetry.serverTarget = "someothermodel"

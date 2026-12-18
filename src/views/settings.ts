@@ -49,20 +49,20 @@ function telemetryValue(mode: TelemetryMode): string {
 
 function telemetryDetail(mode: TelemetryMode): string {
   if (mode === "passive") {
-    return "Passive mode never probes Empyrean over HTTP automatically. radtui uses sysfs GPU data, process/PID state, and local logs only. Manual diagnostics still probe when you explicitly run them."
+    return "Passive mode never probes Empyrean over HTTP automatically. empyrean-tui uses sysfs GPU data, process/PID state, and local logs only. Manual diagnostics still probe when you explicitly run them."
   }
   if (mode === "debug") {
     return "Debug mode keeps authenticated API telemetry at a fast 1.2 second cadence and is intended for active troubleshooting. It can expose timing noise and should not be the everyday mode."
   }
-  return "Normal mode uses the radcore watcher with a 5 second authenticated API cadence. If the key is missing or wrong, protected probes back off instead of filling the server log with 401s."
+  return "Normal mode uses the empyrean-mesh watcher with a 5 second authenticated API cadence. If the key is missing or wrong, protected probes back off instead of filling the server log with 401s."
 }
 
 function keySourceLabel(cfg: RadTuiUserConfig): string {
   const resolved = resolveRadianceApiKeyDetail(cfg.apiKey)
-  if (resolved.source === "configured") return "radtui config"
+  if (resolved.source === "configured") return "empyrean-tui config"
   if (resolved.source === "process-env") return "process env"
   if (resolved.source === "fleet-env") return "fleet.env"
-  if (resolved.source === "radtui-env") return "radtui env"
+  if (resolved.source === "radtui-env") return "empyrean-tui env"
   return "missing"
 }
 
@@ -82,7 +82,7 @@ function memoryDetail(tel: TelemetrySnapshot | null): string {
     return "Long-term memory state has not been probed yet. When the fleet reports it, this row shows whether chat is memory-augmented and what the archive holds."
   }
   if (!mem.configured) {
-    return "Radiance serves chat statelessly: nothing is remembered across requests. Long-term memory is enabled by declaring server.memory-url in fleet.yaml (text surgery only) and running scripts/rad-memory serve on this machine. radtui does not edit fleet.yaml for you."
+    return "Empyrean serves chat statelessly: nothing is remembered across requests. Long-term memory is enabled by declaring server.memory-url in fleet.yaml (text surgery only) and running scripts/rad-memory serve on this machine. empyrean-tui does not edit fleet.yaml for you."
   }
   if (!mem.reachable) {
     return `The fleet declares memory at ${mem.url} but the sidecar cannot be reached, so requests are serving WITHOUT memory right now. Start it with scripts/rad-memory serve; serving is never blocked by memory being down.`
@@ -93,7 +93,7 @@ function memoryDetail(tel: TelemetrySnapshot | null): string {
     `${mem.augments} augmentations and ${mem.archives} archived answers since the sidecar started`,
   ]
   const tail = mem.compactorErrors > 0
-    ? ` WARNING: the compactor has failed ${mem.compactorErrors} time(s) — most recently "${mem.compactorErrorLast.slice(0, 140)}". Archiving still works, but conversations are never compressed, so the archive grows unboundedly and retrieval quality decays. The usual cause is upstream auth: the sidecar's fallback key must be a full Bearer header (fixed in current radiance scripts/rad-memory — restart rad-memory.service).`
+    ? ` WARNING: the compactor has failed ${mem.compactorErrors} time(s) — most recently "${mem.compactorErrorLast.slice(0, 140)}". Archiving still works, but conversations are never compressed, so the archive grows unboundedly and retrieval quality decays. The usual cause is upstream auth: the sidecar's fallback key must be a full Bearer header (fixed in current empyrean scripts/rad-memory — restart rad-memory.service).`
     : " Retrieval and forgetting stay deliberate operator acts: scripts/rad-memory ask|forget."
   return parts.join("; ") + "." + tail
 }
@@ -119,7 +119,7 @@ export function buildSettingsRows(cfg: RadTuiUserConfig, st: SettingsState, tel:
       section: "General",
       label: "Agent control socket",
       value: `${cfg.agentAccess} · next launch`,
-      detail: "Controls the local automation socket. full allows agents to act, readonly permits snapshots but denies actions, and off does not open the socket. Changing it is saved now and applies when radtui starts again.",
+      detail: "Controls the local automation socket. full allows agents to act, readonly permits snapshots but denies actions, and off does not open the socket. Changing it is saved now and applies when empyrean-tui starts again.",
     },
     {
       id: "bind-mode",
@@ -161,7 +161,7 @@ export function buildSettingsRows(cfg: RadTuiUserConfig, st: SettingsState, tel:
       section: "Library",
       label: "Auto-convert downloads",
       value: cfg.autoConvertDownloads ? "on" : "off",
-      detail: "When enabled, Hugging Face downloads that are not already Radiance containers are planned into .rad conversion automatically.",
+      detail: "When enabled, Hugging Face downloads that are not already Empyrean containers are planned into .rad conversion automatically.",
     },
     {
       id: "auto-tune",

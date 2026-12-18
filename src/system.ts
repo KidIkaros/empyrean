@@ -67,7 +67,7 @@ export interface KvCapacityAssessment {
 
 /**
  * Assess whether the live KV cache can actually hold what the config promises.
- * Radiance sizes weights first and gives the elastic KV cache whatever VRAM is
+ * Empyrean sizes weights first and gives the elastic KV cache whatever VRAM is
  * left — so a model can load "successfully" yet starve the cache until real
  * (long) prompts hard-fail OOM at request time. This is the check that should
  * have been surfaced: it compares live capacity against configured worst case.
@@ -324,13 +324,13 @@ function isPidAlive(pid: number): boolean {
     return false
   }
   /* a pid file outlives its process and pids get recycled: kill(pid, 0) alone would treat
-   * systemd-journald as the serving fleet. the process must BE radiance — the real binary,
+   * systemd-journald as the serving fleet. the process must BE empyrean — the real binary,
    * not a cmdline substring (the repo path itself contains the word). */
   try {
-    /* a binary rebuilt underneath a running server reads as "radiance (deleted)" — still
-     * radiance; an exact match here once hid a live server and duplicated the port */
+    /* a binary rebuilt underneath a running server reads as "empyrean (deleted)" — still
+     * empyrean; an exact match here once hid a live server and duplicated the port */
     const exe = readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, "")
-    /* "empyrean" alongside "radiance": the fork's rebrand renames the engine binary, and a
+    /* "radiance" alongside "empyrean": the fork's rebrand renames the engine binary, and a
      * server started from a build either side of that rename is equally the serving fleet. */
     const base = basename(exe)
     return base === "radiance" || base === "empyrean"
@@ -484,10 +484,10 @@ export function parseTailscaleServeHttpsUrl(rawJson: string, localPort: number):
   }
 }
 
-export async function probePortlessUrl(name = "radiance"): Promise<string> {
+export async function probePortlessUrl(name = "empyrean"): Promise<string> {
   if (!existsSync(PATHS.portlessBin)) return ""
   try {
-    const safeName = name.trim() || "radiance"
+    const safeName = name.trim() || "empyrean"
     const { stdout } = await execFileAsync(PATHS.portlessBin, ["list"], { timeout: 500 })
     if (!stdout.includes(`${safeName}.localhost`)) return ""
     const { stdout: getOut } = await execFileAsync(
@@ -581,7 +581,7 @@ export async function pollTelemetry(
   fallbackPort: number,
   apiKey = "",
   vallumBin = "vallum-demo",
-  portlessName = "radiance",
+  portlessName = "empyrean",
   opts: TelemetryProbeOptions = {},
 ): Promise<TelemetrySnapshot> {
   const includeApi = opts.includeApi ?? true
@@ -1785,10 +1785,10 @@ export function discoverConvertSources(recipes: RecipeItem[]): ConvertSource[] {
 
       if (quantMethod === "bitsandbytes") {
         compatible = false
-        incompatibleReason = "BitsAndBytes 4-bit HF quant is not supported by Radiance (use unquantised BF16 HF weights or a pre-built .rad)."
+        incompatibleReason = "BitsAndBytes 4-bit HF quant is not supported by Empyrean (use unquantised BF16 HF weights or a pre-built .rad)."
       } else if (!SUPPORTED_HF_ARCHS.has(archId)) {
         compatible = false
-        incompatibleReason = `Architecture '${modelType}' has no Radiance plugin yet.`
+        incompatibleReason = `Architecture '${modelType}' has no Empyrean plugin yet.`
       } else if (archId === "lfm3" && torchDtype === "float16") {
         extraQuantFlags =
           suggestedRecipe && suggestedRecipe !== "(pack-as-is)"
@@ -1858,7 +1858,7 @@ export function discoverConvertSources(recipes: RecipeItem[]): ConvertSource[] {
             (arch === "qwen4exp" && ftype === 15)
 
           const incompatibleReason = hdr
-            ? `Radiance cannot convert ${arch} GGUF${ftype >= 0 ? ` (ftype ${ftype})` : ""} — use HF BF16 weights or a pre-built .rad, or run this GGUF in rxinfer/llama.cpp.`
+            ? `Empyrean cannot convert ${arch} GGUF${ftype >= 0 ? ` (ftype ${ftype})` : ""} — use HF BF16 weights or a pre-built .rad, or run this GGUF in rxinfer/llama.cpp.`
             : "Unreadable or truncated GGUF header (missing general.architecture)."
 
           sources.push({
@@ -1949,7 +1949,7 @@ export function getDisplayHost(mode: BindMode, telemetry: TelemetrySnapshot): st
 
 export function formatShortVallumPin(pin: string): string {
   const t = pin.trim()
-  if (!t) return "(run 'radcore tunnel status' to initialize)"
+  if (!t) return "(run 'empyrean-mesh tunnel status' to initialize)"
   if (t.length <= 44) return t
   const parts = t.split(":")
   const prefix = parts.length >= 3 ? `${parts[0]}:${parts[1]}:${parts[2]!.slice(0, 12)}` : t.slice(0, 22)
@@ -2009,7 +2009,7 @@ export function startRadianceServer(
   child.stdout?.on("data", pump)
   child.stderr?.on("data", pump)
   child.on("error", (err: Error) => {
-    onOutput(`radiance server failed to start: ${err.message}`)
+    onOutput(`empyrean server failed to start: ${err.message}`)
     onDone(1)
   })
   child.on("close", (code) => onDone(code ?? 1))
@@ -2031,7 +2031,7 @@ export function stopRadianceServer(
   child.stdout?.on("data", pump)
   child.stderr?.on("data", pump)
   child.on("error", (err: Error) => {
-    onOutput(`radiance server stop failed: ${err.message}`)
+    onOutput(`empyrean server stop failed: ${err.message}`)
     onDone(1)
   })
   child.on("close", (code) => onDone(code ?? 1))
@@ -2532,7 +2532,7 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
       host = "127.0.0.1"
       isRemoteReachable = false
       bindWarning =
-        "Bound to 127.0.0.1 (localhost only) — expose via LAN (--lan), Tailscale (--tailnet), or 'radtui https enable'."
+        "Bound to 127.0.0.1 (localhost only) — expose via LAN (--lan), Tailscale (--tailnet), or 'empyrean-tui https enable'."
     } else if (tel.serverHost === "127.0.0.1" && httpsTailnetUrl) {
       host = tel.tailscaleDnsName || tel.tailscaleIp || "127.0.0.1"
       isRemoteReachable = true
@@ -2558,7 +2558,7 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
     host = getDisplayHost(cfg.bindMode, tel)
     isRemoteReachable = false
     bindWarning =
-      "Server is stopped — pick a model or run 'radtui start qwen38 --lan'."
+      "Server is stopped — pick a model or run 'empyrean-tui start qwen38 --lan'."
   }
 
   const inferredFromTarget =
@@ -2830,14 +2830,14 @@ export function buildOmhConfigSnippets(
 
   const localYaml = [
     "# Add under custom_providers: in ~/.hermes/profiles/omh-tui/config.yaml",
-    "  - name: Radiance Local (RX 9060 XT)",
+    "  - name: Empyrean Local (RX 9060 XT)",
     `    base_url: ${localBase}`,
     "    key_env: RADIANCE_API_KEY",
     `    model: ${info.modelId}`,
     "",
-    "# Optional: expose live radtui controls via MCP under mcp_servers:",
-    "  radtui:",
-    "    command: radtui",
+    "# Optional: expose live empyrean-tui controls via MCP under mcp_servers:",
+    "  empyrean-tui:",
+    "    command: empyrean-tui",
     "    args:",
     "      - mcp",
   ].join("\n")
@@ -3196,22 +3196,22 @@ async function whichBin(name: string): Promise<boolean> {
 export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnapshot): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = []
 
-  // 1. Radiance binaries & tune cache
+  // 1. Empyrean binaries & tune cache
   const hasRadiances = existsSync(PATHS.radianceBin) && existsSync(PATHS.radConvertBin) && existsSync(PATHS.serveScript)
   const tuneFile = join(PATHS.deployDir, "gfx1200-x1-AMD_Radeon_RX_9060_XT.tune")
   const hasTune = existsSync(tuneFile)
   checks.push({
     id: "radiance-bins",
-    category: "Radiance Engine",
+    category: "Empyrean Engine",
     status: hasRadiances ? (hasTune ? "pass" : "warn") : "fail",
     summary: hasRadiances
-      ? `radiance + rad-convert + rx9060xt-serve.sh present${hasTune ? " (gfx1200 tune cached)" : " (tune file missing)"}`
-      : "Missing Radiance binary or rx9060xt-serve.sh",
+      ? `empyrean + rad-convert + rx9060xt-serve.sh present${hasTune ? " (gfx1200 tune cached)" : " (tune file missing)"}`
+      : "Missing Empyrean binary or rx9060xt-serve.sh",
     fixHint: hasRadiances
       ? hasTune
         ? undefined
         : `Run rad-tune or check ${PATHS.deployDir}`
-      : `Rebuild Radiance at ${PATHS.radianceRoot}`,
+      : `Rebuild Empyrean at ${PATHS.radianceRoot}`,
   })
 
   // 2. Model storage drives + discovery
@@ -3245,7 +3245,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     id: "gpu-vram-ports",
     category: "GPU & Ports",
     status: competing.length > 0 || vramHighIdle ? "warn" : "pass",
-    summary: `RX 9060 XT VRAM ${usedGB}/${totalGB} GB · Port 8098 ${p8098 ? (tel.serverRunning ? "active (Radiance)" : "busy") : "free"}${competing.length ? ` · Other active: ${competing.join(", ")}` : ""}`,
+    summary: `RX 9060 XT VRAM ${usedGB}/${totalGB} GB · Port 8098 ${p8098 ? (tel.serverRunning ? "active (Empyrean)" : "busy") : "free"}${competing.length ? ` · Other active: ${competing.join(", ")}` : ""}`,
     fixHint:
       competing.length > 0
         ? "Stop competing local servers (rxinfer stop / systemctl --user stop llama-router) before starting large 64K models like Qwen 3.8 27B or Qwen 4."
@@ -3288,7 +3288,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
           ? problems.join(" · ")
           : `${health.entryCount} fleet entries, all model files present`,
         fixHint: health.missingIds.length > 0
-          ? "Mount the model drive or fix the paths — radiance --check does NOT verify model files exist, so the server dies cryptically ~30s into startup otherwise."
+          ? "Mount the model drive or fix the paths — empyrean --check does NOT verify model files exist, so the server dies cryptically ~30s into startup otherwise."
           : health.deadPrefixEntries > 0
             ? "Add prefix-cache-mib: <size> next to prefix-cache-save, or drop the dead key (autotune emits this — see Phase 2 fix)."
             : health.hardcodedMounts > 0
@@ -3321,7 +3321,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
         category: "KV Cache Headroom",
         status: "warn",
         summary: "server running but KV capacity stats unavailable — cannot verify backing",
-        fixHint: "Check /stats on the server; older radiance builds may not expose kv_tokens_total.",
+        fixHint: "Check /stats on the server; older empyrean builds may not expose kv_tokens_total.",
       })
     } else {
       checks.push({
@@ -3466,9 +3466,9 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     status: !hasHermes ? "fail" : hasOmh && hasOmhProfile ? (reasoningHighWarn ? "warn" : "pass") : "warn",
     summary: `omh: ${hasOmh ? "installed" : "missing"}, hermes: ${hasHermes ? "installed" : "missing"}, profile omh-tui: ${hasOmhProfile ? "ready" : "missing"}${reasoningHighWarn ? " (default reasoning_effort=high)" : ""}`,
     fixHint: !hasHermes
-      ? "Install hermes CLI before running 'radtui omh'."
+      ? "Install hermes CLI before running 'empyrean-tui omh'."
       : reasoningHighWarn
-        ? "Note: omh-tui defaults to reasoning_effort=high; 'radtui omh' automatically passes '--reasoning medium' when serving Qwen 3.8 27B."
+        ? "Note: omh-tui defaults to reasoning_effort=high; 'empyrean-tui omh' automatically passes '--reasoning medium' when serving Qwen 3.8 27B."
         : undefined,
   })
 
@@ -3481,7 +3481,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     summary: hasPortless
       ? tel.portlessUrl
         ? `portless installed · active route at ${tel.portlessUrl}/v1`
-        : "portless installed · inactive (start with 'radtui proxy start')"
+        : "portless installed · inactive (start with 'empyrean-tui proxy start')"
       : "portless binary not found in node_modules",
     fixHint: hasPortless ? undefined : "Run 'npm install portless' in radiance-tui.",
   })
@@ -3508,7 +3508,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
         : undefined,
   })
 
-  // 9. Vallum PQC (native in radcore via vallum-protocol + vallum-tokio)
+  // 9. Vallum PQC (native in empyrean-mesh via vallum-protocol + vallum-tokio)
   const radcoreBin = findRadcoreBin()
   const vallumReady = Boolean(radcoreBin) || tel.vallumAvailable
   checks.push({
@@ -3516,13 +3516,13 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     category: "Vallum PQC Tunnel",
     status: vallumReady ? "pass" : "warn",
     summary: radcoreBin
-      ? `Native radcore PQC tunnel ready (${tel.tunnelSuite || "0x0007 PostLatticeDecaf448Dual"}, ${tel.tunnelRunning ? `running on ${tel.tunnelListenAddr}` : "standby"}, ${tel.tunnelAuthorizedPeers ?? 0} peer(s))`
+      ? `Native empyrean-mesh PQC tunnel ready (${tel.tunnelSuite || "0x0007 PostLatticeDecaf448Dual"}, ${tel.tunnelRunning ? `running on ${tel.tunnelListenAddr}` : "standby"}, ${tel.tunnelAuthorizedPeers ?? 0} peer(s))`
       : tel.vallumAvailable
         ? "vallum-demo installed and ready"
-        : "radcore binary not found — build radcore for native Vallum 0x0007 tunnel",
+        : "empyrean-mesh binary not found — build empyrean-mesh for native Vallum 0x0007 tunnel",
     fixHint: vallumReady
       ? undefined
-      : `Build radcore: cargo build --release --manifest-path ${PATHS.appRoot}/radcore/Cargo.toml`,
+      : `Build empyrean-mesh: cargo build --release --manifest-path ${PATHS.appRoot}/radcore/Cargo.toml`,
   })
 
   // 9. Native compiler (clang for scriptc)

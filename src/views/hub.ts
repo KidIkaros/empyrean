@@ -491,7 +491,7 @@ export function renderHubView(
       }
       if (rightPlan.rows >= 3 && pre) {
         const pLine = pre.checking
-          ? "Preflight: Running radcore / rad-convert --plan-only..."
+          ? "Preflight: Running empyrean-mesh / rad-convert --plan-only..."
           : pre.ok
             ? `Preflight OK: ${pre.summary}`
             : `Preflight Err: ${pre.error}`

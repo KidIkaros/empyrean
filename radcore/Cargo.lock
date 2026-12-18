@@ -624,6 +624,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "empyrean-mesh"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha3 0.10.9",
+ "socket2 0.5.10",
+ "tokio",
+ "vallum-protocol",
+ "vallum-reach",
+ "vallum-tokio",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1506,24 +1524,6 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
-
-[[package]]
-name = "radcore"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "hex",
- "reqwest",
- "serde",
- "serde_json",
- "sha3 0.10.9",
- "socket2 0.5.10",
- "tokio",
- "vallum-protocol",
- "vallum-reach",
- "vallum-tokio",
-]
 
 [[package]]
 name = "rand"
