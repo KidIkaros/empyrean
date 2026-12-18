@@ -308,6 +308,11 @@ tap convention, and "the draft has no head of its own" (the copy is a conversion
   since/tail params; capture point is log_emit in core/util/rad_util.cpp). The page polls
   incrementally with since — never re-fetch wholesale. The ring is process-local and
   ephemeral; the on-disk log stays the durable record.
+- Access page: GET /admin/access answers bind/port/key posture plus the machine's interface
+  addresses (server::lan_addresses in http.cpp) — the dashboard cannot enumerate interfaces.
+  reach is loopback/interface/network; an interface bind answers on that address ONLY, never
+  loopback. The page is observability by design: rebinding is a server restart, which a page
+  the server serves cannot perform — that control stays with radtui's network tab.
 
 ## Upstream 2.10.x merge notes (2026-12-17)
 
