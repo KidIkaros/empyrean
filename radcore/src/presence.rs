@@ -102,6 +102,11 @@ impl PresenceKeyStore {
     }
 
     fn persist(&self) -> Result<()> {
+        /* first-ever runs have no config dir at all — a missing parent must not
+         * defeat provisioning, because the connect side frames on it unconditionally */
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let raw: HashMap<&String, String> =
             self.keys.iter().map(|(k, v)| (k, hex::encode(v))).collect();
         let text = serde_json::to_string_pretty(&raw)?;
@@ -359,7 +364,7 @@ pub fn resolve_dial_addr(table: &DiscoveryTable, fingerprint: &str, configured: 
         if let Some((addrs, seen)) = t.get(fingerprint) {
             if seen.elapsed() < Duration::from_secs(10) {
                 if let Some(first) = addrs.first() {
-                    eprintln!("presence: dialing {} by discovery (configured {} unreachable or stale)", first, configured);
+                    eprintln!("presence: dialing {} by discovery (configured: {})", first, configured);
                     return first.to_string();
                 }
             }

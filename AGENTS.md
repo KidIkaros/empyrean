@@ -213,6 +213,35 @@
 - Machine A (domain) runs ufw: inbound 9443/tcp must be allowed or cross-machine
   connects die silently while loopback tests pass — a loopback test can never
   prove network reachability.
-- vallum-protocol is a git dependency; the checkout lives under
-  ~/.cargo/git/checkouts/vallum-protocol-*/. VRL1 presence work (ADR-0075)
-  will require either a path override or upstream-first development.
+- vallum-protocol was a git dependency; VRL1 development switched radcore to
+  PATH deps on the local checkout (documented in radcore/Cargo.toml) — revert
+  to git deps before publishing.
+
+## VRL1 LAN presence — LIVE IN PRODUCTION (2026-12-19, ADR-0075 ratified)
+
+- Both mesh members run presence-capable radcore: the workstation emits keyed beacons
+  for skygyard to 239.255.73.17:51822 every 1.5s; skygyard verifies them and dials
+  by discovery — "presence: dialing <addr> by discovery" in its tunnel journal is the
+  healthy state. The tunnel wire contract now includes one 37-byte VPR1 provisioning
+  frame per session before any application byte — a BREAKING change across versions:
+  mixed old/new pairs corrupt or wedge. Never run mixed-version mesh members.
+- Presence keys live in ~/.config/radtui/presence-keys.json (0600), keyed by peer pin
+  fingerprint, first-write-wins. The serve side is the mint of record; re-pairing
+  rotates. Losing the serve-side store is a continuity break by design — surface it,
+  never silently re-mint history.
+- Directional keys: emission/verification are derived per-direction from the root
+  (both pin fingerprints, emitter first). A reflected or looped self-emission verifies
+  as NOTHING — do not re-add source-address filtering; it only kills co-hosted presence.
+- Same-box multicast loopback is broken on this kernel (raw sockets never loop) —
+  /proc/net/igmp shows correct membership, so LAN delivery is fine; only co-hosted
+  same-box verification is impossible here. Test two-machine or use unicast injection
+  with the craft_beacon example.
+- TEST HYGIENE: tunnel tests must isolate XDG_CONFIG_HOME before exercising the serve
+  loop — an unisolated run mints ephemeral presence keys into the operator's REAL
+  store (proven live; regression now pinned). Same class as the fleet-killer rule.
+- skygyard deployment: root ssh works (mo is tailnet-denied); binary-push to
+  /home/ikaaros/.local/bin/radcore (keep the radcore.pre-vrl1 backup pattern), then
+  runuser -l ikaaros -c "XDG_RUNTIME_DIR=/run/user/$(id -u ikaaros) systemctl --user
+  restart radcore-tunnel.service". Same Ubuntu/glibc as the workstation — no cross-build.
+- radcore currently builds with PATH deps on the local vallum-protocol checkout —
+  revert to git deps before publishing (documented in radcore/Cargo.toml).

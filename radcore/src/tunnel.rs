@@ -406,7 +406,14 @@ async fn handle_server_conn(
                 vstream.write_all(&frame).await?;
             }
             Err(e) => {
-                eprintln!("tunnel: presence provisioning unavailable for this session: {e}");
+                /* the provisioning frame is not optional decoration: the connect side
+                 * frames on exactly one frame before any application byte, so a session
+                 * without it wedges the peer against read_exact. closing here fails the
+                 * session loudly at establishment — the correct end of the hierarchy
+                 * next to silent corruption. practically unreachable: the store creates
+                 * its own parents and a writable home is a precondition of everything. */
+                eprintln!("tunnel: presence provisioning failed, closing session rather than wedging the peer: {e}");
+                return Ok(());
             }
         }
     }
@@ -597,7 +604,14 @@ pub async fn run_tunnel_client_loop(
                                         }
                                     }
                                 }
-                                Err(e) => eprintln!("tunnel: provisioning frame rejected: {e}"),
+                                Err(e) => {
+                                    /* the 37 bytes consumed were not a frame — meaning they
+                                     * were application bytes, and the stream is desynchronized
+                                     * beyond recovery. version skew (pre-VRL1 serve) or defect;
+                                     * either way continuing corrupts silently, closing is loud */
+                                    eprintln!("tunnel: provisioning frame rejected ({e}) — closing desynchronized session");
+                                    return;
+                                }
                             },
                             Err(e) => {
                                 eprintln!("tunnel: provisioning read failed: {e}");
@@ -660,6 +674,14 @@ mod tests {
 
     #[tokio::test]
     async fn vallum_pq_loopback_http_tunnel_roundtrip() {
+        /* isolation before anything else: the serve loop provisions presence keys
+         * through config_dir(), and an unisolated test mints ephemeral key material
+         * straight into the operator's real store — proven live, two pollution keys
+         * in production from exactly this path. env mutation is process-global, but
+         * no other test in this binary reads config_dir, so the race is theoretical. */
+        let scratch = std::env::temp_dir().join(format!("radcore-tunnel-test-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &scratch) };
         let suite = Suite::preferred();
         let server_id = Arc::new(
             StaticIdentity::generate_with_signing(&suite, &[0x11u8; 32]).expect("server id"),
