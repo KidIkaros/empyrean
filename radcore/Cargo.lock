@@ -937,7 +937,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2",
+ "socket2 0.6.7",
  "sync_wrapper",
  "tokio",
  "tower-service",
@@ -1449,7 +1449,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2",
+ "socket2 0.6.7",
  "thiserror",
  "tokio",
  "tracing",
@@ -1487,7 +1487,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2",
+ "socket2 0.6.7",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -1518,8 +1518,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha3 0.10.9",
+ "socket2 0.5.10",
  "tokio",
  "vallum-protocol",
+ "vallum-reach",
  "vallum-tokio",
 ]
 
@@ -1970,6 +1972,16 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "socket2"
+version = "0.5.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
@@ -2108,7 +2120,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2",
+ "socket2 0.6.7",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
@@ -2273,8 +2285,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vallum-carrier"
-version = "0.7.0"
-source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#02009589b45a7e3aa67ea02b56a39a2ef629913e"
+version = "0.7.1"
 dependencies = [
  "vallum-core",
  "vallum-crypto",
@@ -2282,21 +2293,18 @@ dependencies = [
 
 [[package]]
 name = "vallum-core"
-version = "0.7.0"
-source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#02009589b45a7e3aa67ea02b56a39a2ef629913e"
+version = "0.7.1"
 dependencies = [
  "vallum-crypto",
 ]
 
 [[package]]
 name = "vallum-crypto"
-version = "0.7.0"
-source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#02009589b45a7e3aa67ea02b56a39a2ef629913e"
+version = "0.7.1"
 
 [[package]]
 name = "vallum-crypto-sdk"
-version = "0.7.0"
-source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#02009589b45a7e3aa67ea02b56a39a2ef629913e"
+version = "0.7.1"
 dependencies = [
  "origin-crypto-sdk",
  "vallum-crypto",
@@ -2304,8 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "vallum-protocol"
-version = "0.7.0"
-source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#02009589b45a7e3aa67ea02b56a39a2ef629913e"
+version = "0.7.1"
 dependencies = [
  "getrandom 0.4.4",
  "vallum-carrier",
@@ -2318,16 +2325,15 @@ dependencies = [
 
 [[package]]
 name = "vallum-reach"
-version = "0.7.0"
-source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#02009589b45a7e3aa67ea02b56a39a2ef629913e"
+version = "0.7.1"
 dependencies = [
+ "blake3",
  "vallum-crypto",
 ]
 
 [[package]]
 name = "vallum-tokio"
-version = "0.7.0"
-source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#02009589b45a7e3aa67ea02b56a39a2ef629913e"
+version = "0.7.1"
 dependencies = [
  "tokio",
  "vallum-protocol",
@@ -2335,8 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "vallum-tunnel"
-version = "0.7.0"
-source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#02009589b45a7e3aa67ea02b56a39a2ef629913e"
+version = "0.7.1"
 dependencies = [
  "ipnet",
  "vallum-core",

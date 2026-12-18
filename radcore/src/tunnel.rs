@@ -302,6 +302,10 @@ pub fn pin_fingerprint(suite: &Suite, peer: &PeerIdentity) -> String {
 
 /// The state directory the fleet's keyring lives in — resolution mirrors keyring.cpp's
 /// exactly, because the provenance file must land where the fleet looks for it.
+fn presence_key_store() -> Result<PathBuf> {
+    Ok(config_dir().join("presence-keys.json"))
+}
+
 fn fleet_state_dir() -> PathBuf {
     if let Ok(p) = env::var("EMPYREAN_STATE_DIR") {
         if !p.is_empty() {
@@ -385,6 +389,27 @@ async fn handle_server_conn(
         .accept(HandshakeConfig::new(suite, &local, &peer))
         .await
         .map_err(|e| anyhow!("vallum accept: {e}"))?;
+    /* ADR-0075 provisioning: exactly one frame inside the tunnel's own integrity
+     * protection, before any application byte. The serve side is the pairwise key's
+     * mint of record — generation is deterministic-per-relationship, never racy;
+     * the frame re-sends every session (37 bytes, nothing) so a connect side that
+     * lost its cache self-heals, and the receiver's first-write-wins makes the
+     * repeat a no-op. */
+    {
+        let fp = pin_fingerprint(&suite, &peer);
+        let key = presence_key_store()
+            .and_then(|path| crate::presence::PresenceKeyStore::load(path))
+            .and_then(|mut store| store.get_or_mint(&fp));
+        match key {
+            Ok(k) => {
+                let frame = crate::presence::encode_provision_frame(&k);
+                vstream.write_all(&frame).await?;
+            }
+            Err(e) => {
+                eprintln!("tunnel: presence provisioning unavailable for this session: {e}");
+            }
+        }
+    }
     let mut upstream = TcpStream::connect(target_addr).await?;
     let _ = upstream.set_nodelay(true);
     /* ADR-0076's prelude: exactly one attestation line into the fresh upstream connection
@@ -456,6 +481,19 @@ pub async fn cmd_tunnel_serve(
     eprintln!("Host public line: {pub_line}");
     let peer_map: PeerMap = Arc::new(RwLock::new(peers));
     tokio::spawn(watch_peers_file(suite, Arc::clone(&peer_map), self_peer));
+    /* ADR-0075: presence emission while serving — keyed beacons for every cached
+     * pairwise key, so pinned peers learn this machine's current endpoint when
+     * DHCP shuffles it. Ingestion runs on the same socket: the mesh is symmetric. */
+    if let Ok(store_path) = presence_key_store() {
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let own_fp = pin_fingerprint(&suite, &local.to_peer());
+        tokio::spawn(crate::presence::run_presence_driver(
+            store_path,
+            crate::presence::new_discovery_table(),
+            port,
+            own_fp,
+        ));
+    }
     run_tunnel_server_loop(
         listener,
         target_addr.to_string(),
@@ -475,6 +513,20 @@ pub async fn run_tunnel_client_loop(
     server_peer: PeerIdentity,
 ) -> Result<()> {
     let remote_addr: Arc<str> = Arc::from(remote_addr);
+    /* ADR-0075 discovery: ingestion runs here — the connect side is exactly where
+     * presence matters most. Dialed addresses resolve through the discovery table
+     * first; the configured endpoint is bootstrap, not requirement. */
+    let discovery = crate::presence::new_discovery_table();
+    if let Ok(store_path) = presence_key_store() {
+        let own_fp = pin_fingerprint(&suite, &local.to_peer());
+        tokio::spawn(crate::presence::run_presence_driver(
+            store_path,
+            Arc::clone(&discovery),
+            0,
+            own_fp,
+        ));
+    }
+    let server_fp = pin_fingerprint(&suite, &server_peer);
     loop {
         tokio::select! {
             _ = signal::ctrl_c() => {
@@ -487,11 +539,14 @@ pub async fn run_tunnel_client_loop(
                 let remote_addr = Arc::clone(&remote_addr);
                 let local = Arc::clone(&local);
                 let server_peer = server_peer.clone();
+                let discovery = Arc::clone(&discovery);
+                let server_fp = server_fp.clone();
                 tokio::spawn(async move {
-                    let remote_tcp = match TcpStream::connect(remote_addr.as_ref()).await {
+                    let dial = crate::presence::resolve_dial_addr(&discovery, &server_fp, &remote_addr);
+                    let remote_tcp = match TcpStream::connect(dial.as_str()).await {
                         Ok(t) => t,
                         Err(e) => {
-                            eprintln!("tunnel: cannot reach server at {remote_addr}: {e}");
+                            eprintln!("tunnel: cannot reach server at {dial}: {e}");
                             return;
                         }
                     };
@@ -510,6 +565,46 @@ pub async fn run_tunnel_client_loop(
                             return;
                         }
                     };
+                    /* ADR-0075 provisioning, receiver side: read exactly one frame
+                     * before splicing. Adoption is first-write-wins — a cached key
+                     * is never overwritten by the wire; a mismatch is continuity
+                     * break evidence and surfaces loudly, never silently resolves. */
+                    {
+                        use tokio::io::AsyncReadExt;
+                        let mut frame = [0u8; crate::presence::PROVISION_FRAME_LEN];
+                        match vstream.read_exact(&mut frame).await {
+                            Ok(_) => match crate::presence::decode_provision_frame(&frame) {
+                                Ok(key) => {
+                                    let fp = pin_fingerprint(&suite, &server_peer);
+                                    if let Ok(path) = presence_key_store() {
+                                        match crate::presence::PresenceKeyStore::load(path) {
+                                            Ok(mut store) => {
+                                                match store.get(&fp) {
+                                                    Some(existing) if *existing != key => {
+                                                        eprintln!(
+                                                            "tunnel: PRESENCE KEY CONTINUITY BREAK — the peer provisioned a different key than the one cached. stale-key compromise or store loss; investigate before trusting presence."
+                                                        );
+                                                    }
+                                                    Some(_) => {}
+                                                    None => match store.adopt_if_absent(&fp, key) {
+                                                        Ok(true) => eprintln!("tunnel: presence key provisioned for peer {}…", &fp[..8]),
+                                                        Ok(false) => {}
+                                                        Err(e) => eprintln!("tunnel: presence key adoption failed: {e}"),
+                                                    },
+                                                }
+                                            }
+                                            Err(e) => eprintln!("tunnel: presence key store unusable: {e}"),
+                                        }
+                                    }
+                                }
+                                Err(e) => eprintln!("tunnel: provisioning frame rejected: {e}"),
+                            },
+                            Err(e) => {
+                                eprintln!("tunnel: provisioning read failed: {e}");
+                                return;
+                            }
+                        }
+                    }
                     let _ = copy_bidirectional(&mut local_tcp, &mut vstream).await;
                 });
             }
@@ -602,6 +697,7 @@ mod tests {
             suite,
             server_id,
             Arc::new(RwLock::new(peers)),
+            false,
         ));
 
         // 3. Vallum PQ local client proxy

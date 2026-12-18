@@ -1,5 +1,6 @@
 mod gpu;
 mod network;
+mod presence;
 mod radiance;
 mod scanner;
 mod tunnel;

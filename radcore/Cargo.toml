@@ -12,6 +12,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha3 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["full"] }
-vallum-protocol = { git = "https://github.com/KidIkaros/vallum-protocol.git", branch = "main" }
-vallum-tokio = { git = "https://github.com/KidIkaros/vallum-protocol.git", branch = "main", features = ["origin-crypto", "hqc", "os-rng"] }
+# local path deps while the vallum-protocol presence work is unpushed; the upstream
+# shape is git = "https://github.com/KidIkaros/vallum-protocol.git", branch = "main" —
+# restore it once the push happens. both repos are the operator's own.
+vallum-protocol = { path = "../../vallum-protocol/crates/vallum-protocol" }
+vallum-tokio = { path = "../../vallum-protocol/crates/vallum-tokio", features = ["origin-crypto", "hqc", "os-rng"] }
+vallum-reach = { path = "../../vallum-protocol/crates/vallum-reach" }
