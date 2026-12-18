@@ -67,6 +67,40 @@
   baseline must never false-positive.
 
 
+## Keyring management surface (the keys subview, added with the engine keyring)
+
+- Explicit keys are minted SERVER-SIDE through `/admin/keys` — the TUI never invents
+  key material locally. The pre-keyring impromptu generation (`rad-` + 8 random bytes
+  written into config) is gone and must never return: 64 bits of client-side entropy
+  in a world of server-side 256-bit digested keys is a red-flag mechanic.
+- `src/fleetkeys.ts` is the client: every call resolves a typed outcome (ok /
+  unavailable / pre-keyring / unauthorized / forbidden / conflict / bad-request)
+  because each failure class means a different operator action. Never collapse them
+  into "error". The stub in test/fleetkeys.test.ts mirrors the engine's invariants —
+  if they drift, the client lies to the operator.
+- Concurrency design in `src/views/keyring.ts`: mutations serialize on `st.busy`, but
+  reads do NOT — the initial list load must never swallow a fast mint (proven by test).
+  The real stale-response guard is `refreshSeq`: only the latest list request may land.
+  `busy` releases before `land()` runs because a mutation's completion chains a refresh.
+- The credential the keys surface presents is `cfg.apiKey || shownOnce plaintext`:
+  after the first mint the gate closes immediately, and without the just-minted
+  plaintext the bootstrap flow would 401-dark its own list.
+- Revoke is a registry `danger` two-step for keys AND clicks, per the destructive-action
+  invariant. The engine's own invariants (never-empty ring, last-operator-never-leaves)
+  refuse server-side with 409 — their message is the remedy and is shown whole.
+
+## Headless-harness async rendering (discovered during keyring-ui tests)
+
+- `settle()` only draws when the loop is dirty; async completions dirty nothing unless
+  hooks.redraw fires. Unhandled keys do NOT dirty either (z-nudges are inert) — only
+  keys that change controlled state do. The correct harness wiring mirrors runCli:
+  pass `redraw: () => appRef?.frame.redraw()` into createRadTuiApp and set appRef after
+  createTestApp — `frame.redraw` IS the loop's invalidation primitive. keyring-ui.test.ts
+  shows the pattern; use it for any test awaiting async state.
+- Registry actions with `keys: []` (dialog-internal invocations) never render in the
+  footer: keys.ts footer() skips them, since keys[0] would be undefined. The footer
+  documents keyboard truth; a keyless action has none.
+
 ## Telemetry auth correctness (added after the 401-spam fix)
 
 - Never pass bearer keys in child-process argv. radcore internally resolves

@@ -204,6 +204,9 @@ export class ActionRegistry<C> {
     for (const a of this.actions) {
       if (!this.scopeMatches(a.scope, scope)) continue
       if (a.when && !a.when(ctx)) continue
+      /* the footer documents keys — a keyless action (dialog-internal invocations)
+       * has no keyboard truth to render, and keys[0] would be undefined downstream */
+      if (a.keys.length === 0) continue
       if (seen.has(a.id)) continue
       seen.add(a.id)
       out.push({ id: a.id, key: a.keys[0]!, label: this.resolve(a.label, ctx), danger: Boolean(a.danger), priority: a.footerPriority ?? 0 })

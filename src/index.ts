@@ -85,7 +85,6 @@ import {
   getVallumCopyCommand,
   launchVallumPairing,
   renderNetworkView,
-  toggleRandomApiKey,
   toggleVallumTunnelServer,
 } from "./views/network.ts"
 import { renderSemanticButton } from "./ui.ts"

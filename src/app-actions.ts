@@ -678,7 +678,11 @@ export function createAppActions(
   const currentScope = (): string => {
     const tab = getActiveWorkspaceTab(ctx.screen)
     if (tab === "hub") return `hub:${ctx.hub.mode}`
-    if (tab === "network") return ctx.network.subview === "vallum" ? "network:vallum" : "network"
+    if (tab === "network") {
+      if (ctx.network.subview === "vallum") return "network:vallum"
+      if (ctx.network.subview === "keys") return "network:keys"
+      return "network"
+    }
     return tab
   }
 
@@ -718,7 +722,8 @@ export function createAppActions(
     }
     if (tab === "network") {
       if (ctx.network.editingField !== "none") { ctx.network.editingField = "none"; return true }
-      if (ctx.network.subview === "vallum") { ctx.network.subview = "access"; return true }
+      if (ctx.network.keyring.mintOpen) { ctx.network.keyring.mintOpen = false; return true }
+      if (ctx.network.subview === "vallum" || ctx.network.subview === "keys") { ctx.network.subview = "access"; return true }
       return false
     }
     if (tab === "settings") {

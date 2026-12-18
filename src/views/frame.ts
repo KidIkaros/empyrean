@@ -185,7 +185,14 @@ export function renderAppFrame(frame: Frame, ctx: RadTuiAppContext, actions: Act
               }
             },
             () => persistConfig(),
-            { onAction: runRegistryAction },
+            {
+              onAction: runRegistryAction,
+              onDialogKey: (key) => {
+                const r = registry.dispatch(key as never, currentScope(), ctx)
+                if (r.confirmPrompt) notify(r.confirmPrompt)
+                return r.handled
+              },
+            },
           )
           break
         case "chat":

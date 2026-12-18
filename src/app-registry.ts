@@ -11,7 +11,8 @@ import { runConvertPreflight, startConversion } from "./views/convert.ts"
 import { loadDynamicFeed, rebuildDownloadPlan } from "./views/download.ts"
 import { cycleCategoryFilter, cycleFitFilter, cycleSortMode, getHubFitRows } from "./views/hub.ts"
 import { refreshLogsState } from "./views/logs.ts"
-import { cycleVallumMode, getVallumCopyCommand, launchVallumPairing, toggleRandomApiKey, toggleVallumTunnelServer } from "./views/network.ts"
+import { cycleVallumMode, getVallumCopyCommand, launchVallumPairing, toggleVallumTunnelServer } from "./views/network.ts"
+import { mintKeyAction, refreshKeys, revokeKeyAction, rotateKeyAction, useKeyAsMine } from "./views/keyring.ts"
 import { type PaletteAction } from "./views/palette.ts"
 import type { RadTuiAppContext } from "./context.ts"
 import type { RadTuiHooks, AppActionsDeps } from "./app-actions.ts"
@@ -120,10 +121,9 @@ export function createAppRegistry(
       run: () => ctx.chat.abortCtrl?.abort() },
 
     /* network: access subview */
-    { id: "net-key", keys: ["k"], scope: "network", label: "API password", run: () => {
-      const newKey = toggleRandomApiKey(ctx.userConfig)
-      persistConfig()
-      notify(newKey ? "Generated API password" : "Cleared API password")
+    { id: "net-key", keys: ["k"], scope: "network", label: "keys", run: () => {
+      ctx.network.subview = "keys"
+      refreshKeys(ctx.network.keyring, ctx.userConfig, () => hooks?.redraw?.())
     } },
     { id: "net-copy", keys: ["y"], scope: "network", label: "copy OMH cmd", run: () => copyRemoteOmh() },
     { id: "net-vallum", keys: ["v"], scope: "network", label: "vallum PQC", run: () => { ctx.network.subview = "vallum" } },
@@ -166,6 +166,50 @@ export function createAppRegistry(
     { id: "vallum-pair", keys: ["r"], scope: "network:vallum", label: "pair device",
       when: () => ctx.network.editingField === "none",
       run: () => launchVallumPairing(ctx.network, ctx.userConfig, ctx.telemetry, () => hooks?.redraw?.()) },
+
+    /* network: keys subview — explicit keys minted server-side; the ring's invariants do the
+     * refusing and their messages surface whole. revoke is the destructive one: two-step. */
+    { id: "keys-back", keys: ["k"], scope: "network:keys", label: "back",
+      when: () => !ctx.network.keyring.mintOpen,
+      run: () => { ctx.network.subview = "access" } },
+    { id: "keys-mint", keys: ["m"], scope: "network:keys", label: "mint key",
+      when: () => !ctx.network.keyring.mintOpen,
+      run: () => {
+        ctx.network.keyring.mintOpen = true
+        ctx.network.keyring.mintScope = ctx.network.keyring.keys.length === 0 ? "operator" : "service"
+      } },
+    { id: "keys-rotate", keys: ["r"], scope: "network:keys", label: "rotate",
+      when: () => !ctx.network.keyring.mintOpen && Boolean(ctx.network.keyring.selectedName),
+      run: () => rotateKeyAction(ctx.network.keyring, ctx.userConfig, () => hooks?.redraw?.()) },
+    { id: "keys-revoke", keys: ["x"], scope: "network:keys", label: "revoke",
+      when: () => !ctx.network.keyring.mintOpen && Boolean(ctx.network.keyring.selectedName),
+      danger: { confirm: "revoke key: press x again to confirm (any other key cancels)" },
+      run: () => revokeKeyAction(ctx.network.keyring, ctx.userConfig, () => hooks?.redraw?.()) },
+    { id: "keys-copy", keys: ["y"], scope: "network:keys", label: "copy key",
+      when: () => Boolean(ctx.network.keyring.shownOnce),
+      run: () => {
+        deps.getFrame()?.copy(ctx.network.keyring.shownOnce!.plaintext)
+        notify("Copied — this plaintext is never retrievable again")
+      } },
+    { id: "keys-use", keys: ["u"], scope: "network:keys", label: "use as my key",
+      when: () => Boolean(ctx.network.keyring.shownOnce),
+      run: () => {
+        useKeyAsMine(ctx.network.keyring, ctx.userConfig, () => persistConfig())
+        notify("This TUI now presents the new key")
+        void triggerTelemetryRefresh()
+      } },
+    /* mint dialog internals — invoked by its buttons and trapped keys, never bound globally */
+    { id: "keyring-toggle-scope", keys: ["ctrl+s"], scope: "network:keys", label: "toggle scope",
+      when: () => ctx.network.keyring.mintOpen,
+      run: () => {
+        ctx.network.keyring.mintScope = ctx.network.keyring.mintScope === "operator" ? "service" : "operator"
+      } },
+    { id: "keyring-mint-go", keys: [], scope: "network:keys", label: "mint",
+      when: () => ctx.network.keyring.mintOpen,
+      run: () => mintKeyAction(ctx.network.keyring, ctx.userConfig, () => hooks?.redraw?.()) },
+    { id: "keyring-mint-cancel", keys: [], scope: "network:keys", label: "cancel",
+      when: () => ctx.network.keyring.mintOpen,
+      run: () => { ctx.network.keyring.mintOpen = false } },
 
     /* hub: mode cycle (all hub modes) */
     { id: "hub-mode", keys: ["m"], scope: ["hub:fit", "hub:convert", "hub:hf"], label: "wizard mode", run: () => {

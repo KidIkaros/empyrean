@@ -1,9 +1,9 @@
 import { type ChildProcess, spawn } from "node:child_process"
-import { randomBytes } from "node:crypto"
 import { createStateStore, type Spec } from "@json-render/core"
 import { Dialog, drawBox, type Frame, Input, Listbox, type Rect, ScrollArea, split, text, truncate } from "tui"
 import { type BindMode, type RadTuiUserConfig, type VallumMode } from "../config.ts"
 import { renderGenUiSpec } from "../genui/renderer.ts"
+import { createInitialKeyringState, renderKeyringView, type KeyringState } from "./keyring.ts"
 import { allowVallumPeerPin, findRadcoreBin, startVallumTunnelServer, stopVallumTunnelDaemon } from "../radcore.ts"
 import {
   buildEndpointInfo,
@@ -17,7 +17,8 @@ import {
 import { renderButtonRowSuffix, renderSemanticButtonRow, shouldActivateListValue } from "../ui.ts"
 
 export interface NetworkState {
-  subview: "access" | "vallum"
+  subview: "access" | "vallum" | "keys"
+  keyring: KeyringState
   selectedChoice: string
   vallumLogs: string[]
   vallumRunning: boolean
@@ -34,6 +35,7 @@ export interface NetworkState {
 export function createInitialNetworkState(bindMode: BindMode): NetworkState {
   return {
     subview: "access",
+    keyring: createInitialKeyringState(),
     selectedChoice: bindMode,
     vallumLogs: [],
     vallumRunning: false,
@@ -92,11 +94,6 @@ export function cycleVallumMode(cfg: RadTuiUserConfig): VallumMode {
   const next = order[(order.indexOf(cfg.vallum.mode) + 1) % order.length]!
   cfg.vallum.mode = next
   return next
-}
-
-export function toggleRandomApiKey(cfg: RadTuiUserConfig): string {
-  cfg.apiKey = cfg.apiKey ? "" : `rad-${randomBytes(8).toString("hex")}`
-  return cfg.apiKey
 }
 
 export function getRemoteCopyCommand(
@@ -238,6 +235,7 @@ export function renderNetworkView(
   onConfigDirty: () => void,
   ui?: {
     onAction?: (id: string) => boolean
+    onDialogKey?: (key: { name: string; ctrl?: boolean }) => boolean
   },
 ): void {
   if (st.subview === "vallum") {
@@ -488,6 +486,11 @@ export function renderNetworkView(
     return
   }
 
+  if (st.subview === "keys") {
+    renderKeyringView(frame, rect, st.keyring, cfg, ui)
+    return
+  }
+
   // Primary "Share & Tunnel" view
   const [listRect, detailsRect] = split(rect, "rows", [7, -1], 1)
   if (!listRect || !detailsRect) return
@@ -514,7 +517,7 @@ export function renderNetworkView(
         { id: "network-test-api", label: "t test API", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("net-test") },
         { id: "network-copy-omh", label: "y copy OMH", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("net-copy") },
         { id: "network-open-vallum", label: "v vallum PQC", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("net-vallum") },
-        { id: "network-api-key", label: cfg.apiKey ? "k clear key" : "k add key", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("net-key") },
+        { id: "network-api-key", label: "k keys", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("net-key") },
       ],
       { compact: true, gap: 1 },
     )
@@ -629,7 +632,7 @@ export function renderNetworkView(
               { key: "Home LAN IP", value: tel.lanIp },
               {
                 key: "API Password",
-                value: cfg.apiKey ? `${cfg.apiKey} ([k] clear)` : "None ([k] add password before starting)",
+                value: cfg.apiKey ? `${cfg.apiKey} ([k] keys)` : "None ([k] keys — mint server-side)",
               },
             ],
           },
@@ -709,10 +712,10 @@ export function renderNetworkView(
             {
               key: "API Password",
               value: cfg.apiKey
-                ? `${cfg.apiKey}  ([k] clear · env RADIANCE_API_KEY)`
+                ? `${cfg.apiKey}  ([k] keys · env RADIANCE_API_KEY)`
                 : isRemoteReachable
-                  ? "NONE — endpoint is OPEN to the network, anyone on it can use this GPU ([k] generate)"
-                  : "None  ([k] generate before sharing)",
+                  ? "NONE — endpoint is OPEN to the network, anyone on it can use this GPU ([k] keys — mint one)"
+                  : "None  ([k] keys — mint before sharing)",
             },
             {
               key: "API Self-Test",
