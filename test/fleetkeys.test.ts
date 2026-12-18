@@ -227,3 +227,137 @@ test("unparseable answers are named rather than throwing", async () => {
     if (outcome.kind === "error") assert.match(outcome.message, /not json/)
   })
 })
+
+/* Mutation-driven hardening (mutator, 2026-12-18): coverage said 96% but 15 mutants
+ * survived — the tests pinned the contract's happy path while the defensive boundaries
+ * (what a broken or hostile answer does to the client) ran unasserted. Every test here
+ * kills a named survivor class: null payloads, half-valid entries, coerced defaults,
+ * empty-string keys, unrevoked success, exact fallback text. */
+
+function serveOnce(status: number, body: string): Promise<{ port: number; close: () => void }> {
+  return new Promise((resolve) => {
+    const server = createServer((_req, res) => {
+      res.writeHead(status, { "content-type": "application/json" })
+      res.end(body)
+    })
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address()
+      resolve({ port: typeof addr === "object" && addr ? addr.port : 0, close: () => server.close() })
+    })
+  })
+}
+
+test('the json literal null is not an object — never a TypeError, always clean rejection', async () => {
+  const { port, close } = await serveOnce(200, "null")
+  try {
+    const listed = await listKeys(port, "k")
+    assert.equal(listed.kind, "error", "null payload must not throw — it is not the contract shape")
+    const minted = await mintKey(port, "k", "x", "service")
+    assert.equal(minted.kind, "error")
+    const revoked = await revokeKey(port, "k", "x")
+    assert.equal(revoked.kind, "error")
+  } finally { close() }
+})
+
+test("a list entry missing only its name is rejected whole — half-valid shapes never parse", async () => {
+  const { port, close } = await serveOnce(200, JSON.stringify({
+    object: "list",
+    data: [{ scope: "operator", created: 1, last_used: 2 }],
+  }))
+  try {
+    const outcome = await listKeys(port, "k")
+    assert.equal(outcome.kind, "error")
+  } finally { close() }
+})
+
+test("a null ENTRY inside the data array is a clean rejection, never a throw", async () => {
+  /* parseKeyInfo's null clause is only reachable through the array itself — a bare null
+   * payload dies earlier at the data-shape check. This is the input that kills the
+   * ||->&& survivor at fleetkeys.ts:103. */
+  const { port, close } = await serveOnce(200, JSON.stringify({ object: "list", data: [null] }))
+  try {
+    const outcome = await listKeys(port, "k")
+    assert.equal(outcome.kind, "error")
+  } finally { close() }
+})
+
+/* The one survivor that can never be killed: fleetkeys.ts:39 `?.` -> `.` is EQUIVALENT —
+ * a null parsed body would throw inside the try, and the catch lands in the same raw-body
+ * fallback the optional chain short-circuits to. Same observable behavior either way;
+ * the chain stays because it says the intent. Documented so the next audit doesn't chase it. */
+
+test("a list entry missing only its scope is rejected whole", async () => {
+  const { port, close } = await serveOnce(200, JSON.stringify({
+    object: "list",
+    data: [{ name: "x", created: 1, last_used: 2 }],
+  }))
+  try {
+    const outcome = await listKeys(port, "k")
+    assert.equal(outcome.kind, "error")
+  } finally { close() }
+})
+
+test("non-number timestamps coerce to exactly 0 — the default is the display's contract", async () => {
+  const { port, close } = await serveOnce(200, JSON.stringify({
+    object: "list",
+    data: [{ name: "x", scope: "operator", created: "yesterday", last_used: null }],
+  }))
+  try {
+    const outcome = await listKeys(port, "k")
+    assert.equal(outcome.kind, "ok")
+    if (outcome.kind !== "ok") return
+    assert.equal(outcome.value[0]!.created, 0)
+    assert.equal(outcome.value[0]!.last_used, 0)
+  } finally { close() }
+})
+
+test("an empty-string key is not a mint — the shown-once box must never present nothing", async () => {
+  const { port, close } = await serveOnce(200, JSON.stringify({
+    name: "x", scope: "operator", created: 1, key: "",
+  }))
+  try {
+    const outcome = await mintKey(port, "k", "x", "operator")
+    assert.equal(outcome.kind, "error")
+  } finally { close() }
+})
+
+test("a delete answer without revoked:true is not a revocation success", async () => {
+  const { port, close } = await serveOnce(200, JSON.stringify({ name: "x", revoked: false }))
+  try {
+    const outcome = await revokeKey(port, "k", "x")
+    assert.equal(outcome.kind, "error")
+  } finally { close() }
+})
+
+test("non-envelope error bodies surface their raw text — first character included", async () => {
+  const raw = "xyzzy: the gate is sideways"
+  const { port, close } = await serveOnce(401, raw)
+  try {
+    const outcome = await listKeys(port, "k")
+    assert.equal(outcome.kind, "unauthorized")
+    if (outcome.kind !== "unauthorized") return
+    assert.equal(outcome.message, raw, "the raw body is the message, whole — slice(0,...) keeps the head")
+  } finally { close() }
+})
+
+test("an error envelope's message wins over the raw body", async () => {
+  const { port, close } = await serveOnce(409, JSON.stringify({
+    error: { message: "create its replacement first", type: "invalid_request_error" },
+  }))
+  try {
+    const outcome = await listKeys(port, "k")
+    assert.equal(outcome.kind, "conflict")
+    if (outcome.kind !== "conflict") return
+    assert.equal(outcome.message, "create its replacement first")
+  } finally { close() }
+})
+
+test("an empty error body falls back to the kind's own words", async () => {
+  const { port, close } = await serveOnce(403, "   ")
+  try {
+    const outcome = await listKeys(port, "k")
+    assert.equal(outcome.kind, "forbidden")
+    if (outcome.kind !== "forbidden") return
+    assert.equal(outcome.message, "operator scope required")
+  } finally { close() }
+})

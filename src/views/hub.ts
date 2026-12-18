@@ -22,7 +22,7 @@ import {
   type UnifiedFitEntry,
 } from "../fit.ts"
 import { type HfSearchHit } from "../hf.ts"
-import { renderButtonRowSuffix, renderSemanticButtonRow, shouldActivateListValue } from "../ui.ts"
+import { cycleInOrder, renderButtonRowSuffix, renderSemanticButtonRow, shouldActivateListValue } from "../ui.ts"
 import {
   type BenchContender,
   type PresetItem,
@@ -73,23 +73,17 @@ export function createInitialHubState(defaultMode: HubMode = "fit"): HubState {
 
 export function cycleFitFilter(st: HubState): FitFilterMode {
   const order: FitFilterMode[] = ["runnable", "perfect", "good+", "all"]
-  const next = order[(order.indexOf(st.fitFilter) + 1) % order.length]!
-  st.fitFilter = next
-  return next
+  return (st.fitFilter = cycleInOrder(order, st.fitFilter))
 }
 
 export function cycleSortMode(st: HubState): FitSortMode {
   const order: FitSortMode[] = ["score", "tps", "mem", "params", "name"]
-  const next = order[(order.indexOf(st.sortMode) + 1) % order.length]!
-  st.sortMode = next
-  return next
+  return (st.sortMode = cycleInOrder(order, st.sortMode))
 }
 
 export function cycleCategoryFilter(st: HubState): FitCategoryFilter {
   const order: FitCategoryFilter[] = ["all", "rad-hf", "local-convert", "installed", "coding", "moe", "multimodal"]
-  const next = order[(order.indexOf(st.categoryFilter) + 1) % order.length]!
-  st.categoryFilter = next
-  return next
+  return (st.categoryFilter = cycleInOrder(order, st.categoryFilter))
 }
 
 export function getHubFitRows(

@@ -7,7 +7,7 @@ import {
   telemetryModeTimings,
 } from "../config.ts"
 import type { TelemetrySnapshot } from "../system.ts"
-import { shouldActivateListValue } from "../ui.ts"
+import { cycleInOrder, shouldActivateListValue } from "../ui.ts"
 
 export interface SettingsState {
   selectedId: string
@@ -33,16 +33,12 @@ export interface SettingRow {
 
 export function cycleTelemetryMode(cfg: RadTuiUserConfig): TelemetryMode {
   const order: TelemetryMode[] = ["passive", "normal", "debug"]
-  const next = order[(order.indexOf(cfg.telemetryMode) + 1) % order.length]!
-  cfg.telemetryMode = next
-  return next
+  return (cfg.telemetryMode = cycleInOrder(order, cfg.telemetryMode))
 }
 
 export function cycleAgentAccess(cfg: RadTuiUserConfig): RadTuiUserConfig["agentAccess"] {
   const order: Array<RadTuiUserConfig["agentAccess"]> = ["full", "readonly", "off"]
-  const next = order[(order.indexOf(cfg.agentAccess) + 1) % order.length]!
-  cfg.agentAccess = next
-  return next
+  return (cfg.agentAccess = cycleInOrder(order, cfg.agentAccess))
 }
 
 function telemetryValue(mode: TelemetryMode): string {

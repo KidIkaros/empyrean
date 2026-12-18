@@ -1,12 +1,6 @@
 {:candidates [
  {:score 1.0
   :language "typescript"
-  :left {:file "src/keys.ts", :start-line 167, :end-line 174}
-  :right {:file "src/keys.ts", :start-line 178, :end-line 185}
-  :left-nodes 94
-  :right-nodes 94}
- {:score 1.0
-  :language "typescript"
   :left {:file "src/views/palette.ts", :start-line 20, :end-line 26}
   :right {:file "src/views/settings.ts", :start-line 18, :end-line 24}
   :left-nodes 26

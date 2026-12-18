@@ -15,6 +15,13 @@ const lastClicks = new WeakMap<object, { key: string; at: number }>()
 
 /** True when a list/table value-change should activate. Keyboard/programmatic activation
  * is immediate; mouse selection requires a quick second press on the same row. */
+/* One cycling primitive for every cycle-through-order control (filter/sort/mode pickers):
+ * the pattern existed in five copies across hub and settings before extraction (dryer,
+ * 2026-12-18). Index wraparound is the whole semantics. */
+export function cycleInOrder<T>(order: readonly T[], current: T): T {
+  return order[(order.indexOf(current) + 1) % order.length]!
+}
+
 export function shouldActivateListValue(scope: object, value: string, details?: ChangeDetails): boolean {
   if (!details || details.source !== "mouse") return true
   const now = Date.now()

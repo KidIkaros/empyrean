@@ -128,6 +128,24 @@
   path duplicated the production port with two live servers. Regression test emulates with a
   renamed deleted copy of /bin/sleep.
 
+## Metrics audit tooling (unclebob/dryer+crapper+mutator, added 2026-12-18)
+
+- Tools live at ~/.cache/vallum-bob-tools/{dryer,crapper,mutator} (KidIkaros pin
+  commits per vallum's metrics.sh — upstream masters are dependency-broken).
+  TypeScript is a first-class language in all three; C++ is unsupported.
+- dryer src test — duplication; crapper --no-coverage src — complexity (exact);
+  the coverage leg needs `npx c8 --reporter=lcov npm test` first, then
+  --use-existing-coverage. WARNING: crapper's per-function coverage join is
+  corrupt for node type-stripped TS (5200% coverage readings) — the c8 table
+  itself is reliable, the CRAP join is not. Trust the complexity leg + c8's own table.
+- mutator: `mutator --use-existing-coverage --test-command "$(pwd)/test/mutation-scope.sh"
+  src/<file>` — the scope script carries the isolation env, never bare npm test
+  against the real fleet. fleetkeys.ts baseline 2026-12-18: 63.4% initial kill,
+  95.1% after hardening, remaining 2 survivors provably equivalent (throw-inside-try
+  falls into the same fallback). .metrics/ and coverage/ are gitignored artifacts.
+- c8 is a devDependency; install with --legacy-peer-deps (pre-existing tui peer
+  conflict, not ours) and --min-release-age 7.
+
 ## Known upstream issues
 
 - tui 0.5 `agentServer.listen()` discards its stop function — the process would hang on

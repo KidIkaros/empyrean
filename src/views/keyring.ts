@@ -165,7 +165,9 @@ export function revokeKeyAction(st: KeyringState, cfg: RadTuiUserConfig, refresh
   })
 }
 
-/* The key the TUI itself presents: written to the user config, persisted by the caller. */
+/* Adopt the shown-once plaintext as the key the TUI itself presents: written into the user
+ * config here and flushed to disk through the caller-supplied persist — the window where the
+ * key exists only in memory stays as short as the operator's patience for it. */
 export function useKeyAsMine(
   st: KeyringState,
   cfg: RadTuiUserConfig,
