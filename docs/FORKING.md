@@ -130,6 +130,14 @@ every commit is independently safe:
 - stage 4 (done): empyrean-memory.service + empyrean-tui.service live and enabled;
   rad-memory/radtui-radiance disabled. The old unit FILES remain on disk inert —
   operator may delete them; left in place because config deletion is their call.
+- stage 5 (done): visual identity — dashboard title/brand, TUI product strings,
+  serve-script messages — plus the versioning decision: system_fingerprint is
+  "empyrean-<upstream-version>" (empyrean-2.10.1 today), owned_by/admin engine
+  identity empyrean. Discriminated throughout: upstream-ecosystem references
+  (HF repo ids, .rad format names, StillDeadcode container notes) keep the
+  radiance spelling because they describe upstream's world truthfully.
+  Dashboard localStorage keys (radiance.theme etc.) deliberately unchanged —
+  invisible user-state continuity beats cosmetic purity.
 - explicitly NOT rebranded: internal C symbol prefixes, abi/ header names, the rad-*
   tool filenames in-tree (upstream merge surface), radiance-rad/ marker dirs on model
   drives (user data layout), upstream attribution (LICENSE/NOTICE stay verbatim).
