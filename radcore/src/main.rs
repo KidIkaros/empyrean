@@ -93,6 +93,9 @@ enum TunnelCommands {
     },
     /// Authorize a remote peer's vallum1:... public identity line
     Allow { public_line: String },
+    /// Print the SHA3-256 pin fingerprint of this host and every authorized peer —
+    /// the values the fleet's /admin/pins registration takes
+    PinFingerprints,
     /// Start Vallum PQC responder proxy (defaults: 0.0.0.0:8498 -> 127.0.0.1:8098)
     Serve {
         #[arg(long, default_value = "0.0.0.0:8498")]
@@ -101,6 +104,10 @@ enum TunnelCommands {
         target: String,
         #[arg(long = "allow-pin")]
         allow_pins: Vec<String>,
+        /// ADR-0076: attest each peer's pin to the target with the VALLUM-ATTEST prelude —
+        /// the target must be a mesh ingress (radiance --mesh-port), never a plain HTTP port
+        #[arg(long)]
+        mesh_attest: bool,
     },
     /// Connect local HTTP endpoint to a remote radcore Vallum PQC tunnel
     Connect {
@@ -331,6 +338,10 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            TunnelCommands::PinFingerprints => {
+                let out = tunnel::cmd_pin_fingerprints()?;
+                print!("{out}");
+            }
             TunnelCommands::Allow { public_line } => {
                 let cnt = tunnel::allow_peer_pin(&public_line)?;
                 println!("Authorized peer pin saved ({cnt} peer(s) total).");
@@ -340,8 +351,9 @@ async fn main() -> Result<()> {
                 listen,
                 target,
                 allow_pins,
+                mesh_attest,
             } => {
-                tunnel::cmd_tunnel_serve(&listen, &target, &allow_pins).await?;
+                tunnel::cmd_tunnel_serve(&listen, &target, &allow_pins, mesh_attest).await?;
             }
             TunnelCommands::Connect {
                 remote_addr,

@@ -10,7 +10,8 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::io::copy_bidirectional;
+use sha3::{Digest, Sha3_256};
+use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal;
 use vallum_protocol::sans_io::core::handshake::{peer_hint, PEER_HINT_SIZE};
@@ -237,6 +238,7 @@ pub async fn run_tunnel_server_loop(
     suite: Suite,
     local: Arc<StaticIdentity>,
     peers: PeerMap,
+    mesh_attest: bool,
 ) -> Result<()> {
     let target_addr: Arc<str> = Arc::from(target_addr);
     loop {
@@ -251,7 +253,7 @@ pub async fn run_tunnel_server_loop(
                 let peers = Arc::clone(&peers);
                 let target_addr = Arc::clone(&target_addr);
                 tokio::spawn(async move {
-                    match handle_server_conn(tcp, suite, local, peers, &target_addr).await {
+                    match handle_server_conn(tcp, suite, local, peers, &target_addr, mesh_attest).await {
                         Ok(()) => eprintln!("tunnel: session closed from {remote}"),
                         Err(e) => eprintln!("tunnel: connection from {remote} failed: {e}"),
                     }
@@ -288,12 +290,78 @@ async fn watch_peers_file(suite: Suite, peers: PeerMap, self_peer: PeerIdentity)
     }
 }
 
+/// The pin fingerprint ADR-0076 attests with: SHA3-256 hex of the peer's canonical
+/// `vallum1:` public line — exactly the pasteable artifact, utf-8 bytes, no trailing
+/// whitespace. One definition, one canonicalization: what this computes is what the
+/// operator registers in the fleet's keyring, and what `tunnel pin-fingerprints` prints.
+pub fn pin_fingerprint(suite: &Suite, peer: &PeerIdentity) -> String {
+    let line = peer.to_public_line(suite.id());
+    let digest = Sha3_256::digest(line.as_bytes());
+    hex_encode(&digest)
+}
+
+/// The state directory the fleet's keyring lives in — resolution mirrors keyring.cpp's
+/// exactly, because the provenance file must land where the fleet looks for it.
+fn fleet_state_dir() -> PathBuf {
+    if let Ok(p) = env::var("EMPYREAN_STATE_DIR") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(p) = env::var("RADIANCE_STATE_DIR") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".cache").join("empyrean")
+}
+
+/// The bridge's half of the provenance channel: generate the 256-bit token once into
+/// <state>/mesh-provenance (0600), read it back on every later call. The fleet refuses
+/// every attestation while this file is absent or mismatched, so a provisioning failure
+/// here fails closed — the mesh simply has no access until the file is right.
+pub fn provision_provenance_token() -> Result<String> {
+    let dir = fleet_state_dir();
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("mesh-provenance");
+    if path.exists() {
+        let raw = fs::read_to_string(&path)?;
+        let token = raw.trim().to_string();
+        if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(token);
+        }
+        return Err(anyhow!(
+            "{} exists but is not a 64-char hex token — investigate rather than overwrite:              a mismatched file is exactly what a failed attestation looks like",
+            path.display()
+        ));
+    }
+    let seed = OsRng::seed().map_err(|e| anyhow!("os rng failed: {e}"))?;
+    let token = hex_encode(&seed);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    match opts.open(&path) {
+        Ok(mut f) => {
+            writeln!(f, "{token}")?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            /* Another bridge process provisioned first — theirs is the token, which is the
+             * correct outcome: one token per box, whoever writes it first. */
+            let raw = fs::read_to_string(&path)?;
+            return Ok(raw.trim().to_string());
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(token)
+}
+
 async fn handle_server_conn(
     tcp: TcpStream,
     suite: Suite,
     local: Arc<StaticIdentity>,
     peers: PeerMap,
     target_addr: &str,
+    mesh_attest: bool,
 ) -> Result<()> {
     let _ = tcp.set_nodelay(true);
     let pending = VallumStream::identify(tcp, &suite, &local)
@@ -319,10 +387,29 @@ async fn handle_server_conn(
         .map_err(|e| anyhow!("vallum accept: {e}"))?;
     let mut upstream = TcpStream::connect(target_addr).await?;
     let _ = upstream.set_nodelay(true);
-    eprintln!(
-        "tunnel: session established for peer hint {}",
-        hex_encode(&hint[..4])
-    );
+    /* ADR-0076's prelude: exactly one attestation line into the fresh upstream connection
+     * BEFORE a single client byte is spliced. The client's stream never occupies the
+     * attestation position, so there is nothing to scrub — the channel is honest by
+     * construction. The fingerprint is public material and may be logged; the token,
+     * never. */
+    if mesh_attest {
+        let token = provision_provenance_token()
+            .map_err(|e| anyhow!("provenance provisioning: {e}"))?;
+        let fp = pin_fingerprint(&suite, &peer);
+        let prelude = format!("VALLUM-ATTEST {fp} {token}\r\n");
+        upstream.write_all(prelude.as_bytes()).await?;
+        eprintln!(
+            "tunnel: session established for peer hint {} — attested as pin {}…{}",
+            hex_encode(&hint[..4]),
+            &fp[..8],
+            &fp[fp.len() - 4..]
+        );
+    } else {
+        eprintln!(
+            "tunnel: session established for peer hint {}",
+            hex_encode(&hint[..4])
+        );
+    }
     let _ = copy_bidirectional(&mut vstream, &mut upstream).await?;
     Ok(())
 }
@@ -331,8 +418,15 @@ pub async fn cmd_tunnel_serve(
     listen_addr: &str,
     target_addr: &str,
     allow_pins: &[String],
+    mesh_attest: bool,
 ) -> Result<()> {
     let (suite, local, pub_line) = load_or_create_identity(&identity_path())?;
+    if mesh_attest {
+        provision_provenance_token().map_err(|e| {
+            anyhow!("mesh attestation needs the provenance file provisioned: {e}")
+        })?;
+        eprintln!("tunnel: ADR-0076 mesh attestation ON — peers attest by pin at the ingress");
+    }
     let mut peers = load_peer_pins(&suite, allow_pins)?;
     // Also authorize own public key so two local/synced instances sharing an identity file can connect if desired.
     let self_peer = local.to_peer();
@@ -368,6 +462,7 @@ pub async fn cmd_tunnel_serve(
         suite,
         Arc::new(local),
         peer_map,
+        mesh_attest,
     )
     .await
 }
@@ -532,4 +627,22 @@ mod tests {
         server_task.abort();
         client_task.abort();
     }
+}
+
+/// The operator's registration aid: every fingerprint the fleet might need to know,
+/// self first — the local identity is a mesh member like any other when it tunnels.
+pub fn cmd_pin_fingerprints() -> Result<String> {
+    let (suite, local, pub_line) = load_or_create_identity(&identity_path())?;
+    let mut out = String::new();
+    let self_fp = pin_fingerprint(&suite, &local.to_peer());
+    out.push_str(&format!("self\t{self_fp}\t{pub_line}\n"));
+    let peers = load_peer_pins(&suite, &[])?;
+    for peer in peers.values() {
+        let fp = pin_fingerprint(&suite, peer);
+        out.push_str(&format!(
+            "peer\t{fp}\t{}\n",
+            peer.to_public_line(suite.id())
+        ));
+    }
+    Ok(out)
 }

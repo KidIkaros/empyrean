@@ -11,6 +11,7 @@ hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha3 = "0.10"
 tokio = { version = "1", features = ["full"] }
 vallum-protocol = { git = "https://github.com/KidIkaros/vallum-protocol.git", branch = "main" }
 vallum-tokio = { git = "https://github.com/KidIkaros/vallum-protocol.git", branch = "main", features = ["origin-crypto", "hqc", "os-rng"] }
