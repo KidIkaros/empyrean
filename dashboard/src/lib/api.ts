@@ -32,6 +32,10 @@ export interface FleetModel {
   host_bytes?: number; host_pinned_bytes?: number; drive_bytes?: number
   park_seconds?: number; restore_seconds?: number; load_seconds?: number; ttl_seconds?: number
   doing?: string; waiting_for?: string; error?: string; warm?: boolean; in_place?: boolean
+  /** Engine-reported load progress, present while the engine is neither serving nor parked:
+   * phase walks preparing -> reading -> starting; the byte counts exist once the read total
+   * is known. This is real measured progress, unlike anything inferable from VRAM. */
+  load_progress?: { phase?: string; read_bytes?: number; total_bytes?: number }
   park?: { ram?: string; restore?: string; vram?: string }
   capabilities?: Record<string, unknown>
   parent?: string; adapter?: boolean
@@ -131,7 +135,10 @@ export class HttpError extends Error {
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) }
   if (apiKey) headers.Authorization = "Bearer " + apiKey
-  const r = await fetch(new URL(path, document.baseURI), { cache: "no-store", ...init, headers })
+  /* The engine mounts its API at the server root (/history, /v1, /admin) whatever path the
+   * page itself was reached through — resolving against document.baseURI 404s every call when
+   * the entry URL carries a trailing slash (/dashboard/ -> /dashboard/history). */
+  const r = await fetch(new URL("/" + path.replace(/^\/+/, ""), location.origin), { cache: "no-store", ...init, headers })
   if (r.status === 401) {
     if (!needKey) { needKey = true; listeners.forEach((f) => f()) }
     throw new HttpError(401, "an API key is required")

@@ -113,7 +113,7 @@ export function Overview() {
                   </a>
                   <div className="mt-0.5 max-w-72 truncate pl-4 text-xs text-muted-foreground">{m.error ?? m.file}</div>
                 </TableCell>
-                <TableCell><StateBadge state={m.state} doing={m.doing} elapsed={m.state === "loading" ? loadElapsed(m.id) : null} /></TableCell>
+                <TableCell><StateBadge state={m.state} doing={m.doing} progress={m.load_progress} elapsed={m.state === "loading" ? loadElapsed(m.id) : null} /></TableCell>
                 {hasGroups && (
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     {(groupsOf.get(m.id)?.length ?? 0) > 0 ? (

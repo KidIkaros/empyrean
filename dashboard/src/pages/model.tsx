@@ -64,7 +64,7 @@ export function ModelPage({ id, tab, model, readonly = false }: { id: string; ta
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <h1 className="text-xl font-semibold tracking-tight">{id}</h1>
-          <StateBadge state={model?.state} doing={model?.doing} elapsed={model?.state === "loading" ? loadElapsed(model.id) : null} />
+          <StateBadge state={model?.state} doing={model?.doing} progress={model?.load_progress} elapsed={model?.state === "loading" ? loadElapsed(model.id) : null} />
           {model && !readonly && <ModelActions model={model} />}
           <span className="text-sm text-muted-foreground">
             {[model?.file, where, model?.state === "resident" && model.vram_bytes_per_card ? fBytes(model.vram_bytes_per_card) + " per accelerator" : null, s?.uptime_s ? "up " + fDur(s.uptime_s) : null].filter(Boolean).join(" · ")}
