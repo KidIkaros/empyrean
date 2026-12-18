@@ -64,6 +64,7 @@ Usage:
   scripts/rx9060xt-serve.sh start <preset|yaml|rad-path> [--host ADDR] [--port N] [--ctx N] [--kv i8|i4r|bf16] [--api-key KEY]
   scripts/rx9060xt-serve.sh check [preset|yaml]
   scripts/rx9060xt-serve.sh reload
+  scripts/rx9060xt-serve.sh dashboard   # open the operator UI, key handed over automatically
   scripts/rx9060xt-serve.sh status
   scripts/rx9060xt-serve.sh logs [-f]
   scripts/rx9060xt-serve.sh stop [--force]
@@ -640,6 +641,34 @@ cmd_reload() {
   fi
 }
 
+# Open the operator dashboard in a browser with the key handed over in the URL fragment.
+# The fragment never reaches the server or the logs (browsers do not send it); the page
+# moves it into localStorage and strips it from history. This is the no-pasting path.
+cmd_dashboard() {
+  local meta="/tmp/rx9060xt-radiance.meta"
+  local host="127.0.0.1" port="8098"
+  if [[ -f "$meta" ]]; then
+    local mh mp
+    mh=$(sed -n 's/^host=//p' "$meta" | head -1)
+    mp=$(sed -n 's/^port=//p' "$meta" | head -1)
+    [[ -n "$mh" ]] && host="$mh"
+    [[ -n "$mp" ]] && port="$mp"
+  fi
+  [[ "$host" == "0.0.0.0" || "$host" == "::" ]] && host="127.0.0.1"
+  local url="http://${host}:${port}/"
+  if [[ -n "${RADIANCE_API_KEY:-}" ]]; then
+    url="${url}#key=${RADIANCE_API_KEY}"
+  else
+    echo "note: no API key in environment — opening without the handoff" >&2
+  fi
+  echo "opening $url"
+  if command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$url" >/dev/null 2>&1 &
+  else
+    echo "xdg-open not found — paste the URL into a browser yourself" >&2
+  fi
+}
+
 cmd="${1:-help}"
 shift || true
 case "$cmd" in
@@ -647,6 +676,7 @@ case "$cmd" in
   list) cmd_list ;;
   check) cmd_check "$@" ;;
   reload) cmd_reload "$@" ;;
+  dashboard) cmd_dashboard "$@" ;;
   start) cmd_start "$@" ;;
   stop) cmd_stop "$@" ;;
   status) cmd_status ;;

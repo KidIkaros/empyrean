@@ -97,6 +97,18 @@ export interface Sessions {
 
 let apiKey: string | null = null
 try { apiKey = localStorage.getItem("radiance.key") } catch { /* storage may be blocked */ }
+/* The launcher handoff: whoever opens the dashboard may carry the key in the URL fragment
+ * (#key=...). The fragment never leaves the browser — it is not sent to the server, not
+ * written to engine logs — and it is stripped from history immediately, so the handoff is
+ * exactly as exposed as the paste-it-yourself flow it replaces. */
+try {
+  const m = location.hash.replace(/^#/, "").match(/(?:^|&)key=([^&]+)/)
+  if (m) {
+    apiKey = decodeURIComponent(m[1])
+    try { localStorage.setItem("radiance.key", apiKey) } catch { /* as above */ }
+    history.replaceState(null, "", location.pathname + location.search)
+  }
+} catch { /* no location in odd embedders */ }
 const listeners = new Set<() => void>()
 let needKey = false
 export const auth = {

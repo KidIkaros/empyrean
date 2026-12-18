@@ -136,7 +136,7 @@ function KeyDialog() {
         <form onSubmit={(e) => { e.preventDefault(); auth.set(value.trim()) }} className="contents">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2"><KeyRound className="size-4" />Enter API key</DialogTitle>
-            <DialogDescription>This server requires an API key. It is saved in this browser only.</DialogDescription>
+            <DialogDescription>This server requires an API key. It is saved in this browser only. On the serving machine it lives in the server&apos;s configuration — the standard fleet deployment keeps it in <code className="text-[11px]">~/.config/empyrean/fleet.env</code> — and the launcher hands it over automatically when the dashboard is opened with <code className="text-[11px]">rx9060xt-serve.sh dashboard</code>.</DialogDescription>
           </DialogHeader>
           <Input type="password" autoFocus value={value} onChange={(e) => setValue(e.target.value)} placeholder="API key" autoComplete="off" />
           <DialogFooter><Button type="submit" disabled={!value.trim()}>Save</Button></DialogFooter>
