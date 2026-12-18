@@ -3,7 +3,7 @@ import type { ReactNode } from "react"
 import { Card, CardContent, CardHeader, CardTitle, CardAction, CardDescription } from "@/components/ui/card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
-import { loadingText, type LoadProgressLike } from "../lib/progress"
+import { loadingFraction, loadingText, type LoadProgressLike } from "../lib/progress"
 
 export function Kpi({ label, value, unit, detail, hint, className }: { label: string; value: ReactNode; unit?: string; detail?: ReactNode; hint?: string; className?: string }) {
   return (
@@ -59,11 +59,14 @@ export function StateDot({ state, busy, className }: { state?: string; busy?: bo
 export function StateBadge({ state, doing, elapsed, progress }: { state?: string; doing?: string; elapsed?: number | null; progress?: LoadProgressLike }) {
   const s = stateOf(state)
   const label = state === "loading" ? loadingText(doing, progress) : state === "waiting" ? s.label : doing || s.label
+  const fill = state === "loading" ? loadingFraction(progress) : null
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium whitespace-nowrap" style={{ borderColor: `color-mix(in oklab, ${s.tone} 35%, transparent)`, background: `color-mix(in oklab, ${s.tone} 10%, transparent)` }}>
-      <span className="size-1.5 rounded-full" style={{ background: s.tone }} />
-      {label}
-      {elapsed != null && elapsed >= 1 ? " " + Math.round(elapsed) + "s" : ""}
+    <span className="relative inline-flex items-center gap-1.5 overflow-hidden rounded-full border px-2 py-0.5 text-xs font-medium whitespace-nowrap" style={{ borderColor: `color-mix(in oklab, ${s.tone} 35%, transparent)`, background: `color-mix(in oklab, ${s.tone} 10%, transparent)` }}>
+      {fill != null && (
+        <span aria-hidden="true" className="absolute inset-y-0 left-0 transition-[width] duration-500" style={{ width: `${100 * fill}%`, background: `color-mix(in oklab, ${s.tone} 22%, transparent)` }} />
+      )}
+      <span className="relative size-1.5 rounded-full" style={{ background: s.tone }} />
+      <span className="relative">{label}{elapsed != null && elapsed >= 1 ? " " + Math.round(elapsed) + "s" : ""}</span>
     </span>
   )
 }

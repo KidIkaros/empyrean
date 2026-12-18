@@ -13,3 +13,10 @@ export function loadingText(doing: string | undefined, lp: LoadProgressLike | un
   }
   return doing || "loading"
 }
+
+/* The fill fraction for the loading bar, or null when there is no honest fill to draw —
+ * preparing/starting have no byte accounting, and a bar that guesses is worse than none. */
+export function loadingFraction(lp: LoadProgressLike | undefined): number | null {
+  if (lp?.phase !== "reading" || lp.read_bytes == null || lp.total_bytes == null || lp.total_bytes <= 0) return null
+  return Math.min(1, lp.read_bytes / lp.total_bytes)
+}
