@@ -1840,6 +1840,12 @@ struct Request {
   std::unordered_map<std::string, std::string> path_params;
   std::function<bool()> is_connection_closed = []() { return true; };
 
+  // Radiance: per-connection state the server's connection_prelude_reader
+  // established before HTTP parsing began (ADR-0076's attestation). Empty on
+  // listeners without a prelude reader — which is exactly what keeps the
+  // operator's port structurally incapable of honoring attestation.
+  std::string conn_state;
+
   // for client
   std::vector<std::string> accept_content_types;
   ResponseHandler response_handler;
@@ -2404,13 +2410,22 @@ public:
 
   std::function<TaskQueue *(void)> new_task_queue;
 
+  // Radiance: invoked once per accepted connection, BEFORE any bytes are read
+  // for HTTP parsing (ADR-0076's prelude channel). The callback may consume
+  // initial bytes itself — exactly, with no over-read, since the stream it
+  // leaves behind is what HTTP parsing then sees. It returns false to have
+  // the connection closed without a response, and otherwise fills `state`,
+  // which every Request of the connection then carries as conn_state.
+  std::function<bool(socket_t, std::string &)> connection_prelude_reader;
+
 protected:
   bool process_request(Stream &strm, const std::string &remote_addr,
                        int remote_port, const std::string &local_addr,
                        int local_port, bool close_connection,
                        bool &connection_closed,
                        const std::function<void(Request &)> &setup_request,
-                       bool *websocket_upgraded = nullptr);
+                       bool *websocket_upgraded = nullptr,
+                       const std::string &conn_state = std::string());
 
   // Runs the per-connection serving loop and stops an exception thrown by a
   // user callback from escaping the worker thread.

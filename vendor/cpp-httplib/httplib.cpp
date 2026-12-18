@@ -10211,7 +10211,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
                         int local_port, bool close_connection,
                         bool &connection_closed,
                         const std::function<void(Request &)> &setup_request,
-                        bool *websocket_upgraded) {
+                        bool *websocket_upgraded, const std::string &conn_state) {
   std::array<char, 2048> buf{};
 
   detail::stream_line_reader line_reader(strm, buf.data(), buf.size());
@@ -10233,6 +10233,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 
   Request req;
   req.start_time_ = std::chrono::steady_clock::now();
+  req.conn_state = conn_state;
   req.remote_addr = remote_addr;
   req.remote_port = remote_port;
   req.local_addr = local_addr;
@@ -10645,6 +10646,17 @@ bool Server::process_and_close_socket(socket_t sock) {
   int local_port = 0;
   detail::get_local_ip_and_port(sock, local_addr, local_port);
 
+  // Radiance: the prelude channel — consumed before the HTTP stream begins,
+  // exactly once per connection. A false return closes without a word: the
+  // prelude position is the one place strictness costs nothing.
+  std::string conn_state;
+  if (connection_prelude_reader &&
+      !connection_prelude_reader(sock, conn_state)) {
+    detail::shutdown_socket(sock);
+    detail::close_socket(sock);
+    return true;
+  }
+
   bool websocket_upgraded = false;
   auto ret = serve_guarded([&]() {
     return detail::process_server_socket(
@@ -10655,7 +10667,7 @@ bool Server::process_and_close_socket(socket_t sock) {
           return process_request(strm, remote_addr, remote_port, local_addr,
                                  local_port, close_connection,
                                  connection_closed, nullptr,
-                                 &websocket_upgraded);
+                                 &websocket_upgraded, conn_state);
         });
   });
 

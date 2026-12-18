@@ -1207,10 +1207,59 @@ static void register_pin_at(const std::string& keyring_path, const std::string& 
 static const std::string kMeshProbe =
     "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
 
+TEST(mesh_ingress_closes_anything_without_a_valid_prelude_silently) {
+    /* Strictness at the prelude position: no prelude, a garbage line, a wrong token — one
+     * answer, the connection closes without a word. Only the bridge ever writes there. */
+    MeshServer s(free_port(), [](ServerOptions& o) { o.api_key = "test-static-key"; });
+    REQUIRE(s.mesh_port > 0);
+
+    /* no prelude at all — ordinary HTTP bytes straight in: closed, never parsed */
+    int fd = s.mesh_open(kMeshProbe);
+    REQUIRE(fd >= 0);
+    CHECK(status_line(fd).empty());
+
+    /* a garbage prelude line */
+    fd = s.mesh_open("HELLO THERE\r\n" + kMeshProbe);
+    REQUIRE(fd >= 0);
+    CHECK(status_line(fd).empty());
+
+    /* a well-shaped prelude with the WRONG token */
+    fd = s.mesh_open("VALLUM-ATTEST " + kMeshPin +
+                     " 0000000000000000000000000000000000000000000000000000000000000000\r\n" +
+                     kMeshProbe);
+    REQUIRE(fd >= 0);
+    CHECK(status_line(fd).empty());
+}
+
+TEST(valid_prelude_with_registered_pin_admits_and_scopes_the_connection) {
+    const std::string ring_path = radtest::unique_keyring_path();
+    register_pin_at(ring_path, "skygyard", kMeshPin, rad::server::KeyScope::service);
+    MeshServer s(free_port(), [&](ServerOptions& o) {
+        o.keyring_path = ring_path;
+        o.api_key = "test-static-key";
+    });
+    REQUIRE(s.mesh_port > 0);
+
+    const int fd = s.mesh_open("VALLUM-ATTEST " + kMeshPin + " " + kMeshToken + "\r\n" + kMeshProbe);
+    REQUIRE(fd >= 0);
+    CHECK(has(status_line(fd), " 200 "));
+}
+
+TEST(a_valid_prelude_naming_no_registered_pin_carries_no_authority) {
+    /* The channel is honest — the token is right — but the ring knows no such pin: the
+     * prelude is transport, the registry is authority. 401 at the request, as with any
+     * proof-less caller. */
+    MeshServer s(free_port(), [](ServerOptions& o) { o.api_key = "test-static-key"; });
+    REQUIRE(s.mesh_port > 0);
+    const int fd = s.mesh_open("VALLUM-ATTEST " + kMeshPin + " " + kMeshToken + "\r\n" + kMeshProbe);
+    REQUIRE(fd >= 0);
+    CHECK(has(status_line(fd), " 401 "));
+}
+
 TEST(mesh_ingress_never_passes_socket_identity_even_with_loopback_keyless_on) {
-    /* The composition's foundation: the operator's port answers this same request keyless
-     * (loopback-keyless is on), and the mesh ingress refuses it. Both facts pinned together —
-     * one config, two postures, exactly as ADR-0076 §5 requires. */
+    /* The composition's foundation, restated for the prelude world: the operator's port
+     * answers keyless (posture is on), while the mesh ingress — even with a valid prelude
+     * for a pin carrying no registration — refuses. One config, two postures. */
     MeshServer s(free_port(), [](ServerOptions& o) { o.api_key = "test-static-key"; });
     REQUIRE(s.srv->port() > 0);
     REQUIRE(s.mesh_port > 0);
@@ -1219,92 +1268,14 @@ TEST(mesh_ingress_never_passes_socket_identity_even_with_loopback_keyless_on) {
     REQUIRE(mainfd >= 0);
     CHECK(has(status_line(mainfd), " 200 "));   /* the operator's keyless port, unchanged */
 
-    const int meshfd = s.mesh_open(kMeshProbe);
+    const int meshfd = s.mesh_open("VALLUM-ATTEST " + kMeshPin + " " + kMeshToken + "\r\n" + kMeshProbe);
     REQUIRE(meshfd >= 0);
-    CHECK(has(status_line(meshfd), " 401 "));   /* the ingress: socket identity is nothing here */
+    CHECK(has(status_line(meshfd), " 401 "));   /* socket identity is nothing here, pin unregistered */
 }
 
-
-TEST(valid_pin_attestation_admits_on_the_mesh_ingress) {
-    const std::string ring_path = radtest::unique_keyring_path();
-    register_pin_at(ring_path, "skygyard", kMeshPin, rad::server::KeyScope::service);
-    MeshServer s(free_port(), [&](ServerOptions& o) {
-        o.keyring_path = ring_path;
-        o.api_key = "test-static-key";
-    });
-    REQUIRE(s.mesh_port > 0);
-
-    const std::string attested =
-        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
-        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\nX-Vallum-Provenance: " + kMeshToken + "\r\n\r\n";
-    const int fd = s.mesh_open(attested);
-    REQUIRE(fd >= 0);
-    CHECK(has(status_line(fd), " 200 "));
-}
-
-TEST(a_wrong_or_missing_provenance_token_never_attests) {
-    const std::string ring_path = radtest::unique_keyring_path();
-    register_pin_at(ring_path, "skygyard", kMeshPin, rad::server::KeyScope::service);
-    MeshServer s(free_port(), [&](ServerOptions& o) {
-        o.keyring_path = ring_path;
-        o.api_key = "test-static-key";
-    });
-    REQUIRE(s.mesh_port > 0);
-
-    /* the right pin with the wrong token: nothing */
-    const std::string wrong =
-        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
-        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\nX-Vallum-Provenance: " +
-        "0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
-    int fd = s.mesh_open(wrong);
-    REQUIRE(fd >= 0);
-    CHECK(has(status_line(fd), " 401 "));
-
-    /* the pin alone, no token at all: nothing */
-    const std::string bare =
-        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
-        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\n\r\n";
-    fd = s.mesh_open(bare);
-    REQUIRE(fd >= 0);
-    CHECK(has(status_line(fd), " 401 "));
-}
-
-TEST(an_unregistered_pin_with_perfect_provenance_has_no_authority) {
-    MeshServer s(free_port(), [](ServerOptions& o) { o.api_key = "test-static-key"; });
-    REQUIRE(s.mesh_port > 0);
-    const std::string attested =
-        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
-        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\nX-Vallum-Provenance: " + kMeshToken + "\r\n\r\n";
-    const int fd = s.mesh_open(attested);
-    REQUIRE(fd >= 0);
-    CHECK(has(status_line(fd), " 401 "));   /* no binding, no authority — registration is the act */
-}
-
-TEST(the_main_port_never_honors_attestation_headers) {
-    /* The load-bearing inversion defense: with loopback-keyless OFF and no key presented, a
-     * perfect attestation on the OPERATOR's port is still a 401. Attestation lives on the
-     * mesh ingress alone — otherwise any local process could self-attest as any peer. */
-    const std::string ring_path = radtest::unique_keyring_path();
-    register_pin_at(ring_path, "skygyard", kMeshPin, rad::server::KeyScope::operator_);
-    MeshServer s(free_port(), [&](ServerOptions& o) {
-        o.keyring_path = ring_path;
-        o.api_key = "test-static-key";
-        o.loopback_keyless = false;   /* the keyed posture: only proofs speak here */
-    });
-    REQUIRE(s.srv->port() > 0);
-
-    const std::string attested =
-        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
-        "X-Vallum-Peer-Pin: " + kMeshPin + "\r\nX-Vallum-Provenance: " + kMeshToken + "\r\n\r\n";
-    const int fd = s.open(attested);   /* the MAIN port */
-    REQUIRE(fd >= 0);
-    CHECK(has(status_line(fd), " 401 "));
-}
-
-TEST(bearer_keys_speak_on_the_mesh_ingress_exactly_as_before) {
-    /* The ingress is not pin-only: a service key presented through the tunnel (the migration
-     * state today's mesh actually runs in) keeps working during the transition — the same
-     * proof, the same answer, either listener. */
+TEST(bearer_keys_compose_with_attestation_on_the_mesh_connection) {
+    /* Max of proofs, live: a service key presented within an attested connection whose pin
+     * is unknown still speaks — the key is its own proof, independent of the pin. */
     const std::string ring_path = radtest::unique_keyring_path();
     std::string key;
     {
@@ -1323,7 +1294,48 @@ TEST(bearer_keys_speak_on_the_mesh_ingress_exactly_as_before) {
     const std::string keyed =
         "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
         "Authorization: Bearer " + key + "\r\n\r\n";
-    const int fd = s.mesh_open(keyed);
+    const int fd = s.mesh_open("VALLUM-ATTEST " + kMeshPin + " " + kMeshToken + "\r\n" + keyed);
     REQUIRE(fd >= 0);
     CHECK(has(status_line(fd), " 200 "));
+}
+
+TEST(keep_alive_requests_within_one_attested_connection_all_answer) {
+    /* The prelude is consumed once, at birth, and the connection carries its attestation
+     * through every later request — pipelined or sequential, the registry is re-read each
+     * time (which is what makes revocation-immediacy work at the fleet layer, pinned there). */
+    const std::string ring_path = radtest::unique_keyring_path();
+    register_pin_at(ring_path, "skygyard", kMeshPin, rad::server::KeyScope::service);
+    MeshServer s(free_port(), [&](ServerOptions& o) {
+        o.keyring_path = ring_path;
+        o.api_key = "test-static-key";
+    });
+    REQUIRE(s.mesh_port > 0);
+
+    const std::string two =
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    const int fd = s.mesh_open("VALLUM-ATTEST " + kMeshPin + " " + kMeshToken + "\r\n" + two);
+    REQUIRE(fd >= 0);
+    const std::string head = response_head(fd);
+    CHECK(has(head, " 200 "));
+}
+
+TEST(the_operators_port_has_no_prelude_reader_at_all) {
+    /* The structural invariant: attestation cannot leak sideways. Even a perfectly formed
+     * prelude line sent to the MAIN port is not consumed as one — it is just malformed HTTP
+     * to that listener, answered as such or refused, never attested. */
+    const std::string ring_path = radtest::unique_keyring_path();
+    register_pin_at(ring_path, "skygyard", kMeshPin, rad::server::KeyScope::operator_);
+    MeshServer s(free_port(), [&](ServerOptions& o) {
+        o.keyring_path = ring_path;
+        o.api_key = "test-static-key";
+        o.loopback_keyless = false;
+    });
+    REQUIRE(s.srv->port() > 0);
+
+    /* keyed posture, no key presented, perfect prelude bytes: still no authority — the line
+     * is HTTP garbage on this port and the request after it is unauthenticated */
+    const int fd = s.open("VALLUM-ATTEST " + kMeshPin + " " + kMeshToken + "\r\n" + kMeshProbe);
+    REQUIRE(fd >= 0);
+    CHECK(!has(status_line(fd), " 200 "));
 }

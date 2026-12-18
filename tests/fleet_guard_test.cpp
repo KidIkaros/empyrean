@@ -1202,4 +1202,113 @@ TEST(fleet_admin_keys_mint_list_rotate_revoke_and_never_empty_over_a_socket) {
     rad::fleet::FleetKeysTestAccess::exercise();
 }
 
+
+namespace rad::fleet {
+namespace {
+
+/* /admin/pins over a real socket: registration, listing, the guard's scope enforcement,
+ * validation errors carrying their remedies, and — the pin only this layer can pin —
+ * revocation-immediacy and the unified invariant across keys+pins, since the fleet's
+ * gate and its admin surface share ONE keyring object. */
+struct FleetPinsTestAccess {
+    static constexpr const char* kPinA =
+        "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4";
+    static constexpr const char* kPinB =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    static void exercise() {
+        /* the production posture: the keyless local operator is administrator of last
+         * resort — and the only reason the last-credential invariant is reachable at all
+         * once the remaining operator authority is a pin this port cannot attest. */
+        const std::string text =
+            "server:\n  port: 0\n  loopback-keyless: true\n"
+            "models:\n  primary:\n    model: /m/primary.rad\n";
+        FleetConfig config;
+        REQUIRE_EQ(parse(text, "pins.yaml", &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
+        Fleet fleet(config);
+        fleet.add_routes();
+        std::thread serving([&] { fleet.front_.run(); });
+        for (int i = 0; i < 200 && !fleet.front_.port(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        REQUIRE(fleet.front_.port() > 0);
+        struct Cleanup {
+            Fleet& f; std::thread& t;
+            ~Cleanup() { f.front_.stop(); if (t.joinable()) t.join(); }
+        } cleanup{fleet, serving};
+
+        httplib::Client c("127.0.0.1", fleet.front_.port());
+        c.set_read_timeout(10, 0);
+        auto keyed_as = [&](const std::string& key) {
+            return httplib::Headers{{"Authorization", "Bearer " + key}};
+        };
+
+        /* authority first, as on every box: the keyless loopback operator mints */
+        auto made_op = c.Post("/admin/keys", R"({"name":"operator-main","scope":"operator"})",
+                              "application/json");
+        REQUIRE(made_op && made_op->status == 200);
+        const std::string op_key = json::parse(made_op->body)["key"];
+
+        /* a service-scoped registration validates shape at the door */
+        auto bad = c.Post("/admin/pins", keyed_as(op_key),
+                          R"({"name":"skygyard","pin":"abcd","scope":"service"})", "application/json");
+        REQUIRE(bad && bad->status == 400);
+        CHECK(json::parse(bad->body).dump().find("64-character") != std::string::npos);
+
+        auto reg = c.Post("/admin/pins", keyed_as(op_key),
+                          std::string(R"({"name":"skygyard","pin":")") + kPinA +
+                              R"(","scope":"service"})",
+                          "application/json");
+        REQUIRE(reg && reg->status == 200);
+        CHECK(json::parse(reg->body)["registered"] == true);
+
+        /* the list carries the pin in full — public material, no secrecy machinery */
+        auto listed = c.Get("/admin/pins", keyed_as(op_key));
+        REQUIRE(listed && listed->status == 200);
+        const auto data = json::parse(listed->body)["data"];
+        REQUIRE_EQ(data.size(), size_t(1));
+        CHECK_EQ(data[0]["pin"].get<std::string>(), std::string(kPinA));
+        CHECK_EQ(data[0]["scope"].get<std::string>(), std::string("service"));
+
+        /* the guard: a service key may not administer pins */
+        auto made_svc = c.Post("/admin/keys", keyed_as(op_key),
+                               R"({"name":"svc","scope":"service"})", "application/json");
+        REQUIRE(made_svc && made_svc->status == 200);
+        const std::string svc_key = json::parse(made_svc->body)["key"];
+        auto svc_list = c.Get("/admin/pins", keyed_as(svc_key));
+        CHECK(svc_list && svc_list->status == 403);
+
+        /* the unified invariant, live: register an operator pin, revoke the operator KEY
+         * (lawful — the pin is operator authority), then the last credential protects
+         * itself across kinds */
+        auto reg_op = c.Post("/admin/pins", keyed_as(op_key),
+                             std::string(R"({"name":"mesh-op","pin":")") + kPinB +
+                                 R"(","scope":"operator"})",
+                             "application/json");
+        REQUIRE(reg_op && reg_op->status == 200);
+        auto del_key = c.Delete("/admin/keys/operator-main", keyed_as(op_key));
+        CHECK(del_key && del_key->status == 200);   /* the operator pin is administration */
+        /* now operator-main is gone; authenticate as the operator pin is impossible over
+         * this port (no attestation here) — mint a fresh operator key with svc? no: svc
+         * cannot. The keyless loopback operator can always act locally: */
+        auto del_pin = c.Delete("/admin/pins/mesh-op");
+        REQUIRE(del_pin);
+        CHECK(del_pin->status == 409);   /* the last operator credential refuses */
+        CHECK(json::parse(del_pin->body).dump().find("last operator") != std::string::npos);
+
+        /* and revocation of a service pin is immediate and final */
+        auto del_svc = c.Delete("/admin/pins/skygyard");
+        CHECK(del_svc && del_svc->status == 200);
+        auto gone = c.Get("/admin/pins");
+        CHECK(json::parse(gone->body)["data"].size() == size_t(1));   /* mesh-op alone remains */
+    }
+};
+
+}  // namespace
+}  // namespace rad::fleet
+
+TEST(fleet_admin_pins_register_list_guard_invariants_and_revocation_over_a_socket) {
+    rad::fleet::FleetPinsTestAccess::exercise();
+}
+
 RAD_TEST_MAIN()

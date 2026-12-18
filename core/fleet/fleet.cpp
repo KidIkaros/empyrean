@@ -409,6 +409,7 @@ private:
     friend struct FleetSwapHoldTestAccess;
     friend struct FleetWaitOrderTestAccess;
     friend struct FleetKeysTestAccess;
+    friend struct FleetPinsTestAccess;
     struct Model;
 
     /* The broker one load hands its engine: the fleet's grant, for that model. */

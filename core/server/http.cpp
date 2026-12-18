@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <poll.h>
 
 #include <algorithm>
 #include <atomic>
@@ -920,21 +921,18 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         return key_scope(hreq).has_value();
     };
 
-    /* ADR-0076's pin attestation. Consulted ONLY for connections that arrived on the mesh
-     * ingress: the dedicated listener is the composition, and the main port must never honor
-     * attestation headers — a local process could otherwise self-attest as any pinned peer.
-     * Even on the ingress the attestation is only as good as its provenance: the token the
-     * bridge alone can present. An unknown pin, a missing header, a wrong token — all one
-     * answer: no proof. */
+    /* ADR-0076's pin attestation. The pin arrives already validated through the prelude
+     * channel — provenance verified at connection birth, before any client byte — and lives
+     * in conn_state. What remains per-request is the registry lookup itself, so revocation
+     * is immediate on the very next request rather than at the connection's end, exactly
+     * like a bearer key's. Consulted only on the mesh ingress; the operator's port has no
+     * prelude reader at all, so conn_state is empty there by construction — attestation
+     * cannot leak sideways across listeners. */
     auto provenance = std::make_shared<ProvenanceFile>(o.provenance_file);
-    auto pin_attestation = [&o, provenance](const httplib::Request& hreq) -> std::optional<KeyScope> {
-        const std::string pin = hreq.get_header_value("X-Vallum-Peer-Pin");
-        const std::string prov = hreq.get_header_value("X-Vallum-Provenance");
-        if (pin.empty() || prov.empty()) return std::nullopt;
+    auto pin_attestation = [&o](const httplib::Request& hreq) -> std::optional<KeyScope> {
+        if (hreq.conn_state.empty()) return std::nullopt;
         if (!o.keyring) return std::nullopt;
-        const std::string token = provenance->token();
-        if (token.empty() || !same_secret(prov, token)) return std::nullopt;
-        const auto info = o.keyring->pin_scope(pin);
+        const auto info = o.keyring->pin_scope(hreq.conn_state);
         if (!info) return std::nullopt;
         return info->scope;
     };
@@ -946,6 +944,53 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         if (b && *b == KeyScope::operator_) return b;
         return a ? a : b;
     };
+
+    /* ADR-0076's prelude channel. Every connection to the mesh ingress begins with exactly
+     * one line — VALLUM-ATTEST <64-hex pin> <token> — written by the tunnel bridge before a
+     * single client byte. The ingress consumes exactly that line, strictly: anything else,
+     * anything malformed, anything short of the token, and the connection closes without a
+     * word — the prelude position is the one place strictness costs nothing, because only
+     * the bridge ever writes there. Nothing else connects here at all: an unattested local
+     * client has the operator's port for everything legitimate. Read byte by byte so not one
+     * byte of the client's own stream is ever consumed — what follows the line is theirs,
+     * untouched. The pin alone lands in the connection state; the token never leaves the
+     * reader. */
+    auto read_prelude = [provenance](socket_t sock, std::string& state) -> bool {
+        state.clear();
+        std::string line;
+        line.reserve(160);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (line.size() < 200) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            const int64_t left_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            pollfd pfd{};
+            pfd.fd = sock;
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, (int)left_ms) <= 0) return false;
+            char c;
+            const ssize_t n = ::recv(sock, &c, 1, 0);
+            if (n <= 0) return false;
+            if (c == '\r') continue;
+            if (c == '\n') break;
+            line.push_back(c);
+        }
+        static const char kMagic[] = "VALLUM-ATTEST ";
+        if (line.compare(0, sizeof(kMagic) - 1, kMagic) != 0) return false;
+        const std::string rest = line.substr(sizeof(kMagic) - 1);
+        const size_t sp = rest.find(' ');
+        if (sp == std::string::npos) return false;
+        const std::string pin = rest.substr(0, sp);
+        const std::string token = rest.substr(sp + 1);
+        if (pin.size() != 64 || token.empty() || token.find(' ') != std::string::npos)
+            return false;
+        const std::string want = provenance->token();
+        if (want.empty() || !same_secret(token, want)) return false;
+        state = pin;
+        return true;
+    };
+    if (o.mesh_port > 0) impl_->mesh_svr.connection_prelude_reader = read_prelude;
 
     /* Whether this deployment has credentials at all. Deliberately either leg: a configured
      * key whose bootstrap import was tombstoned (revoked, deliberately) must fail CLOSED —
@@ -1253,8 +1298,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
              * which reader you ask. Refuse the whole request rather than pick a reader.
              * (Duplicated Content-Length is httplib's own rejection, in read_headers.) The lookup
              * is case-insensitive, so `Authorization` beside `authorization` counts as two. */
-            for (const char* h : {"Host", "Authorization", "X-Api-Key", "Origin",
-                                  "X-Vallum-Peer-Pin", "X-Vallum-Provenance"}) {
+            for (const char* h : {"Host", "Authorization", "X-Api-Key", "Origin"}) {
                 if (q.get_header_value_count(h) > 1) {
                     RAD_INFO("req refused from %s -> 400 invalid_request_error: duplicate %s header",
                              who(q).c_str(), h);
