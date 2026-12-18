@@ -5,102 +5,18 @@
  * is the behavior. Nothing here knows about the registry or the frame assembly — the one
  * frame touch (copying text to the clipboard) reaches the frame through deps.getFrame. */
 import { join } from "node:path"
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs"
-import {
-  type AppOptions,
-  defaultTheme,
-  Dialog,
-  drawHelp,
-  type Frame,
-  type Key,
-  matchesShortcut,
-  runApp,
-  split,
-  Tabs,
-  text,
-  type Theme,
-  truncate,
-} from "tui"
-import { agentServer } from "tui/agent"
-import { dispatchCliSubcommand, formatHelpText } from "./cli.ts"
-import { ActionRegistry } from "./keys.ts"
-import { type BindMode, loadUserConfig, PATHS, type RadTuiUserConfig, saveUserConfig, telemetryModeTimings } from "./config.ts"
-import { type RenderedAction } from "./genui/renderer.ts"
-import { searchHfModels } from "./hf.ts"
-import { findRadcoreBin, runRadcorePreflight, startRadcoreWatch } from "./radcore.ts"
-import {
-  canUseNativeFleetForPreset,
-  discoverConvertSources,
-  discoverPresets,
-  discoverRecipes,
-  getDisplayHost,
-  loadBenchScorecard,
-  manageFleetModel,
-  pollTelemetry,
-  probePortlessUrl,
-  radcorePayloadToTelemetry,
-  resolveBindHost,
-  runRadAutotune,
-  runRadConvertPlanCheck,
-  diagnoseServerStartFailure,
-  startRadianceServer,
-  stopRadianceServer,
-  telemetryAuthBackoffMs,
-  testRadianceApi,
-  verifyFleetHasModel,
-  type TelemetrySnapshot,
-} from "./system.ts"
-import { createInitialChatState, renderChatView } from "./views/chat.ts"
-import {
-  createInitialConvertState,
-  getEffectiveQuantFlags,
-  runConvertPreflight,
-  startConversion,
-  syncSelectedConvertSource,
-} from "./views/convert.ts"
-import {
-  createInitialDownloadState,
-  type DownloadState,
-  inspectSelectedRepo,
-  loadDynamicFeed,
-  rebuildDownloadPlan,
-  startHfDownload,
-} from "./views/download.ts"
-import {
-  createInitialHubState,
-  cycleCategoryFilter,
-  cycleFitFilter,
-  cycleSortMode,
-  getHubFitRows,
-  type HubState,
-  renderHubView,
-} from "./views/hub.ts"
-import { type LogsBenchState, refreshLogsState, renderLogsBenchView } from "./views/logs.ts"
-import { matchFleetEntry, type ModelsState, renderModelsView } from "./views/models.ts"
-import {
-  createInitialNetworkState,
-  cycleVallumMode,
-  getRemoteCopyCommand,
-  getVallumCopyCommand,
-  launchVallumPairing,
-  renderNetworkView,
-  toggleRandomApiKey,
-  toggleVallumTunnelServer,
-} from "./views/network.ts"
-import { renderSemanticButton } from "./ui.ts"
-import {
-  buildSettingsRows,
-  createInitialSettingsState,
-  cycleAgentAccess,
-  cycleTelemetryMode,
-  renderSettingsView,
-} from "./views/settings.ts"
-import {
-  createInitialPaletteState,
-  type PaletteAction,
-  type PaletteState,
-  renderCommandPalette,
-} from "./views/palette.ts"
+import type { Frame } from "tui"
+import type { BindMode } from "./config.ts"
+import { PATHS, saveUserConfig } from "./config.ts"
+import { findRadcoreBin, runRadcorePreflight } from "./radcore.ts"
+import { canUseNativeFleetForPreset, discoverConvertSources, discoverPresets, getDisplayHost, manageFleetModel, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel } from "./system.ts"
+import { getEffectiveQuantFlags } from "./views/convert.ts"
+import { loadDynamicFeed, rebuildDownloadPlan, startHfDownload } from "./views/download.ts"
+import { getHubFitRows } from "./views/hub.ts"
+import { refreshLogsState } from "./views/logs.ts"
+import { matchFleetEntry } from "./views/models.ts"
+import { getRemoteCopyCommand } from "./views/network.ts"
+import { buildSettingsRows, cycleAgentAccess, cycleTelemetryMode } from "./views/settings.ts"
 import type { RadTuiAppContext, WorkspaceTabId } from "./context.ts"
 import { getActiveWorkspaceTab } from "./context.ts"
 

@@ -2,80 +2,20 @@
  * fresh one. Everything behavioral lives in app-actions.ts; everything presentational in
  * index.ts and the views. This module is the shared vocabulary both sides compile against,
  * which is what keeps the dependency direction one-way: context <- actions <- composition. */
-import { type BindMode, loadUserConfig, PATHS, type RadTuiUserConfig, saveUserConfig, telemetryModeTimings } from "./config.ts"
-import { findRadcoreBin, runRadcorePreflight, startRadcoreWatch } from "./radcore.ts"
-import {
-  canUseNativeFleetForPreset,
-  discoverConvertSources,
-  discoverPresets,
-  discoverRecipes,
-  getDisplayHost,
-  loadBenchScorecard,
-  manageFleetModel,
-  pollTelemetry,
-  probePortlessUrl,
-  radcorePayloadToTelemetry,
-  resolveBindHost,
-  runRadAutotune,
-  runRadConvertPlanCheck,
-  diagnoseServerStartFailure,
-  startRadianceServer,
-  stopRadianceServer,
-  telemetryAuthBackoffMs,
-  testRadianceApi,
-  verifyFleetHasModel,
-  type TelemetrySnapshot,
-} from "./system.ts"
-import { createInitialChatState, renderChatView } from "./views/chat.ts"
-import {
-  createInitialConvertState,
-  getEffectiveQuantFlags,
-  runConvertPreflight,
-  startConversion,
-  syncSelectedConvertSource,
-} from "./views/convert.ts"
-import {
-  createInitialDownloadState,
-  type DownloadState,
-  inspectSelectedRepo,
-  loadDynamicFeed,
-  rebuildDownloadPlan,
-  startHfDownload,
-} from "./views/download.ts"
-import {
-  createInitialHubState,
-  cycleCategoryFilter,
-  cycleFitFilter,
-  cycleSortMode,
-  getHubFitRows,
-  type HubState,
-  renderHubView,
-} from "./views/hub.ts"
-import { type LogsBenchState, refreshLogsState, renderLogsBenchView } from "./views/logs.ts"
-import { matchFleetEntry, type ModelsState, renderModelsView } from "./views/models.ts"
-import {
-  createInitialNetworkState,
-  cycleVallumMode,
-  getRemoteCopyCommand,
-  getVallumCopyCommand,
-  launchVallumPairing,
-  renderNetworkView,
-  toggleRandomApiKey,
-  toggleVallumTunnelServer,
-} from "./views/network.ts"
-import {
-  buildSettingsRows,
-  createInitialSettingsState,
-  cycleAgentAccess,
-  cycleTelemetryMode,
-  renderSettingsView,
-} from "./views/settings.ts"
-import {
-  createInitialPaletteState,
-  type PaletteAction,
-  type PaletteState,
-  renderCommandPalette,
-} from "./views/palette.ts"
+import type { RadTuiUserConfig } from "./config.ts"
+import { loadUserConfig } from "./config.ts"
+import { findRadcoreBin } from "./radcore.ts"
+import { discoverConvertSources, discoverPresets, discoverRecipes, loadBenchScorecard, type TelemetrySnapshot } from "./system.ts"
+import { createInitialChatState } from "./views/chat.ts"
+import { createInitialConvertState } from "./views/convert.ts"
+import { createInitialDownloadState, type DownloadState } from "./views/download.ts"
+import { createInitialHubState, type HubState } from "./views/hub.ts"
+import type { LogsBenchState } from "./views/logs.ts"
+import { refreshLogsState } from "./views/logs.ts"
+import { type ModelsState } from "./views/models.ts"
+import { createInitialNetworkState } from "./views/network.ts"
+import { createInitialSettingsState } from "./views/settings.ts"
+import { createInitialPaletteState, type PaletteState } from "./views/palette.ts"
 
 export type WorkspaceTabId = "models" | "network" | "chat" | "hub" | "logs" | "settings"
 export type ScreenId = WorkspaceTabId | "home" | "download" | "convert"

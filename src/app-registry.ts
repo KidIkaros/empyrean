@@ -3,86 +3,16 @@
  * Extracted verbatim from createRadTuiApp; entries keep their exact text because the actions
  * bag is destructured at the top of the factory, so behavior preservation is structural.
  * keys.ts owns the semantics; this module owns the wiring of intent to behavior. */
-import {
-  type AppOptions,
-  defaultTheme,
-  Dialog,
-  drawHelp,
-  type Frame,
-  type Key,
-  matchesShortcut,
-  runApp,
-  split,
-  Tabs,
-  text,
-  type Theme,
-  truncate,
-} from "tui"
+import type { text } from "tui"
 import { ActionRegistry } from "./keys.ts"
 import { type RenderedAction } from "./genui/renderer.ts"
-import {
-  canUseNativeFleetForPreset,
-  discoverConvertSources,
-  discoverPresets,
-  discoverRecipes,
-  getDisplayHost,
-  loadBenchScorecard,
-  manageFleetModel,
-  pollTelemetry,
-  probePortlessUrl,
-  radcorePayloadToTelemetry,
-  resolveBindHost,
-  runRadAutotune,
-  runRadConvertPlanCheck,
-  diagnoseServerStartFailure,
-  startRadianceServer,
-  stopRadianceServer,
-  telemetryAuthBackoffMs,
-  testRadianceApi,
-  verifyFleetHasModel,
-  type TelemetrySnapshot,
-} from "./system.ts"
-import {
-  createInitialConvertState,
-  getEffectiveQuantFlags,
-  runConvertPreflight,
-  startConversion,
-  syncSelectedConvertSource,
-} from "./views/convert.ts"
-import {
-  createInitialDownloadState,
-  type DownloadState,
-  inspectSelectedRepo,
-  loadDynamicFeed,
-  rebuildDownloadPlan,
-  startHfDownload,
-} from "./views/download.ts"
-import {
-  createInitialHubState,
-  cycleCategoryFilter,
-  cycleFitFilter,
-  cycleSortMode,
-  getHubFitRows,
-  type HubState,
-  renderHubView,
-} from "./views/hub.ts"
-import { type LogsBenchState, refreshLogsState, renderLogsBenchView } from "./views/logs.ts"
-import {
-  createInitialNetworkState,
-  cycleVallumMode,
-  getRemoteCopyCommand,
-  getVallumCopyCommand,
-  launchVallumPairing,
-  renderNetworkView,
-  toggleRandomApiKey,
-  toggleVallumTunnelServer,
-} from "./views/network.ts"
-import {
-  createInitialPaletteState,
-  type PaletteAction,
-  type PaletteState,
-  renderCommandPalette,
-} from "./views/palette.ts"
+import { loadBenchScorecard } from "./system.ts"
+import { runConvertPreflight, startConversion } from "./views/convert.ts"
+import { loadDynamicFeed, rebuildDownloadPlan } from "./views/download.ts"
+import { cycleCategoryFilter, cycleFitFilter, cycleSortMode, getHubFitRows } from "./views/hub.ts"
+import { refreshLogsState } from "./views/logs.ts"
+import { cycleVallumMode, getVallumCopyCommand, launchVallumPairing, toggleRandomApiKey, toggleVallumTunnelServer } from "./views/network.ts"
+import { type PaletteAction } from "./views/palette.ts"
 import type { RadTuiAppContext } from "./context.ts"
 import type { RadTuiHooks, AppActionsDeps } from "./app-actions.ts"
 
@@ -103,10 +33,7 @@ export function createAppRegistry(
     startDownloadAndRefresh,
     autotuneModelById,
     unloadResidentFleetModel,
-    launchTargetModel,
-    reloadFleetAndWarm,
     startModelById,
-    rebindRunningServer,
     stopActiveServer,
     persistConfig,
     applyBindModeChoice,
@@ -118,10 +45,7 @@ export function createAppRegistry(
     toggleVisualCards,
     changeTelemetryMode,
     triggerSettingsRow,
-    isTypingInInput,
     runFitPreflight,
-    currentScope,
-    closeInnermost,
   } = actions
 
   /* The unified action registry: one table drives BOTH key dispatch and the footer help.
