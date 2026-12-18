@@ -305,6 +305,10 @@ struct ServerOptions {
     bool gen_lora_merge = false;
 
     std::string api_key;
+    /* The keyring file's path; empty resolves the per-box default under the state dir. One box
+     * shares one ring across serving modes — tests override this so each fixture's server is a
+     * box of its own rather than one more tenant of the shared process-wide file. */
+    std::string keyring_path;
     /* --memory-url: a rad-memory sidecar's loopback base URL. Chat completions are augmented
      * with retrieved memory before parsing and their answers archived back after completion;
      * every failure degrades to serving without memory, never to a refusal. Empty: stateless. */
@@ -384,6 +388,11 @@ public:
     /* The identity the keyless "loopback only" guards accept: loopback socket, no foreign
      * Origin, and a Host that names this box (server::local_operator, http.cpp). */
     bool local_operator(const HttpRequest& req) const;
+    /* Whether the request carries operator authority for the admin surface: an operator-scope
+     * credential in a keyed deployment, or — when the box holds no credentials at all — the
+     * three-leg local operator. A service key authenticates inference and nothing else; this
+     * is the one predicate every admin handler reads, so the scope rule is declared once. */
+    bool operator_admitted(const HttpRequest& req) const;
     void stop();
     /* stop() without the transport: for a server behind a Front (front.h), which owns the socket.
      * Ends video and shape jobs and drains finished generations. */
@@ -685,6 +694,9 @@ private:
     Router         router_;
     Metrics        metrics_;
     HttpTransport  transport_;
+    /* The credential store handed to the transport in run(); kept so operator_admitted can
+     * tell a keyed deployment from an open one. Null until run(). */
+    std::shared_ptr<server::Keyring> keyring_;
 
     // HTTP admission bounds this queue. Only the front waiter tries the GPU adapter slots.
     std::mutex image_adapter_mutex_;

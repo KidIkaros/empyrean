@@ -136,6 +136,11 @@ struct VirtualEntry {
 struct FleetConfig {
     std::string path;               /* the file read, for messages */
 
+    /* The keyring file's path; empty resolves the per-box default under the state dir. Tests
+     * override it so each fleet is a box of its own rather than one more tenant of the shared
+     * process-wide file. */
+    std::string keyring_path;
+
     /* server.log: Info, Debug or Trace. Unset (`log_set` false), the level RADIANCE_LOG chose
      * stands. */
     Log  log = Log::Info;

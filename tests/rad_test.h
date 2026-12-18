@@ -158,6 +158,12 @@ inline std::string make_tmp_dir(const std::string& stem) {
     return path;
 }
 
+/* A keyring path no other fixture in the process shares. The per-box keyring is a deliberate
+ * singleton in production; a test process stands in for many independent boxes, so every server
+ * or fleet it constructs gets a ring of its own — otherwise one case's bootstrap-imported key
+ * silently keys the next case's intentionally keyless deployment. */
+inline std::string unique_keyring_path() { return make_tmp_dir("keyring") + "/keyring.json"; }
+
 struct Options {
     std::vector<std::string> include, exclude;
     std::string suite;
@@ -237,6 +243,12 @@ inline int run_all(int argc, char** argv) {
         const char* slash = std::strrchr(argv[0], '/');
         program() = slash ? slash + 1 : argv[0];
     }
+    /* The keyring resolves its default home from these; left alone, a test that constructs a
+     * serving object would open — and mutate — the operator's real per-box ring. Point the
+     * resolution at the test's own tmpdir instead: nothing a suite does may reach outside it.
+     * tmpdir() makes the directory on first use, which this forces now. */
+    if (!std::getenv("EMPYREAN_STATE_DIR"))
+        ::setenv("EMPYREAN_STATE_DIR", (tmpdir() + "/state").c_str(), 0);
     Options o;
     if (!parse(argc, argv, o)) return 2;
     if (!o.suite.empty()) program() = o.suite;

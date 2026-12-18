@@ -3225,15 +3225,23 @@ TEST(the_models_root_path_follows_the_key) {
     CHECK_EQ(json::parse(f.srv->router().dispatch(local).body)["data"][0]
                  .value("root", std::string()),
              std::string("/models/m.rad"));
-    /* Keyed. The gate ran before the router, so the caller is admitted whoever dialled them;
-     * in-process dispatch stands in for the gate here, and `remote` now reads its path. */
+    /* Keyed: the gate's verdict travels as the scope, so in-process dispatch carries what the
+     * bridge would have set. An operator keyholder reads the path wherever they dialled from;
+     * a service key does not — where the model sits on disk is operator information. */
     Fixture k(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
         o.model_path = "/models/m.rad";
         o.api_key = "k";
     } });
-    CHECK_EQ(json::parse(k.srv->router().dispatch(remote).body)["data"][0]
+    HttpRequest op = remote;
+    op.authenticated = true;
+    op.auth_scope = server::KeyScope::operator_;
+    CHECK_EQ(json::parse(k.srv->router().dispatch(op).body)["data"][0]
                  .value("root", std::string()),
              std::string("/models/m.rad"));
+    HttpRequest svc = remote;
+    svc.authenticated = true;
+    svc.auth_scope = server::KeyScope::service;
+    CHECK(!json::parse(k.srv->router().dispatch(svc).body)["data"][0].contains("root"));
 }
 
 /* The predicate every keyless "loopback only" guard reads -- hoisted so the fleet's front applies
@@ -3721,7 +3729,20 @@ TEST(diagnostics_without_a_key_answers_loopback_only) {
     ServerOptions ok = o;
     ok.api_key = "k";
     Server keyed(d, ok);
-    CHECK_EQ(from(keyed, "192.168.1.20:50122", "api.example.com"), 200);
+    /* The keyed world: in-process dispatch stands in for a request the gate admitted, so it
+     * carries the scope the bridge would have set — operator scope passes wherever it dialled
+     * from, a service key or no key material does not (that is the scope model's point). */
+    HttpRequest op;
+    op.path = "/diagnostics";
+    op.peer = op.raw_peer = "192.168.1.20:50122";
+    op.headers["Host"] = "api.example.com";
+    op.authenticated = true;
+    op.auth_scope = server::KeyScope::operator_;
+    CHECK_EQ(keyed.router().dispatch(op).status, 200);
+    HttpRequest svc = op;
+    svc.auth_scope = server::KeyScope::service;
+    CHECK_EQ(keyed.router().dispatch(svc).status, 403);
+    CHECK_EQ(from(keyed, "192.168.1.20:50122", "api.example.com"), 403);
 }
 
 /* Destroying cache is an operator act: without a key, session release and prefix-cache reset
@@ -3768,8 +3789,36 @@ TEST(state_changing_routes_without_a_key_answer_the_machine_only) {
     ServerOptions ok = o;
     ok.api_key = "k";
     Server keyed(d, ok);
-    CHECK_EQ(del(keyed, "192.168.1.20:50122", "api.example.com"), 501);
-    CHECK_EQ(reset(keyed, "192.168.1.20:50122", "api.example.com"), 501);
+    /* Keyed: the gate's verdict travels as the scope. Operator material passes; a service key
+     * and a keyless remote socket both refuse at the guard now — state-changing routes are
+     * operator territory whatever the caller dialled. */
+    auto delq = [&](server::KeyScope scope) {
+        HttpRequest q;
+        q.method = "DELETE";
+        q.path = "/sessions";
+        q.query["label"] = "conv-1";
+        q.peer = q.raw_peer = "192.168.1.20:50122";
+        q.headers["Host"] = "api.example.com";
+        q.authenticated = true;
+        q.auth_scope = scope;
+        return keyed.router().dispatch(q).status;
+    };
+    auto resetq = [&](server::KeyScope scope) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/reset_prefix_cache";
+        q.peer = q.raw_peer = "192.168.1.20:50122";
+        q.headers["Host"] = "api.example.com";
+        q.authenticated = true;
+        q.auth_scope = scope;
+        return keyed.router().dispatch(q).status;
+    };
+    CHECK_EQ(delq(server::KeyScope::operator_), 501);
+    CHECK_EQ(resetq(server::KeyScope::operator_), 501);
+    CHECK_EQ(delq(server::KeyScope::service), 403);
+    CHECK_EQ(resetq(server::KeyScope::service), 403);
+    CHECK_EQ(del(keyed, "192.168.1.20:50122", "api.example.com"), 403);
+    CHECK_EQ(reset(keyed, "192.168.1.20:50122", "api.example.com"), 403);
 }
 
 TEST(tokenize_takes_a_prompt_or_messages_and_never_both) {

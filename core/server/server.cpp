@@ -118,6 +118,18 @@ Server::Server(const Deps& d, const ServerOptions& o)
     register_routes();
 }
 
+bool Server::operator_admitted(const HttpRequest& req) const {
+    if (req.auth_scope == server::KeyScope::operator_) return true;
+    const bool keyed = !opt_.api_key.empty() || (keyring_ && keyring_->size() > 0);
+    if (keyed)
+        /* The keyed world's gate already ran: scope is its verdict, so a request carrying no
+         * operator scope — a service key, or none — does not pass. The one exception is the
+         * request no socket can produce: in-process dispatch has no peer, and the machine
+         * itself is the operator the scope model exists to admit. */
+        return req.raw_peer.empty();
+    return local_operator(req);
+}
+
 bool Server::local_operator(const HttpRequest& req) const {
     /* The three-leg rule itself lives beside the request it reads (server::local_operator,
      * http.cpp) so the fleet's front applies the very same one. */
@@ -356,6 +368,11 @@ int Server::run() {
     t.max_body_bytes = opt_.max_body_bytes;
     t.max_inflight_body_bytes = opt_.max_inflight_body_bytes;
     t.trusted_proxies = opt_.trusted_proxies;
+    /* The same credential store the fleet uses: one ring per box, shared across serving modes,
+     * so a key minted through the fleet answers here too. The configuration key bootstraps in
+     * as a revocable operator key; management itself is the fleet's /admin/keys surface. */
+    t.keyring = server::keyring_open(opt_.api_key, opt_.keyring_path);
+    keyring_ = t.keyring;
     return transport_.serve(router_, t);
 }
 
@@ -3026,7 +3043,7 @@ HttpResponse Server::handle_models(const HttpRequest& req) {
      * filesystem, and /v1/models is the first route a keyless scanner reaches. Keyless, it
      * belongs to the operator alone, the rule /diagnostics and the LoRA admin follow; with a
      * key, everyone who can pay the key already owns this model's card. */
-    if (!opt_.api_key.empty() || local_operator(req)) c.root = opt_.model_path;
+    if (operator_admitted(req)) c.root = opt_.model_path;
     /* No capabilities member to strip here: capabilities() carries no expert_stats. The engine
      * reports that path in its own info blob, and the splice at /server_info screens it for
      * keyless strangers (admin.cpp, handle_server_info) -- the live guard, this is the map. */
@@ -3059,7 +3076,7 @@ HttpResponse Server::handle_validate_loras(const HttpRequest& req) {
         error.type = type;
         return error_response(error, req.peer);
     };
-    if (opt_.api_key.empty() && !local_operator(req))
+    if (!operator_admitted(req))
         return fail("loras", "adapter validation requires operator access", 403, "permission_error");
 
     bool over = false, deep = false;
@@ -3122,7 +3139,7 @@ HttpResponse Server::handle_lora_admin(const HttpRequest& req, bool load) {
     if (!opt_.lora_load || !opt_.lora_unload)
         return fail(404, "not_found_error", "this server was started without runtime LoRA (--lora or "
                                             "--max-loras)");
-    if (opt_.api_key.empty() && !local_operator(req))
+    if (!operator_admitted(req))
         /* A cross-origin browser counts as neither loopback nor local: the victim's own browser
          * is loopback to this port, and that is exactly how a hostile page would reach here —
          * under DNS rebinding it even arrives with a matching Host unless the Host names the

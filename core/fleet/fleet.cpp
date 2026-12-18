@@ -81,7 +81,8 @@ void on_hup(int) { g_hup.store(true, std::memory_order_relaxed); }
  * each model's options), so the first model's are the process's. Worker threads cover every
  * model's admission ceiling, as one server's cover its own, plus the requests that wait for a
  * model to load. */
-server::TransportOptions transport_options(const FleetConfig& fc) {
+server::TransportOptions transport_options(const FleetConfig& fc,
+                                           const std::shared_ptr<server::Keyring>& keyring) {
     const Config& c = fc.models.front().cfg;
     server::TransportOptions t;
     t.host = c.host;
@@ -97,6 +98,7 @@ server::TransportOptions transport_options(const FleetConfig& fc) {
     t.keep_alive_timeout_s = c.http_keep_alive_timeout_s;
     t.max_body_bytes = (size_t)c.http_max_body_mib << 20;
     t.trusted_proxies = c.trusted_proxies;
+    t.keyring = keyring;
     const int64_t spare = 64;
     int64_t depth = 0;
     for (const ModelEntry& m : fc.models)
@@ -397,6 +399,7 @@ private:
     friend struct FleetReloadTestAccess;
     friend struct FleetSwapHoldTestAccess;
     friend struct FleetWaitOrderTestAccess;
+    friend struct FleetKeysTestAccess;
     struct Model;
 
     /* The broker one load hands its engine: the fleet's grant, for that model. */
@@ -765,6 +768,10 @@ private:
     /* The dashboard's hour of history (server/history.h), sampled by history_loop(). */
     server::History   history_;
     const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
+    /* The credential store the gate authenticates against and the admin key routes manage.
+     * Constructed ahead of front_ so transport_options can hand the same instance to the
+     * transport — one ring per process, never two diverging copies of one file. */
+    std::shared_ptr<server::Keyring> keyring_;
     server::Front     front_;
     std::vector<int>  cards_;                /* all usable cards in the fleet (incl. iGPU for pinning) */
     std::vector<int>  auto_cards_;           /* default pool for unpinned models (discrete-only when any dGPU exists) */
@@ -815,7 +822,8 @@ Fleet::Fleet(FleetConfig fc)
       caps_cache_(fc_.capabilities_cache),
       card_headroom_mib_(fc_.card_headroom_mib),
       host_floor_(fc_.host_floor_mib * kMiB),
-      front_(transport_options(fc_), fc_.keepalive_ms) {
+      keyring_(server::keyring_open(fc_.models.front().cfg.api_key, fc_.keyring_path)),
+      front_(transport_options(fc_, keyring_), fc_.keepalive_ms) {
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
@@ -4333,9 +4341,13 @@ static const char* access_reach(const std::string& host) {
 }
 
 bool Fleet::operator_ok(const server::HttpRequest& q) const {
-    return op_.api_key.empty()
-        ? server::local_operator(q, op_.host, op_.allow_hosts, op_.keyless_remote_access)
-        : (q.authenticated || q.raw_peer.empty());
+    /* The keyed world: only an operator-scope credential (or the in-process dispatch, which
+     * the socket never produces) answers admin routes. A service key authenticates inference
+     * and nothing else — that is the scope model's entire point. */
+    const bool keyed = !op_.api_key.empty() || (keyring_ && keyring_->size() > 0);
+    if (keyed)
+        return q.auth_scope == server::KeyScope::operator_ || q.raw_peer.empty();
+    return server::local_operator(q, op_.host, op_.allow_hosts, op_.keyless_remote_access);
 }
 
 void Fleet::add_routes() {
@@ -4431,6 +4443,76 @@ void Fleet::add_routes() {
             return { false, "still running" };
         return { true, fu.get() };
     };
+    /* The keyring's management surface (docs/GUIDE.md): the credentials every other admin
+     * route is guarded by are themselves created, listed, rotated and revoked here — operator
+     * scope only, by the same guard. The plaintext of a key appears exactly once in its
+     * create/rotate response; at rest the ring holds domain-separated SHA3-256 digests, so a
+     * list answer carries metadata only. Errors are plain invalid_request_error json, the
+     * fleet's own shape. */
+    front_.route("GET", "/admin/keys", [this, guard, ok](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        json arr = json::array();
+        for (const server::KeyInfo& k : keyring_->list())
+            arr.push_back({
+                { "name", k.name },
+                { "scope", server::key_scope_name(k.scope) },
+                { "created", k.created_unix },
+                { "last_used", k.last_used_unix },
+            });
+        json body = { { "object", "list" }, { "data", arr } };
+        return ok(body);
+    });
+    front_.route("POST", "/admin/keys", [this, guard, ok, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const json body = json::parse(q.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return bad(q, 400, "expected a json object {\"name\": ..., \"scope\": ...}");
+        const std::string name = body.contains("name") && body["name"].is_string()
+                                     ? body["name"].get<std::string>() : "";
+        const std::string scope_text = body.contains("scope") && body["scope"].is_string()
+                                           ? body["scope"].get<std::string>() : "operator";
+        server::KeyScope scope;
+        if (!server::key_scope_parse(scope_text, scope))
+            return bad(q, 400, "scope is 'operator' or 'service'");
+        std::string err;
+        const auto made = keyring_->create(name, scope, &err);
+        if (!made) return bad(q, 400, err);
+        json out = {
+            { "name", made->info.name },
+            { "scope", server::key_scope_name(made->info.scope) },
+            { "created", made->info.created_unix },
+            { "key", made->plaintext },
+        };
+        RAD_INFO("keyring: key '%s' created (%s scope)", made->info.name.c_str(),
+                 server::key_scope_name(made->info.scope));
+        return ok(out);
+    });
+    front_.route("POST", "/admin/keys/:name/rotate", [this, guard, ok, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        std::string err;
+        const auto made = keyring_->rotate(q.param("name"), &err);
+        if (!made) return bad(q, 404, err);
+        json out = {
+            { "name", made->info.name },
+            { "scope", server::key_scope_name(made->info.scope) },
+            { "created", made->info.created_unix },
+            { "key", made->plaintext },
+        };
+        RAD_INFO("keyring: key '%s' rotated — the previous material is dead", made->info.name.c_str());
+        return ok(out);
+    });
+    front_.route("DELETE", "/admin/keys/:name", [this, guard, ok, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const std::string name = q.param("name");
+        std::string err;
+        if (!keyring_->revoke(name, &err))
+            return bad(q, err.empty() ? 404 : 409,
+                       err.empty() ? "no key named '" + name + "', or the revocation could not persist"
+                                   : err);
+        RAD_INFO("keyring: key '%s' revoked", name.c_str());
+        json out = { { "name", name }, { "revoked", true } };
+        return ok(out);
+    });
     front_.route("GET", "/admin/memory", [this, guard](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
         const std::string& mu = fc_.models.front().cfg.memory_url;

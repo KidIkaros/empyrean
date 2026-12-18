@@ -36,6 +36,7 @@ struct FleetConfigCheckTestAccess {
         std::ofstream(path) << original;
         FleetConfig config;
         REQUIRE_EQ(parse(original, path, &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
         auto on_disk = [&] { std::stringstream s; s << std::ifstream(path).rdbuf(); return s.str(); };
         auto unchanged = [&] {
@@ -108,6 +109,7 @@ struct FleetResolveTestAccess {
             "    aliases: [\"small\"]\n";
         FleetConfig config;
         REQUIRE_EQ(parse(text, "resolve.yaml", &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
 
         CHECK(fleet.resolve("primary") == fleet.find("primary"));
@@ -126,6 +128,7 @@ struct FleetHostFloorTestAccess {
         const std::string text = "memory:\n  host-floor-mib: 4096\nmodels:\n  primary:\n    model: /m/primary.rad\n";
         FleetConfig config;
         REQUIRE_EQ(parse(text, "floor.yaml", &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
         auto* model = fleet.find("primary");
         REQUIRE(model != nullptr);
@@ -144,6 +147,7 @@ struct FleetHostFloorTestAccess {
 
         FleetConfig stock;
         REQUIRE_EQ(parse("models:\n  primary:\n    model: /m/primary.rad\n", "floor.yaml", &stock), RAD_OK);
+        stock.keyring_path = radtest::unique_keyring_path();
         Fleet unchanged(stock);
         CHECK_EQ(unchanged.host_floor_, (int64_t)8 << 30);
 
@@ -152,6 +156,7 @@ struct FleetHostFloorTestAccess {
         REQUIRE_EQ(parse("memory:\n  host-mib: 1048576\n  host-floor-mib: " +
                          std::to_string(kMaxHostFloorMib) + "\nmodels:\n  primary:\n    model: /m/primary.rad\n",
                          "floor.yaml", &huge), RAD_OK);
+                         huge.keyring_path = radtest::unique_keyring_path();
         Fleet none(huge);
         CHECK_EQ(none.host_room(), 0);
     }
@@ -166,6 +171,7 @@ struct FleetHostFillTestAccess {
         FleetConfig config;
         REQUIRE_EQ(parse("models:\n  primary:\n    model: /m/primary.rad\n  secondary:\n    model: /m/secondary.rad\n",
                          "fill-guard.yaml", &config), RAD_OK);
+                         config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
         for (const auto& entry : config.models)
             fleet.front_.add(entry.name, {}, 1000, false);
@@ -315,6 +321,7 @@ struct FleetLoadRetryTestAccess {
     static void asks_again_once_idle() {
         FleetConfig config;
         REQUIRE_EQ(parse("models:\n  q:\n    model: /m/q.rad\n", "load-retry.yaml", &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
         Fleet::Model* m = fleet.find("q");
         REQUIRE(m != nullptr);
@@ -336,6 +343,7 @@ struct FleetLoadRetryTestAccess {
         REQUIRE_EQ(parse("groups:\n  pair: {exclusive: [a, b]}\n"
                          "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n",
                          "exclusive-turn.yaml", &config), RAD_OK);
+                         config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
         Fleet::Model* a = fleet.find("a");
         Fleet::Model* b = fleet.find("b");
@@ -365,6 +373,7 @@ struct FleetMemoryTestAccess {
         const std::string original = "models:\n  primary:\n    model: /m/primary.rad\n  secondary:\n    model: /m/secondary.rad\n";
         FleetConfig config;
         REQUIRE_EQ(parse(original, "guard.yaml", &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
         const std::string path = radtest::tmp_path("fleet-guard.yaml");
         std::ofstream(path).close();
         REQUIRE(std::filesystem::exists(path));
@@ -430,6 +439,7 @@ struct FleetWaitOrderTestAccess {
         FleetConfig config;
         REQUIRE_EQ(parse("models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n",
                          "wait-order.yaml", &config), RAD_OK);
+                         config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
         Fleet::Model* a = fleet.find("a");
         Fleet::Model* b = fleet.find("b");
@@ -462,6 +472,7 @@ struct FleetWaitOrderTestAccess {
         FleetConfig config;
         REQUIRE_EQ(parse("models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n",
                          "never-fits.yaml", &config), RAD_OK);
+                         config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
         Fleet::Model* a = fleet.find("a");
         Fleet::Model* b = fleet.find("b");
@@ -487,6 +498,7 @@ struct FleetReloadTestAccess {
         FleetConfig cfg;
         REQUIRE_EQ(parse(head + "  q: {model: /m/q.rad, aliases: [chat], metadata: {tier: slow}}\n",
                          "reload-metadata.yaml", &cfg), RAD_OK);
+                         cfg.keyring_path = radtest::unique_keyring_path();
         cfg.path = path;
         Fleet fleet(cfg);
         for (const auto& e : cfg.models)
@@ -533,6 +545,7 @@ struct FleetSwapHoldTestAccess {
         yaml += "models:\n  primary:\n    model: /m/primary.rad\n  secondary:\n    model: /m/secondary.rad\n";
         FleetConfig config;
         REQUIRE_EQ(parse(yaml, "swap-hold.yaml", &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
         f->fleet = std::make_unique<Fleet>(config);
         for (const auto& entry : config.models)
             f->fleet->front_.add(entry.name, {}, config.load_timeout_ms, false);
@@ -699,6 +712,7 @@ struct FleetSwapHoldTestAccess {
         };
         FleetConfig cfg;
         REQUIRE_EQ(parse(make_yaml("swap-hold: 0"), "swap-hold-reload.yaml", &cfg), RAD_OK);
+        cfg.keyring_path = radtest::unique_keyring_path();
         cfg.path = path;
         Fleet fleet(cfg);
         for (const auto& entry : cfg.models)
@@ -733,6 +747,7 @@ struct FleetSwapHoldTestAccess {
             "  tertiary:\n    model: /m/tertiary.rad\n";
         FleetConfig config;
         REQUIRE_EQ(parse(yaml, "together-keep.yaml", &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
         for (const auto& entry : config.models)
             fleet.front_.add(entry.name, {}, config.load_timeout_ms, false);
@@ -770,6 +785,7 @@ struct FleetSwapHoldTestAccess {
             "  expendable:\n    model: /m/exp.rad\n    priority: 1\n";
         FleetConfig cfg;
         REQUIRE_EQ(parse(yaml, "host-room-protect.yaml", &cfg), RAD_OK);
+        cfg.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(cfg);
         for (const auto& e : cfg.models)
             fleet.front_.add(e.name, {}, cfg.load_timeout_ms, false);
@@ -831,6 +847,7 @@ struct FleetSwapHoldTestAccess {
             "  primary:\n    model: /m/p.rad\n    ttl: 60s\n";
         FleetConfig cfg;
         REQUIRE_EQ(parse(yaml, "ttl-underflow.yaml", &cfg), RAD_OK);
+        cfg.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(cfg);
         fleet.front_.add("primary", {}, cfg.load_timeout_ms, false);
         server::Server srv(server::Deps{}, server::ServerOptions{});
@@ -947,6 +964,7 @@ struct FleetSwapHoldTestAccess {
             "  beta:\n    model: /m/beta.rad\n";
         FleetConfig config;
         REQUIRE_EQ(parse(yaml, "exclusive-race.yaml", &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
         Fleet fleet(config);
         Fleet::Model* a = fleet.find("alpha");
         Fleet::Model* b = fleet.find("beta");
@@ -972,6 +990,116 @@ struct FleetSwapHoldTestAccess {
         b->pools_held = 1ll << 30;
         CHECK(fleet.exclusive_partner_yields(*a));
         CHECK(!fleet.exclusive_partner_yields(*b));
+    }
+};
+
+/* /admin/keys over a real socket: the whole chain the production migration depends on —
+ * keyless loopback operator mints the first key, the gate closes the moment the ring is
+ * non-empty, scopes enforce, rotation swaps atomically, revocation refuses the last key,
+ * and no plaintext ever reaches the file. */
+struct FleetKeysTestAccess {
+    static void exercise() {
+        const std::string text =
+            "server:\n  port: 0\n"
+            "models:\n  primary:\n    model: /m/primary.rad\n";
+        FleetConfig config;
+        REQUIRE_EQ(parse(text, "keys.yaml", &config), RAD_OK);
+        config.keyring_path = radtest::unique_keyring_path();
+        Fleet fleet(config);
+        fleet.add_routes();
+        std::thread serving([&] { fleet.front_.run(); });
+        for (int i = 0; i < 200 && !fleet.front_.port(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        REQUIRE(fleet.front_.port() > 0);
+        struct Cleanup {
+            Fleet& f; std::thread& t;
+            ~Cleanup() { f.front_.stop(); if (t.joinable()) t.join(); }
+        } cleanup{fleet, serving};
+
+        httplib::Client c("127.0.0.1", fleet.front_.port());
+        c.set_read_timeout(10, 0);
+        auto keyed_as = [&](const std::string& key) {
+            return httplib::Headers{{"Authorization", "Bearer " + key}};
+        };
+
+        /* Keyless, the ring empty: the loopback operator mints. Service-first is a lockout
+         * trap and the ring refuses it — the operator key comes first, by invariant. */
+        auto svc_first = c.Post("/admin/keys", R"({"name":"ci-runner","scope":"service"})",
+                                "application/json");
+        CHECK(svc_first && svc_first->status == 400);
+        auto made_op = c.Post("/admin/keys", R"({"name":"operator-main","scope":"operator"})",
+                              "application/json");
+        REQUIRE(made_op && made_op->status == 200);
+        const json op_body = json::parse(made_op->body);
+        const std::string op_key = op_body.value("key", "");
+        CHECK(op_key.rfind("rad-", 0) == 0);
+        CHECK(!op_body.contains("sha3-256"));
+        CHECK(!op_body.contains("digest"));
+
+        /* The moment the ring holds a key the gate closes: no key, no answer. */
+        auto unauth = c.Get("/admin/keys");
+        CHECK(unauth && unauth->status == 401);
+
+        /* The operator key mints the service key — minting is operator work. */
+        auto made_svc = c.Post("/admin/keys", keyed_as(op_key),
+                               R"({"name":"ci-runner","scope":"service"})", "application/json");
+        REQUIRE(made_svc && made_svc->status == 200);
+        const std::string svc_key = json::parse(made_svc->body).value("key", "");
+        REQUIRE(!svc_key.empty());
+
+        /* The service key authenticates — inference passes the gate — but /admin/keys is
+         * operator territory, and minting under it doubly so. */
+        auto svc_list = c.Get("/admin/keys", keyed_as(svc_key));
+        CHECK(svc_list && svc_list->status == 403);
+        auto svc_mint = c.Post("/admin/keys", keyed_as(svc_key),
+                               R"({"name":"sneaky","scope":"operator"})", "application/json");
+        CHECK(svc_mint && svc_mint->status == 403);
+        auto svc_models = c.Get("/v1/models", keyed_as(svc_key));
+        CHECK(svc_models && svc_models->status != 401);
+
+        /* Operator scope lists: metadata only, never material. */
+        auto listed = c.Get("/admin/keys", keyed_as(op_key));
+        REQUIRE(listed && listed->status == 200);
+        const json arr = json::parse(listed->body);
+        CHECK_EQ(arr.value("object", ""), std::string("list"));
+        REQUIRE(arr.contains("data") && arr["data"].is_array());
+        CHECK_EQ(arr["data"].size(), size_t(2));
+        CHECK(listed->body.find(svc_key) == std::string::npos);
+        CHECK(listed->body.find(op_key) == std::string::npos);
+        CHECK(!arr["data"][0].contains("key"));
+
+        /* Rotation: the new material answers, the old dies in the same write. */
+        auto rotated = c.Post("/admin/keys/ci-runner/rotate", keyed_as(op_key), "", "text/plain");
+        REQUIRE(rotated && rotated->status == 200);
+        const std::string svc_key2 = json::parse(rotated->body).value("key", "");
+        REQUIRE(!svc_key2.empty());
+        CHECK(svc_key2 != svc_key);
+        auto old_svc = c.Get("/v1/models", keyed_as(svc_key));
+        CHECK(old_svc && old_svc->status == 401);
+        auto new_svc = c.Get("/v1/models", keyed_as(svc_key2));
+        CHECK(new_svc && new_svc->status != 401);
+
+        /* The operator-presence invariant: while the service key remains, deleting the only
+         * operator key is still refused — service scope cannot administer. */
+        auto del_op = c.Delete("/admin/keys/operator-main", keyed_as(op_key));
+        CHECK(del_op && del_op->status == 409);
+        /* Service keys come and go freely... */
+        auto del_svc = c.Delete("/admin/keys/ci-runner", keyed_as(op_key));
+        CHECK(del_svc && del_svc->status == 200);
+        /* ...but the last key never leaves: the ring never empties open. */
+        auto del_last = c.Delete("/admin/keys/operator-main", keyed_as(op_key));
+        CHECK(del_last && del_last->status == 409);
+        /* ...and the refused key still answers: the refusal changed nothing. */
+        auto still = c.Get("/admin/keys", keyed_as(op_key));
+        CHECK(still && still->status == 200);
+
+        /* No plaintext anywhere at rest: neither key's material appears in the file. */
+        std::stringstream on_disk;
+        on_disk << std::ifstream(config.keyring_path).rdbuf();
+        const std::string disk = on_disk.str();
+        CHECK(disk.find(svc_key) == std::string::npos);
+        CHECK(disk.find(svc_key2) == std::string::npos);
+        CHECK(disk.find(op_key) == std::string::npos);
     }
 };
 
@@ -1068,6 +1196,10 @@ TEST(asymmetric_reservation_and_park_accounting) {
 
 TEST(exclusive_partner_yields_and_waiting_host_passing_on) {
     rad::fleet::FleetSwapHoldTestAccess::exclusive_partner_yields_and_waiting_host_passing_on();
+}
+
+TEST(fleet_admin_keys_mint_list_rotate_revoke_and_never_empty_over_a_socket) {
+    rad::fleet::FleetKeysTestAccess::exercise();
 }
 
 RAD_TEST_MAIN()

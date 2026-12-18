@@ -77,6 +77,7 @@ struct LiveServer {
         o.max_seqs = max_seqs;
         o.default_max_tokens = 32;
         if (tweak) tweak(o);
+        if (o.keyring_path.empty()) o.keyring_path = radtest::unique_keyring_path();
         srv.reset(new Server(d, o));
         serving = std::thread([this] { srv->run(); });
         for (int i = 0; i < 500 && srv->port() == 0; ++i)
@@ -727,6 +728,7 @@ TEST(a_multipart_upload_reaches_the_transcription_route_over_a_socket) {
     o.port = 0;
     o.n_threads = 2;
     o.max_seqs = 2;
+    o.keyring_path = radtest::unique_keyring_path();
     std::unique_ptr<Server> srv(new Server(d, o));
     std::thread serving([&] { srv->run(); });
     for (int i = 0; i < 500 && srv->port() == 0; ++i)
@@ -790,6 +792,7 @@ TEST(a_realtime_session_runs_over_a_websocket) {
     o.n_threads = 2;
     o.max_seqs = 2;
     o.api_key = "sekrit";
+    o.keyring_path = radtest::unique_keyring_path();
     std::unique_ptr<Server> srv(new Server(d, o));
     std::thread serving([&] { srv->run(); });
     for (int i = 0; i < 500 && srv->port() == 0; ++i)
@@ -852,6 +855,7 @@ TEST(a_realtime_message_over_the_bound_closes_the_socket) {
     o.port = 0;
     o.n_threads = 2;
     o.max_seqs = 2;
+    o.keyring_path = radtest::unique_keyring_path();
     std::unique_ptr<Server> srv(new Server(d, o));
     std::thread serving([&] { srv->run(); });
     for (int i = 0; i < 500 && srv->port() == 0; ++i)
@@ -1014,6 +1018,113 @@ TEST(api_key_gate_sets_authenticated_on_exempt_routes_only_with_valid_key) {
     CHECK(has(probe("Authorization: Bearer wrong\r\n"), R"("auth":false)"));
     CHECK(has(probe("Authorization: Bearer k\r\n"), R"("auth":true)"));
     CHECK(has(probe("X-Api-Key: k\r\n"), R"("auth":true)"));
+
+    tr.stop();
+    th.join();
+}
+
+
+/* The keyring in the gate: scoped keys over a real socket. The pins are the integration
+ * contract — the static key is a bootstrap seed rather than a live check, scopes reach the
+ * request, revocation bites without a restart, and the ring alone decides keyed-ness. */
+TEST(keyring_wired_gate_resolves_scopes_and_the_static_key_is_not_a_backdoor) {
+    auto ring = std::make_shared<server::Keyring>(radtest::tmp_path("ring-gate.json"));
+    std::string err;
+    const auto op = ring->create("op", server::KeyScope::operator_, &err);
+    const auto svc = ring->create("svc", server::KeyScope::service, &err);
+    REQUIRE(op.has_value());
+    REQUIRE(svc.has_value());
+
+    Router router;
+    router.add("GET", "/probe", [](const HttpRequest& req) {
+        const char* scope = !req.auth_scope ? "none"
+            : *req.auth_scope == server::KeyScope::operator_ ? "operator" : "service";
+        json body = { { "authed", req.authenticated }, { "scope", scope } };
+        return HttpResponse::json_body(200, body.dump());
+    });
+
+    TransportOptions opt;
+    opt.host = "127.0.0.1";
+    opt.port = 0;
+    opt.api_key = "k";            /* configured, but never imported into this ring */
+    opt.keyring = ring;
+    opt.n_threads = 2;
+    opt.loopback_keyless = false; /* the key alone must speak, no loopback fallback */
+    HttpTransport tr;
+    std::thread th([&] { tr.serve(router, opt); });
+    for (int i = 0; i < 200 && tr.port() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(tr.port() > 0);
+
+    auto probe = [&](const std::string& hdr) -> std::pair<int, std::string> {
+        const int fd = dial(tr.port(), 2);
+        if (fd < 0) return {0, ""};
+        CHECK(send_all(fd, "GET /probe HTTP/1.1\r\nHost: t\r\nConnection: close\r\n" + hdr + "\r\n"));
+        const Reply rep = read_reply(fd);
+        ::close(fd);
+        return {rep.status, rep.body};
+    };
+
+    /* No key -> 401: a wired ring with keys is a keyed deployment. */
+    CHECK_EQ(probe("").first, 401);
+    /* The static config key is NOT a live check when a ring is wired — revocation would be
+     * unimplementable otherwise: it never entered this ring, so it does not speak. */
+    CHECK_EQ(probe("Authorization: Bearer k\r\n").first, 401);
+    /* Operator key -> operator scope; service key -> service scope. */
+    const auto op_rep = probe("Authorization: Bearer " + op->plaintext + "\r\n");
+    CHECK_EQ(op_rep.first, 200);
+    CHECK(has(op_rep.second, R"("scope":"operator")"));
+    const auto svc_rep = probe("Authorization: Bearer " + svc->plaintext + "\r\n");
+    CHECK_EQ(svc_rep.first, 200);
+    CHECK(has(svc_rep.second, R"("scope":"service")"));
+    /* The X-Api-Key channel resolves identically. */
+    CHECK_EQ(probe("X-Api-Key: " + svc->plaintext + "\r\n").first, 200);
+
+    /* Revocation bites without any restart: the wire answer changes in place. */
+    CHECK(ring->revoke("svc"));
+    CHECK_EQ(probe("Authorization: Bearer " + svc->plaintext + "\r\n").first, 401);
+
+    tr.stop();
+    th.join();
+}
+
+TEST(keyring_open_bootstraps_the_config_key_and_the_ring_alone_decides_keyedness) {
+    const std::string path = radtest::tmp_path("ring-open.json");
+    auto ring = server::keyring_open("bootkey", path);
+    CHECK(ring->bootstrap_imported());
+
+    Router router;
+    router.add("GET", "/x", [](const HttpRequest& req) {
+        return HttpResponse::json_body(200, req.authenticated ? "authed" : "open");
+    });
+
+    TransportOptions opt;
+    opt.host = "127.0.0.1";
+    opt.port = 0;
+    opt.keyring = ring;           /* no api_key set: keyed-ness comes from the ring alone */
+    opt.n_threads = 2;
+    opt.loopback_keyless = false;
+    HttpTransport tr;
+    std::thread th([&] { tr.serve(router, opt); });
+    for (int i = 0; i < 200 && tr.port() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(tr.port() > 0);
+
+    auto probe = [&](const std::string& hdr) -> std::pair<int, std::string> {
+        const int fd = dial(tr.port(), 2);
+        if (fd < 0) return {0, ""};
+        CHECK(send_all(fd, "GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n" + hdr + "\r\n"));
+        const Reply rep = read_reply(fd);
+        ::close(fd);
+        return {rep.status, rep.body};
+    };
+
+    /* The ring holds the bootstrap key, so the deployment is keyed even with api_key unset... */
+    CHECK_EQ(probe("").first, 401);
+    /* ...and the imported config key authenticates through the ring. */
+    const auto boot = probe("Authorization: Bearer bootkey\r\n");
+    CHECK_EQ(boot.first, 200);
+    CHECK(has(boot.second, "authed"));
 
     tr.stop();
     th.join();

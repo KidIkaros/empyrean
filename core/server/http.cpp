@@ -693,27 +693,6 @@ void warn_keyless_remote_access(const std::string& host, int port) {
     RAD_WARN("server: WARNING ==================================================================");
 }
 
-/* The API key a browser's socket carries. A browser cannot set a header on a WebSocket, so
- * OpenAI's browser clients offer it as a subprotocol, `openai-insecure-api-key.<key>`, beside
- * `realtime`; the subprotocol chosen is never that one. Compared in constant time, as the header
- * key is. */
-static bool offers_key(const std::string& protocols, const std::string& key) {
-    static const std::string kPrefix = "openai-insecure-api-key.";
-    size_t i = 0;
-    while (i <= protocols.size()) {
-        size_t j = protocols.find(',', i);
-        if (j == std::string::npos) j = protocols.size();
-        size_t a = i, b = j;
-        while (a < b && protocols[a] == ' ') ++a;
-        while (b > a && protocols[b - 1] == ' ') --b;
-        if (b - a >= kPrefix.size() && protocols.compare(a, kPrefix.size(), kPrefix) == 0 &&
-            same_secret(protocols.substr(a + kPrefix.size(), b - a - kPrefix.size()), key))
-            return true;
-        i = j + 1;
-    }
-    return false;
-}
-
 static bool has_header_token(const httplib::Request& q, const char* name,
                              const std::string& want_lower) {
     const auto range = q.headers.equal_range(name);
@@ -830,9 +809,11 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         "Content-Type, Authorization, X-Api-Key, anthropic-version, anthropic-beta";
     static const char* const kCorsMethods = "GET, POST, DELETE, OPTIONS";
 
-    /* Whether a request carries the API key: `Authorization: Bearer` (OpenAI; the scheme is
-     * case-insensitive, RFC 9110) or `X-Api-Key` (Anthropic, also accepted by llama-server). */
-    auto key_ok = [api_key](const httplib::Request& hreq) -> bool {
+    /* The credentials a request offers: `Authorization: Bearer` (OpenAI; the scheme is
+     * case-insensitive, RFC 9110) or `X-Api-Key` (Anthropic, also accepted by llama-server).
+     * Both are collected; the keyring decides which, if any, it vouches for. */
+    auto presented_credentials = [](const httplib::Request& hreq) {
+        std::vector<std::string> out;
         const std::string auth = hreq.get_header_value("Authorization");
         const size_t sp = auth.find(' ');
         const size_t cred = sp == std::string::npos ? sp : auth.find_first_not_of(' ', sp);
@@ -841,8 +822,59 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                                        [](char a, char b) {
                                            return std::tolower((unsigned char)a) == b;
                                        });
-        return (bearer && same_secret(auth.substr(cred), api_key)) ||
-               same_secret(hreq.get_header_value("X-Api-Key"), api_key);
+        if (bearer) out.push_back(auth.substr(cred));
+        const std::string xak = hreq.get_header_value("X-Api-Key");
+        if (!xak.empty()) out.push_back(xak);
+        /* The websocket-only channel is harmless to collect here: an HTTP request never
+         * carries a Sec-WebSocket-Protocol header the client did not deliberately craft, and
+         * a crafted one still has to name a valid key. */
+        const auto range = hreq.headers.equal_range("Sec-WebSocket-Protocol");
+        for (auto it = range.first; it != range.second; ++it) {
+            static const std::string kPrefix = "openai-insecure-api-key.";
+            const std::string& protocols = it->second;
+            size_t i = 0;
+            while (i <= protocols.size()) {
+                size_t j = protocols.find(',', i);
+                if (j == std::string::npos) j = protocols.size();
+                size_t a = i, b = j;
+                while (a < b && protocols[a] == ' ') ++a;
+                while (b > a && protocols[b - 1] == ' ') --b;
+                if (b - a > kPrefix.size() && protocols.compare(a, kPrefix.size(), kPrefix) == 0)
+                    out.push_back(protocols.substr(a + kPrefix.size(), b - a - kPrefix.size()));
+                i = j + 1;
+            }
+        }
+        return out;
+    };
+
+    /* The scope the request's key material vouches for, when it vouches for any. The keyring
+     * is the only source of truth when one is wired: the static configuration key is a
+     * bootstrap seed imported into the ring at startup, never a live check of its own —
+     * anything else would make revocation unimplementable, since a revoked key would still
+     * answer the static comparison. Without a keyring (tests and tools that build bare
+     * TransportOptions) the pre-keyring world survives unchanged: the static key decides,
+     * with operator scope, since that is what it always meant. */
+    auto key_scope = [&o, presented_credentials](const httplib::Request& hreq) -> std::optional<KeyScope> {
+        const auto creds = presented_credentials(hreq);
+        if (o.keyring) {
+            for (const std::string& c : creds)
+                if (const auto info = o.keyring->authenticate(c)) return info->scope;
+            return std::nullopt;
+        }
+        if (!o.api_key.empty())
+            for (const std::string& c : creds)
+                if (same_secret(c, o.api_key)) return std::optional<KeyScope>(KeyScope::operator_);
+        return std::nullopt;
+    };
+    auto key_ok = [key_scope](const httplib::Request& hreq) -> bool {
+        return key_scope(hreq).has_value();
+    };
+
+    /* Whether this deployment has credentials at all. Deliberately either leg: a configured
+     * key whose bootstrap import was tombstoned (revoked, deliberately) must fail CLOSED —
+     * treating an empty ring as an open deployment would turn revocation into exposure. */
+    auto keyed = [api_key, &o]() {
+        return !api_key.empty() || (o.keyring && o.keyring->size() > 0);
     };
 
     /* --loopback-keyless: whether the local operator counts as authenticated for this request.
@@ -860,7 +892,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     };
 
     /* What a request must pass before its body is read, so a refused one never has it buffered. */
-    auto gate = [api_key, cors, key_ok, who, operator_admits](const httplib::Request& hreq,
+    auto gate = [cors, key_ok, keyed, who, operator_admits](const httplib::Request& hreq,
                                              httplib::Response& hres) -> bool {
         if (cors) {
             hres.set_header("Access-Control-Allow-Origin", "*");
@@ -880,7 +912,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         const bool reads  = m == "GET" || m == "HEAD";
         const bool probe  = p == "/health" || p == "/v1/health" || p == "/" || p == "/dashboard";
         const bool exempt = (reads && (probe || p == "/ping")) || (p == "/ping" && m == "POST");
-        if (!api_key.empty() && !exempt) {
+        if (keyed() && !exempt) {
             if (!key_ok(hreq) && !operator_admits(hreq)) {
                 /* Logged in Server::error_response's format; the gate answers before the router. */
                 RAD_INFO("req refused from %s -> 401 authentication_error: invalid api key",
@@ -897,7 +929,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         return true;
     };
 
-    auto bridge = [&router, fill_peers, api_key, key_ok, operator_admits](const httplib::Request& hreq, std::string body,
+    auto bridge = [&router, fill_peers, key_scope, keyed, operator_admits](const httplib::Request& hreq, std::string body,
                             httplib::Response& hres, std::vector<FormPart> form = {}) {
         HttpRequest req;
         /* HEAD is GET without the body, which httplib leaves off the wire. */
@@ -906,7 +938,11 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         req.body = std::move(body);
         req.form = std::move(form);
         fill_peers(req, hreq);
-        req.authenticated = !api_key.empty() && (key_ok(hreq) || operator_admits(hreq));
+        const auto scope = key_scope(hreq);
+        const bool admitted = !scope && operator_admits(hreq);
+        req.authenticated = keyed() && (scope.has_value() || admitted);
+        if (scope) req.auth_scope = *scope;
+        else if (admitted) req.auth_scope = KeyScope::operator_;
         req.t_received_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch()).count();
         for (auto& h : hreq.headers) req.headers[h.first] = h.second;
@@ -1052,7 +1088,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * ways a socket client can carry it, and, with CORS off, by its Origin: a browser lets any
      * page open a socket to any host, and CORS is what would otherwise keep another site's page
      * out. True when the upgrade may proceed; false with the refusal in `s`. */
-    auto socket_gate = [api_key, cors, key_ok, who, operator_admits](const httplib::Request& q,
+    auto socket_gate = [keyed, cors, key_ok, who, operator_admits](const httplib::Request& q,
                                                     httplib::Response& s) -> bool {
         auto refuse = [&](int status, const char* type, const std::string& why) {
             RAD_INFO("req refused from %s -> %d %s: %s", who(q).c_str(),
@@ -1070,13 +1106,10 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                 return refuse(403, "permission_error",
                               "a page on another origin may not open this socket (--no-cors)");
         }
-        bool proto_key_ok = false;
-        if (!api_key.empty() && !key_ok(q)) {
-            const auto range = q.headers.equal_range("Sec-WebSocket-Protocol");
-            for (auto it = range.first; it != range.second && !proto_key_ok; ++it)
-                proto_key_ok = offers_key(it->second, api_key);
-        }
-        if (!api_key.empty() && !key_ok(q) && !proto_key_ok && !operator_admits(q))
+        /* The websocket key channel (openai-insecure-api-key.<key> in Sec-WebSocket-Protocol)
+         * is already one of the presented credentials key_ok resolves, so admission here is
+         * exactly the HTTP gate's test. */
+        if (keyed() && !key_ok(q) && !operator_admits(q))
             return refuse(401, "authentication_error", "invalid api key");
         return true;
     };
@@ -1084,11 +1117,15 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         const SocketHandler h = *router.socket_for(path);
         svr.WebSocket(
             path,
-            [h, fill_peers, api_key](const httplib::Request& hreq, httplib::ws::WebSocket& ws) {
+            [h, fill_peers, key_scope, keyed, operator_admits](const httplib::Request& hreq, httplib::ws::WebSocket& ws) {
                 HttpRequest req;
                 req.method = hreq.method;
                 req.path = hreq.path;
-                req.authenticated = !api_key.empty();
+                const auto scope = key_scope(hreq);
+                const bool admitted = !scope && operator_admits(hreq);
+                req.authenticated = keyed() && (scope.has_value() || admitted);
+                if (scope) req.auth_scope = *scope;
+                else if (admitted) req.auth_scope = KeyScope::operator_;
                 fill_peers(req, hreq);
                 for (auto& hd : hreq.headers) req.headers[hd.first] = hd.second;
                 for (auto& p : hreq.params) req.query[p.first] = p.second;

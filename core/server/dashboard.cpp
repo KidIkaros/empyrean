@@ -82,16 +82,15 @@ HttpResponse Server::run_job(const HttpRequest& q, HttpResponse (Server::*fn)(co
  * and answers with the same object. A deployment with no vector loaded answers 404 on both: it has
  * no such feature, and its requests refuse `control_vector: true` by name. */
 HttpResponse Server::handle_control_vector(const HttpRequest& req) {
-    /* Keyless, the vector and its switch belong to the machine: a rebinding page, a page on
+    /* The vector and its switch belong to the operator: keyless, a rebinding page, a page on
      * any origin a localhost proxy fronts, or a plain remote client reads neither the state
-     * nor the 404-that-means-no-vector. With --api-key both verbs are behind the key anyway. */
-    if (opt_.api_key.empty() && !local_operator(req)) {
+     * nor the 404-that-means-no-vector; keyed, both verbs want operator scope. */
+    if (!operator_admitted(req)) {
         ApiError e;
         e.status  = 403;
         e.type    = "permission_error";
-        e.message = "without --api-key, the control vector is read and its default changed only "
-                    "from a loopback client naming this machine; start the server with --api-key "
-                    "to reach it from elsewhere";
+        e.message = "the control vector is read and its default changed by the operator only: "
+                    "an operator-scope key, or — keyless — a loopback client naming this machine";
         return error_response(e, req.peer);
     }
     const bool have = deps_.control_vector.available && deps_.control_vector.available();
@@ -237,11 +236,10 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
     const auto bad = [&](const std::string& why) {
         return fail(400, "invalid_request_error", why);
     };
-    if (opt_.api_key.empty() && !local_operator(req))
+    if (!operator_admitted(req))
         return fail(403, "permission_error",
-                    "without --api-key, control vectors are read and changed only from a "
-                    "loopback client naming this machine; start the server with --api-key to "
-                    "reach them from elsewhere");
+                    "control vectors are read and changed by the operator only: an "
+                    "operator-scope key, or — keyless — a loopback client naming this machine");
     const Deps::ControlVectorSwitch& cv = deps_.control_vector;
     if (!cv.list)
         return fail(404, "not_found_error",
@@ -431,13 +429,12 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
     if (!deps_.sched)
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);
 
-    /* Releasing a session destroys another client's cached conversation: keyless, that is an
-     * operator act, not something any page or client that reaches the port may do. */
-    if (opt_.api_key.empty() && !local_operator(req))
+    /* Releasing a session destroys another client's cached conversation: an operator act,
+     * not something any page or client that reaches the port may do. */
+    if (!operator_admitted(req))
         return error_response(
-            err_forbidden("without --api-key, sessions are released only from a loopback client "
-                          "naming this machine; start the server with --api-key to do it from "
-                          "elsewhere"),
+            err_forbidden("sessions are released by the operator only: an operator-scope key, "
+                          "or — keyless — a loopback client naming this machine"),
             req.peer);
 
     const std::string label = req.param("label");

@@ -6,6 +6,11 @@
  */
 #pragma once
 
+#include "keyring.h"
+
+#include <optional>
+
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -52,6 +57,12 @@ struct HttpRequest {
     /* True when --api-key is configured and the request presented a valid bearer token (also set
      * on gate-exempt routes such as /health so handlers can distinguish authenticated callers). */
     bool        authenticated = false;
+    /* The scope of the credential the request proved, when it proved one: the keyring entry's
+     * scope for a presented key, operator_ for the loopback-keyless local operator. Engaged
+     * exactly when the request carries administrative authority of that scope — guards that
+     * answer operators read this, never `authenticated`, which a service key also sets.
+     * Disengaged for the keyless open deployment and for every unauthenticated caller. */
+    std::optional<KeyScope> auth_scope;
 
     /* True once the peer is gone; absent in-process. A dropped connection is a cancellation
      * (spec §14), so every path that waits polls this. */
@@ -282,6 +293,11 @@ struct TransportOptions {
      * X-Forwarded-For. Empty: no socket vouches for anything and peer always equals raw_peer.
      * Attribution rewrites the logged caller, never an authority -- see HttpRequest::peer. */
     std::vector<std::string> trusted_proxies;
+    /* The credential store the gate resolves presented keys against. Never null in practice —
+     * keyring_open() supplies both serving modes — but a default-constructed options struct
+     * (tests, tools) carries null and behaves exactly as the pre-keyring world: the static
+     * api_key alone decides. */
+    std::shared_ptr<Keyring> keyring;
 };
 
 /* Idle workers kept for TransportOptions::n_threads: that many, one per hardware thread for 0,
