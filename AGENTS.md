@@ -108,3 +108,16 @@
 - When probing mouse behavior in tests, needle strings can match box TITLES before
   list rows (`Telemetry probes` matched the detail panel title) — anchor on row-unique
   text like `[General] Telemetry`.
+
+## Uncle Bob measurement harness (2026-12-18)
+
+- crapper/mutator/dryer clones live in /tmp/unclebob (volatile — re-clone KidIkaros/<tool>).
+  Each needs `.venv` pip pin `tree-sitter-language-pack==1.29.0` — the open `>=` requirement
+  resolves to 2.x whose API dropped `download`/`get_parser` and the tools crash.
+- Run from the repo root: `/tmp/unclebob/crapper/crapper --no-coverage src`,
+  `/tmp/unclebob/dryer/dryer src`, mutation with `--no-coverage --max-workers 8 src/keys.ts`
+  (68-69 sites, ~5-10 min; baseline must be green). Snapshots in .metrics/.
+- keys.ts mutation score 95.7% — remaining survivors are documented equivalent mutants.
+- Complexity hotspots crapper names: createRadTuiApp CC 487 (lines 255-1984 of index.ts —
+  the composition root swallowed the app), renderModelsView 158, runDoctorChecks 130.
+  These are the refactor backlog, in order.
