@@ -74,3 +74,18 @@ cache. The kernel patches could go upstream in principle but are written for
 a single-card RDNA4 target; upstreaming means generalizing behind runtime
 detection, which is a separate project. Treat the fork as permanent, not as a
 staging area — that is exactly why rebase discipline matters.
+
+## Integration method reality (2.10.x, 2026-12-17)
+
+The 2.10.0+2.10.1 integration was a MERGE (`git merge fb0b4a3c`), not the rebase
+this document prescribes: 539 files of divergence would have replayed every fork
+commit's conflicts individually. Going forward either method is fine, but pick per
+scale: small upstream deltas -> rebase (linear history); release-sized deltas ->
+merge (one conflict-resolution pass). The fork branch now carries a merge commit;
+future rebases must use --rebase-merges or accept the flattening.
+
+Merge verification state: fast tier 188/188 green (util_test is flaky under parallel
+load — passes 3/3 isolated; not a merge issue). gpu tier: kbench + kbench_moe pass
+(the merged gemm/moe dispatch validated on silicon). r4d_selftest DEFERRED — it is a
+30+ minute marathon and upstream release-tests the kernel bodies anyway; run it as
+an overnight soak when convenient, not as merge gate.

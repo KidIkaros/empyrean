@@ -544,7 +544,11 @@ cmd_start() {
 
   local ready=0
   for _ in $(seq 1 600); do
-    if ! is_alive "$pid"; then
+    # kill -0, not is_alive: this pid is a fresh direct child, so recycling cannot
+    # apply, and the exe check races the nohup->radiance exec chain — in that window
+    # /proc/pid/exe still reads as the intermediate binary and is_alive false-negatives,
+    # which once declared a healthy server dead here and deleted its pid file.
+    if ! kill -0 "$pid" 2>/dev/null; then
       echo "Error: radiance exited unexpectedly. Last log lines:" >&2
       tail -n 30 "$LOG_FILE" >&2 || true
       rm -f "$PID_FILE" "$META_FILE"

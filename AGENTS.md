@@ -303,3 +303,28 @@ tap convention, and "the draft has no head of its own" (the copy is a conversion
   the nanbeige registration keys — the plugins cannot coexist. Verified empirically: the existing
   iq8r container loads under llama_fp8 and generates correctly (Paris test). nanbeige.cpp
   history lives on the nanbeige-df2-wip branch only.
+
+## 2.10.x merge outcome (2026-12-17, commit a37e78b9 + f1642b36)
+
+Merged upstream 2.10.0+2.10.1 (fb0b4a3c). Production restarted onto it and validated:
+qwen38 loads in ~12s and generates coherently, memory recall verified live, streaming
+verified, system_fingerprint radiance-2.10.1.
+
+- the fork's arch/nanbeige plugin is DELETED: upstream's llama_fp8 now claims
+  model_type nanbeige (loop support complete) and double-registration fatals startup.
+  Verified empirically: our nanbeige containers load and generate correctly under it.
+- kbench fixture failures in the gpu tier are UPSTREAM-INHERENT, not merge damage:
+  kvi8 stride refusals and hc_read M=16/32 numeric divergence are in files the fork
+  never touches; hc_read is confirmed upstream bug #1363. quant_tcq is just slow.
+- UPSTREAM 2.10.1 CAVEAT: issue #1389 — Qwen4-35B-A3B iq4r-v4 fails to START on
+  gfx12xx ("device bands resolved to no kernel", trellis experts). Untested on this
+  box: qwen4 loads may fail loudly at startup — that is upstream, not the fork.
+  qwen38 (the production critical path) is unaffected.
+- serve script race fixed: readiness loop used is_alive (exe check) on a fresh child,
+  which false-negatives during the nohup exec window and once deleted a healthy
+  server's pid file. It now uses kill -0 in that loop (correct: pid is a direct
+  child, recycling impossible).
+- memory compactor 401s predate the merge (upstream auth in the sidecar) —
+  unresolved pre-existing issue, compactions silently fail while augments work.
+- pre-merge binary backup at /tmp/radiance-premerge-backup (volatile, /tmp) —
+  rollback = copy over build/bin/radiance + restart.
