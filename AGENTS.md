@@ -245,3 +245,23 @@
   restart radcore-tunnel.service". Same Ubuntu/glibc as the workstation — no cross-build.
 - radcore currently builds with PATH deps on the local vallum-protocol checkout —
   revert to git deps before publishing (documented in radcore/Cargo.toml).
+
+## Operational naming (the empyrean rebrand, completed 2026-12-18)
+
+- Binaries/commands: `empyrean-mesh` (mesh bridge — was radcore), `empyrean-tui`,
+  `empyrean-hot`, `empyrean-unload`. Compat symlinks: radcore/radtui/radhot/radunload
+  in ~/.local/bin all resolve to the empyrean names — keep them, muscle memory is load-bearing.
+- systemd user units: `empyrean-mesh.service` (both machines — the tunnel),
+  `empyrean-memory.service` (memory sidecar), `empyrean-tui.service`. No rad-* units remain.
+- Config layout: `~/.config/empyrean/` is the product root — `mesh/` holds vallum identity,
+  peers, presence keys (SECURITY-SENSITIVE — migrated from ~/.config/radtui, never regenerate
+  the identity), `fleet.env` holds the operator keys. `~/.config/radiance/fleet.env` is a
+  compat symlink to the canonical empyrean one. State (keyring, provenance) lives in
+  `~/.cache/empyrean/`.
+- Hermes integration: provider `empyrean` via per-user plugin `~/.hermes/plugins/`, keyless
+  through the named `providers:` config entry — identical config on both machines; skygyard
+  reaches the fleet through its own loopback tunnel listener, never the LAN IP.
+- NOT renamed (deliberately): the repo working dirs (`radiance`, `radiance-tui`), the engine
+  repo's internal scripts/binaries, the `.rad` format name, `RADIANCE_*` env vars (the engine
+  dual-reads), telemetry JSON keys, the HuggingFace org name. Internal identifiers are invisible;
+  external contracts are load-bearing.
