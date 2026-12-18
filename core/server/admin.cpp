@@ -67,7 +67,7 @@ bool get_bool_or(const json& b, const char* key, bool def) {
 HttpResponse Server::handle_version(const HttpRequest&) {
     json o;
     o["version"]     = opt_.version;
-    o["engine"]      = "radiance";
+    o["engine"]      = "empyrean";
     o["abi_version"] = (int)RAD_ABI_VERSION;
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(o));

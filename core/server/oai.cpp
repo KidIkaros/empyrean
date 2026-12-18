@@ -2241,7 +2241,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     if (!read_return_tokens(b, false, out, err)) return RAD_E_INVAL;
 
     begin_request(out, Endpoint::Chat, "chatcmpl-", lim);
-    if (!lim.version.empty()) out->system_fingerprint = "radiance-" + lim.version;
+    if (!lim.version.empty()) out->system_fingerprint = "empyrean-" + lim.version;
     if (!read_model(b, lim, out, err)) return RAD_E_INVAL;
 
     RAD_TRY(parse_sampling(b, lim, out, err));
@@ -2705,7 +2705,7 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
     if (!read_return_tokens(b, native, out, err)) return RAD_E_INVAL;
 
     begin_request(out, Endpoint::Completion, "cmpl-", lim);
-    if (!lim.version.empty()) out->system_fingerprint = "radiance-" + lim.version;
+    if (!lim.version.empty()) out->system_fingerprint = "empyrean-" + lim.version;
     if (!read_model(b, lim, out, err)) return RAD_E_INVAL;
 
     RAD_TRY(parse_sampling(b, lim, out, err));
@@ -3809,7 +3809,7 @@ static json model_card(const ModelCard& c) {
     m["id"] = c.id;
     m["object"] = "model";
     m["created"] = c.created;
-    m["owned_by"] = "radiance";
+    m["owned_by"] = "empyrean";
     if (c.max_model_len > 0) m["max_model_len"] = c.max_model_len;
     if (!c.root.empty()) m["root"] = c.root;
     if (!c.parent.empty()) m["parent"] = c.parent;

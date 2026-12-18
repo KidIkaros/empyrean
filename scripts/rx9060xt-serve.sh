@@ -190,7 +190,7 @@ cmd_stop() {
     rm -f "$PID_FILE" "$META_FILE"
     exit 0
   fi
-  echo "Stopping radiance (PID $pid)..."
+  echo "Stopping empyrean (PID $pid)..."
   if [[ "$force" -eq 1 ]]; then
     kill -9 "$pid" 2>/dev/null || true
   else
@@ -393,7 +393,7 @@ cmd_start() {
   local existing_pid
   existing_pid="$(read_pid)"
   if [[ -n "$existing_pid" ]] && is_alive "$existing_pid"; then
-    echo "Radiance is already running (PID $existing_pid). Run '$0 stop' first." >&2
+    echo "Empyrean is already running (PID $existing_pid). Run '$0 stop' first." >&2
     exit 1
   fi
 
@@ -466,7 +466,7 @@ cmd_start() {
   local stray_pids
   stray_pids="$(pgrep -f 'radiance .*--config' 2>/dev/null || true)"
   if [[ -n "$stray_pids" ]]; then
-    echo "WARNING: untracked radiance process(es) already running: $(echo $stray_pids | tr '\n' ' ')" >&2
+    echo "WARNING: untracked empyrean process(es) already running: $(echo $stray_pids | tr '\n' ' ')" >&2
     echo "         They hold GPU memory the new server will not get. Stop them first:" >&2
     echo "         kill $(echo $stray_pids | tr '\n' ' ')   (or: $0 stop --force)" >&2
   fi
@@ -513,7 +513,7 @@ cmd_start() {
   check_rc=$?
   set -e
   if [[ "$check_rc" -ne 0 ]]; then
-    echo "Error: radiance refused the config (--check failed, exit $check_rc):" >&2
+    echo "Error: empyrean refused the config (--check failed, exit $check_rc):" >&2
     echo "$check_out" | tail -n 25 >&2
     echo "Config: $RUNTIME_YAML" >&2
     exit 1
@@ -541,7 +541,7 @@ cmd_start() {
     echo "Starting radiance ($target) on ${display_desc} (api-key-env: RADIANCE_API_KEY)..."
     RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
   else
-    echo "Starting radiance ($target) on ${display_desc}..."
+    echo "Starting empyrean ($target) on ${display_desc}..."
     env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
   fi
   local pid=$!
@@ -565,7 +565,7 @@ cmd_start() {
     # /proc/pid/exe still reads as the intermediate binary and is_alive false-negatives,
     # which once declared a healthy server dead here and deleted its pid file.
     if ! kill -0 "$pid" 2>/dev/null; then
-      echo "Error: radiance exited unexpectedly. Last log lines:" >&2
+      echo "Error: empyrean exited unexpectedly. Last log lines:" >&2
       tail -n 30 "$LOG_FILE" >&2 || true
       rm -f "$PID_FILE" "$META_FILE"
       exit 1
@@ -597,7 +597,7 @@ cmd_reload() {
   local pid
   pid="$(read_pid)"
   if [[ -z "$pid" ]] || ! is_alive "$pid"; then
-    echo "Radiance is not running." >&2
+    echo "Empyrean is not running." >&2
     exit 1
   fi
   local host="127.0.0.1"

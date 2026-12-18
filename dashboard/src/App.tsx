@@ -36,7 +36,7 @@ export default function App() {
   const shown = scope.refused ? (solo?.id ?? null) : route.model
   const model = models.find((m) => m.id === shown)
   const stale = scope.loaded && scope.error !== null
-  useEffect(() => { document.title = shown ? shown + " · radiance" : "radiance" }, [shown])
+  useEffect(() => { document.title = shown ? shown + " · empyrean" : "empyrean" }, [shown])
 
   return (
     <TooltipProvider delay={150}>
@@ -45,7 +45,7 @@ export default function App() {
           <SidebarHeader>
             <a href={hrefOf(null)} className="flex items-center gap-2.5 px-2 py-1.5">
               <Logo className="size-7 text-primary" />
-              <span className="text-[15px] font-semibold tracking-tight">radiance</span>
+              <span className="text-[15px] font-semibold tracking-tight">empyrean</span>
             </a>
           </SidebarHeader>
           <SidebarContent>

@@ -1564,7 +1564,7 @@ HttpResponse Front::models(const HttpRequest& q) {
             if (!rt || rt->state != State::Open) {
                 /* A virtual card is addressed by the name asked, alias included (the open
                  * member's rewritten answer below does the same); a plain card keeps its id. */
-                json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
+                json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "empyrean"},
                              {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
                 if (rt && rt->max_model_len > 0) card["max_model_len"] = rt->max_model_len;
                 const std::string caps = isv ? pool_caps_locked(r, rt)
@@ -1665,7 +1665,7 @@ HttpResponse Front::models(const HttpRequest& q) {
                 }
         }
         if (cards.empty())
-            cards.push_back({{"id", row.name}, {"object", "model"}, {"owned_by", "radiance"}});
+            cards.push_back({{"id", row.name}, {"object", "model"}, {"owned_by", "empyrean"}});
         for (json& card : cards) {
             const bool own = card.value("id", "") == row.name;
             if (own) {
