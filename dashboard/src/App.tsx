@@ -144,13 +144,14 @@ function KeyDialog() {
   const [, bump] = useState(0)
   const [value, setValue] = useState("")
   useEffect(() => auth.subscribe(() => bump((n) => n + 1)), [])
+  const refused = auth.refusedKey
   return (
     <Dialog open={auth.needed}>
       <DialogContent showCloseButton={false}>
         <form onSubmit={(e) => { e.preventDefault(); auth.set(value.trim()) }} className="contents">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2"><KeyRound className="size-4" />Enter API key</DialogTitle>
-            <DialogDescription>This server requires an API key. It is saved in this browser only. On the serving machine it lives in the server&apos;s configuration — the standard fleet deployment keeps it in <code className="text-[11px]">~/.config/empyrean/fleet.env</code> — and the launcher hands it over automatically when the dashboard is opened with <code className="text-[11px]">rx9060xt-serve.sh dashboard</code>.</DialogDescription>
+            <DialogTitle className="flex items-center gap-2"><KeyRound className="size-4" />{refused ? "Stored key refused" : "Enter API key"}</DialogTitle>
+            <DialogDescription>{refused ? "The key this browser holds was refused — rotated, revoked, or minted elsewhere. " : ""}This fleet&apos;s keyring requires a key. It is saved in this browser only. The frictionless path: close this dialog and open the dashboard with <code className="text-[11px]">rx9060xt-serve.sh dashboard</code> on the serving machine — the launcher hands a key over automatically. Keys themselves are minted server-side: the radtui Access tab&apos;s keys surface, or <code className="text-[11px]">/admin/keys</code> for scripting.</DialogDescription>
           </DialogHeader>
           <Input type="password" autoFocus value={value} onChange={(e) => setValue(e.target.value)} placeholder="API key" autoComplete="off" />
           <DialogFooter><Button type="submit" disabled={!value.trim()}>Save</Button></DialogFooter>

@@ -105,20 +105,41 @@ try { apiKey = localStorage.getItem("radiance.key") } catch { /* storage may be 
  * (#key=...). The fragment never leaves the browser — it is not sent to the server, not
  * written to engine logs — and it is stripped from history immediately, so the handoff is
  * exactly as exposed as the paste-it-yourself flow it replaces. */
-try {
-  const m = location.hash.replace(/^#/, "").match(/(?:^|&)key=([^&]+)/)
-  if (m) {
+const listeners = new Set<() => void>()
+let needKey = false
+
+function applyHashHandoff(): boolean {
+  try {
+    const m = location.hash.replace(/^#/, "").match(/(?:^|&)key=([^&]+)/)
+    if (!m) return false
     apiKey = decodeURIComponent(m[1])
     try { localStorage.setItem("radiance.key", apiKey) } catch { /* as above */ }
     history.replaceState(null, "", location.pathname + location.search)
-  }
-} catch { /* no location in odd embedders */ }
-const listeners = new Set<() => void>()
-let needKey = false
+    /* a fresh key landing means any outstanding need-key state is obsolete — the next
+     * request carries the new material, and the dialog must not argue with it */
+    if (needKey) { needKey = false }
+    listeners.forEach((f) => f())
+    return true
+  } catch { /* no location in odd embedders */ }
+  return false
+}
+applyHashHandoff()
+/* The launcher reuses an open dashboard tab: navigating / to /#key=... is a hash-only
+ * change, the page does NOT reload, and module init never re-runs — without this listener
+ * the handoff silently never lands and the operator sits at the key dialog with a valid
+ * key in the address bar (production incident, migration day). */
+try {
+  window.addEventListener("hashchange", () => { applyHashHandoff() })
+} catch { /* as above */ }
+let refusedWithKey = false
 export const auth = {
   get needed() { return needKey },
+  /* true when the 401 arrived while a key was stored — meaning the key itself was refused
+   * (rotated, revoked, or never valid here), not merely absent */
+  get refusedKey() { return refusedWithKey },
   get key() { return apiKey },
   set(k: string) {
+    refusedWithKey = false
     apiKey = k || null
     try { if (k) localStorage.setItem("radiance.key", k); else localStorage.removeItem("radiance.key") } catch { /* as above */ }
     needKey = false
@@ -140,6 +161,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
    * the entry URL carries a trailing slash (/dashboard/ -> /dashboard/history). */
   const r = await fetch(new URL("/" + path.replace(/^\/+/, ""), location.origin), { cache: "no-store", ...init, headers })
   if (r.status === 401) {
+    refusedWithKey = Boolean(apiKey)
     if (!needKey) { needKey = true; listeners.forEach((f) => f()) }
     throw new HttpError(401, "an API key is required")
   }
