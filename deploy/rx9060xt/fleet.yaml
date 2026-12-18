@@ -3,10 +3,13 @@ server:
   port: 8098
   capabilities-cache: ${RADIANCE_STATE_DIR}/capabilities-cache.json
   memory-url: http://127.0.0.1:18100
-  # keyless loopback is OFF since the keyring migration (2026-12-18): every caller presents
-  # a key the ring holds. local tooling resolves fleet.env; browsers paste the operator key;
-  # mesh peers present their minted service keys through the tunnel.
+  # the keyless local operator is the adjudicated posture (2026-12-18, post-migration
+  # reversal): single-user box, loopback-only bind — the keyring stays in the tree for
+  # LAN binds and non-mesh clients. the browser drive-by defense holds independently of it.
   loopback-keyless: true
+  # ADR-0076: the mesh ingress — radcore's tunnel target. never keyless; scope comes only
+  # from pin attestation or bearer keys. mesh peers authenticate by handshake identity.
+  mesh-port: 8099
 
 memory:
   gpu-headroom-mib: 96
