@@ -205,6 +205,18 @@ marked as an incomplete item in the terminal response.
   compress-not-failover) — the seam is deliberate, keep it.
 - finish=length mid-tool-call no longer emits the partial call (see above).
 
+## VRAM retention-leak telemetry (added 2026-12-18, leak ledger)
+
+- Engines register owner birth/death in the device layer; `/admin/fleet` exposes
+  `orphaned_device_bytes` + `orphaned_by_owner` ONLY when nonzero — a dead owner still
+  holding device memory past the 10 s settle grace. Never present in healthy operation.
+- If it appears: the owner id keys back to the model through the load logs (`model X:
+  loading` lines bracket the engine's lifetime); the unload path also RAD_WARNs per orphan
+  once a card empties. That is the diagnosis path for the 15.4 GiB retention incident
+  class — no longer restart-and-shrug.
+- Blind spot by design: allocations bypassing rad_dev_alloc (kernel plugins calling
+  hipMalloc directly) are invisible to this as to all internal accounting.
+
 ## Memory subsystem — LIVE IN PRODUCTION (verified end-to-end 2026-12-17)
 
 - fleet.yaml carries `memory-url: "http://127.0.0.1:18100"` in the server block; the sidecar
