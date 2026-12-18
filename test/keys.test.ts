@@ -151,3 +151,29 @@ test("global scope actions appear in every scope", () => {
     assert.ok(reg.footer(scope, ctx).some((f) => f.label === "commands"), `missing in ${scope}`)
   }
 })
+
+test("runAction invokes the same registered action as a semantic click control", () => {
+  const reg = mkRegistry()
+  const ctx: Ctx = { running: false, log: [] }
+  const res = reg.runAction("start", ctx)
+  assert.equal(res.handled, true)
+  assert.deepEqual(ctx.log, ["start"])
+  assert.equal(reg.runAction("missing", ctx).handled, false)
+  assert.equal(reg.canRun("start", ctx), true)
+  ctx.running = true
+  assert.equal(reg.runAction("start", ctx).handled, false, "when-gated actions cannot be clicked blind")
+  assert.equal(reg.canRun("start", ctx), false)
+})
+
+test("runAction preserves danger two-step semantics for mouse activation", () => {
+  const reg = mkRegistry()
+  const ctx: Ctx = { running: true, log: [] }
+  const first = reg.runAction("stop", ctx)
+  assert.equal(first.confirmPrompt, "press x again to stop the server")
+  assert.deepEqual(ctx.log, [])
+  assert.equal(reg.pendingActionId(), "stop")
+  const second = reg.runAction("stop", ctx)
+  assert.equal(second.confirmPrompt, undefined)
+  assert.deepEqual(ctx.log, ["stop"])
+  assert.equal(reg.pendingActionId(), null)
+})

@@ -1192,7 +1192,7 @@ export function buildUnifiedFitCatalog(opts: {
       name: p.friendlyName,
       family: isQwen4Extra ? "Qwen 4" : "Local .rad",
       sourceKind: "local-rad",
-      sourceLabel: `✓ ${p.driveLabel || "Local"}`,
+      sourceLabel: p.experimental ? "⚠ Exp" : `✓ ${p.driveLabel || "Local"}`,
       paramsLabel: parsedParams.paramsLabel,
       totalParamsB: parsedParams.totalB,
       activeParamsB: parsedParams.activeB,
@@ -1204,7 +1204,7 @@ export function buildUnifiedFitCatalog(opts: {
       compatible: true,
       ...scored,
       targetCtx: Math.min(targetCtx, p.ctx || 65536),
-      notes: p.tagline || `Local .rad container (${p.radPath})`,
+      notes: `${p.experimental ? "Experimental local container — not production-validated" : p.inFleet ? p.tagline : "Discovered locally — not fleet-validated"}${p.inFleet ? "" : ` · ${p.tagline || p.radPath}`}`,
       presetId: p.id,
       radPath: p.radPath,
     })

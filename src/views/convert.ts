@@ -14,6 +14,7 @@ import {
   runRadConvertPlanCheck,
   verifyRadContainer,
 } from "../system.ts"
+import { renderButtonRowSuffix, renderSemanticButtonRow, shouldActivateListValue } from "../ui.ts"
 
 export interface ConvertState {
   step: 1 | 2 | 3
@@ -232,6 +233,10 @@ export function renderConvertView(
   hooks?: {
     onEnterStep3?: () => void
     onIncompatibleBlocked?: (reason: string) => void
+    onCycleCtx?: () => void
+    onEditOutput?: () => void
+    onStartConversion?: () => void
+    onCancelConversion?: () => void
   },
 ): void {
   const [stepHeaderRect, contentRect] = split(rect, "rows", [2, -1])
@@ -250,6 +255,20 @@ export function renderConvertView(
     "─".repeat(Math.max(1, stepHeaderRect.columns - 2)),
     frame.theme.muted,
   )
+
+  const activateSource = (val: string) => {
+    const picked = st.sources.find((x) => x.id === val)
+    if (picked?.compatible === false) {
+      hooks?.onIncompatibleBlocked?.(picked.incompatibleReason || picked.compatNote)
+      return
+    }
+    st.step = 2
+  }
+
+  const activateRecipe = (_val: string) => {
+    st.step = 3
+    hooks?.onEnterStep3?.()
+  }
 
   if (st.step === 1) {
     const readyCount = st.sources.filter((s) => s.compatible !== false).length
@@ -277,6 +296,7 @@ export function renderConvertView(
           },
           (root) => Input.Field(root, { x: filterRow.x + 9, y: filterRow.y, columns: Math.max(10, filterRow.columns - 10), rows: 1 }),
         )
+        frame.focus("convert-filter")
       } else {
         const filterHint = st.filterQuery
           ? `Showing ${filtered.length} matching "${st.filterQuery}"  ([/] edit · [u] unsupported)`
@@ -308,6 +328,7 @@ export function renderConvertView(
         Listbox.Root(
           frame,
           {
+          typeahead: false,
             id: "convert-step1-list",
             label: "Downloaded Models",
             items: filtered.map((s) => {
@@ -320,14 +341,9 @@ export function renderConvertView(
             value: st.selectedSourceId,
             activation: "manual",
             onHighlight: onSelectSource,
-            onValueChange: (val) => {
+            onValueChange: (val, details) => {
               onSelectSource(val)
-              const picked = st.sources.find((x) => x.id === val)
-              if (picked?.compatible === false) {
-                hooks?.onIncompatibleBlocked?.(picked.incompatibleReason || picked.compatNote)
-                return
-              }
-              st.step = 2
+              if (shouldActivateListValue(st, `source:${val}`, details)) activateSource(val)
             },
           },
           (root) => Listbox.Content(root, { ...inner, x: inner.x + 1, columns: Math.max(1, inner.columns - 2) }),
@@ -346,15 +362,23 @@ export function renderConvertView(
           truncate(incompatible ? `Unsupported: ${src.incompatibleReason || src.compatNote}` : `Note: ${src.compatNote}`, noteRect.columns - 2),
           incompatible ? frame.theme.warning : frame.theme.info,
         )
-        text(
-          frame,
-          noteRect.x + 1,
-          noteRect.y + 1,
-          incompatible
-            ? "Cannot convert to .rad directly — use BF16 HF weights, a pre-built .rad, or run GGUF in rxinfer."
-            : "Press Enter to continue to Step 2.",
-          incompatible ? frame.theme.muted : frame.theme.primary,
-        )
+        if (!incompatible) {
+          renderSemanticButtonRow(
+            frame,
+            { x: noteRect.x + 1, y: noteRect.y + 1, columns: 16, rows: 1 },
+            [{ id: "convert-step1-continue", label: "Continue", onPress: () => activateSource(src.id) }],
+            { compact: false, gap: 1 },
+          )
+          text(frame, noteRect.x + 18, noteRect.y + 1, "or Enter/double-click the model", frame.theme.primary)
+        } else {
+          text(
+            frame,
+            noteRect.x + 1,
+            noteRect.y + 1,
+            "Cannot convert to .rad directly — use BF16 HF weights, a pre-built .rad, or run GGUF in rxinfer.",
+            frame.theme.muted,
+          )
+        }
       }
     }
     return
@@ -389,6 +413,7 @@ export function renderConvertView(
       Listbox.Root(
         frame,
         {
+          typeahead: false,
           id: "convert-step2-list",
           label: "Recipes",
           items: choices.map((r) => {
@@ -405,10 +430,9 @@ export function renderConvertView(
           value: st.selectedRecipeName,
           activation: "manual",
           onHighlight: onSelectRecipe,
-          onValueChange: (val) => {
+          onValueChange: (val, details) => {
             onSelectRecipe(val)
-            st.step = 3
-            hooks?.onEnterStep3?.()
+            if (shouldActivateListValue(st, `recipe:${val}`, details)) activateRecipe(val)
           },
         },
         (root) => Listbox.Content(root, { ...inner, x: inner.x + 1, columns: Math.max(1, inner.columns - 2) }),
@@ -418,7 +442,13 @@ export function renderConvertView(
     if (noteRect) {
       const rec = choices.find((r) => r.name === st.selectedRecipeName)
       text(frame, noteRect.x + 1, noteRect.y, truncate(rec?.summary ?? "", noteRect.columns - 2), frame.theme.info)
-      text(frame, noteRect.x + 1, noteRect.y + 1, "Press Enter to verify pre-flight & review (or Esc to go back).", frame.theme.primary)
+      renderSemanticButtonRow(
+        frame,
+        { x: noteRect.x + 1, y: noteRect.y + 1, columns: 20, rows: 1 },
+        [{ id: "convert-step2-continue", label: "Verify & Review", onPress: () => activateRecipe(st.selectedRecipeName) }],
+        { compact: false, gap: 1 },
+      )
+      text(frame, noteRect.x + 23, noteRect.y + 1, "or Enter/double-click · Esc back", frame.theme.primary)
     }
     return
   }
@@ -533,13 +563,36 @@ export function renderConvertView(
         },
         (root) => Input.Field(root, { x: editRect.x + 14, y: editRect.y, columns: Math.max(12, editRect.columns - 15), rows: 1 }),
       )
+      frame.focus("convert-out-edit")
     } else {
-      text(
+      const primaryLabel = st.running ? "Converting..." : "Start Conversion"
+      const primaryEnd = renderSemanticButtonRow(
         frame,
-        editRect.x + 1,
+        { x: editRect.x + 1, y: editRect.y, columns: Math.min(24, editRect.columns - 2), rows: 1 },
+        [{
+          id: "convert-start-primary",
+          label: primaryLabel,
+          disabled: st.running || !hooks?.onStartConversion,
+          onPress: () => hooks?.onStartConversion?.(),
+        }],
+        { compact: false, gap: 1 },
+      )
+      const controlEnd = renderSemanticButtonRow(
+        frame,
+        { x: primaryEnd + 1, y: editRect.y, columns: Math.max(0, editRect.x + editRect.columns - primaryEnd - 2), rows: 1 },
+        [
+          { id: "convert-change-ctx", label: `c ctx:${Math.round(maxCtx / 1024)}K`, disabled: st.running || !hooks?.onCycleCtx, onPress: () => hooks?.onCycleCtx?.() },
+          { id: "convert-change-output", label: "o output", disabled: st.running || !hooks?.onEditOutput, onPress: () => hooks?.onEditOutput?.() },
+          ...(st.running ? [{ id: "convert-cancel", label: "cancel", disabled: !hooks?.onCancelConversion, onPress: () => hooks?.onCancelConversion?.() }] : []),
+        ],
+        { compact: true, gap: 1 },
+      )
+      renderButtonRowSuffix(
+        frame,
+        controlEnd + 1,
         editRect.y,
-        truncate(`[o] Change output path   Command: rad-convert ${args.join(" ")}`, editRect.columns - 2),
-        frame.theme.muted,
+        editRect.x + editRect.columns - 1,
+        `Command: rad-convert ${args.join(" ")}`,
       )
     }
   }

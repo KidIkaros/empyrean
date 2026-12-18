@@ -16,6 +16,7 @@ import {
   searchHfModels,
 } from "../hf.ts"
 import { filterMatchingRecipes, type RecipeItem } from "../system.ts"
+import { renderButtonRowSuffix, renderSemanticButton, renderSemanticButtonRow, shouldActivateListValue } from "../ui.ts"
 
 export interface DownloadState {
   step: 1 | 2 | 3
@@ -261,6 +262,10 @@ export function renderDownloadView(
   onInspectRepo: (repoId: string) => void,
   onRedraw: () => void,
   onStartDownload?: () => void,
+  ui?: {
+    onAction?: (id: string) => boolean
+    onSetFeedTab?: (tab: HfFeedTab) => void
+  },
 ): void {
   const [stepHeaderRect, contentRect] = split(rect, "rows", [2, -1])
   if (!stepHeaderRect || !contentRect) return
@@ -303,18 +308,44 @@ export function renderDownloadView(
           (root) =>
             Input.Field(root, { x: queryRect.x + 17, y: queryRect.y, columns: Math.max(10, queryRect.columns - 18), rows: 1 }),
         )
+        frame.focus("hf-query-input")
       } else {
-        const t1 = st.feedTab === "radiance" ? "[● Live .rad]" : "[Live .rad]"
-        const t2 = st.feedTab === "gguf" ? "[● GGUF raw]" : "[GGUF raw]"
-        const t3 = st.feedTab === "trending" ? "[● Trending]" : "[Trending]"
-        const label = st.inspecting
-          ? `Inspecting ${st.selectedRepoId || st.query}...`
+        const feedButton = (tab: HfFeedTab, label: string) => ({
+          id: `hf-feed-${tab}`,
+          label: `${st.feedTab === tab ? "● " : ""}${label}`,
+          active: st.feedTab === tab,
+          disabled: !ui?.onSetFeedTab,
+          onPress: () => ui?.onSetFeedTab?.(tab),
+        })
+        const endX = renderSemanticButtonRow(
+          frame,
+          { x: queryRect.x + 1, y: queryRect.y, columns: queryRect.columns - 2, rows: 1 },
+          [
+            {
+              id: "hf-open-search",
+              label: "/ search",
+              disabled: false,
+              onPress: () => {
+                st.inputActive = true
+                onRedraw()
+              },
+            },
+            { id: "hf-cycle-feed", label: "[f] Feed:", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("hf-feed") },
+            feedButton("radiance", ".rad"),
+            feedButton("gguf", "GGUF"),
+            feedButton("trending", "Trending"),
+            { id: "hf-refresh-feed", label: "r refresh", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("hf-refresh") },
+          ],
+          { compact: true, gap: 1 },
+        )
+        const status = st.inspecting
+          ? ` inspecting ${st.selectedRepoId || st.query}...`
           : st.searching
-            ? st.statusLine
+            ? ` ${st.statusLine}`
             : st.searchHits.length > 0
-              ? `Search "${st.query}" (${st.searchHits.length}) · [f] Feed: ${t1} ${t2} ${t3} · [/] search`
-              : `[f] Feed: ${t1} ${t2} ${t3}  ·  [/] Search any repo  ·  [r] Refresh`
-        text(frame, queryRect.x + 1, queryRect.y, truncate(label, queryRect.columns - 2), frame.theme.info)
+              ? ` search "${st.query}" (${st.searchHits.length})`
+              : ""
+        renderButtonRowSuffix(frame, endX + 1, queryRect.y, queryRect.x + queryRect.columns - 1, status)
       }
     }
 
@@ -365,6 +396,7 @@ export function renderDownloadView(
         Listbox.Root(
           frame,
           {
+          typeahead: false,
             id: "hf-repo-list",
             label: "HF Repositories",
             items: items.map((i) => ({ value: i.value, label: i.label })),
@@ -372,9 +404,9 @@ export function renderDownloadView(
             value: st.selectedRepoId,
             activation: "manual",
             onHighlight: (val) => (st.selectedRepoId = val),
-            onValueChange: (val) => {
+            onValueChange: (val, details) => {
               st.selectedRepoId = val
-              onInspectRepo(val)
+              if (shouldActivateListValue(st, `repo:${val}`, details)) onInspectRepo(val)
             },
           },
           (root) => Listbox.Content(root, { ...inner, x: inner.x + 1, columns: Math.max(1, inner.columns - 2) }),
@@ -386,12 +418,23 @@ export function renderDownloadView(
       const current = items.find((i) => i.value === st.selectedRepoId)
       const firstLine = st.inspecting || st.searching ? st.statusLine : current?.hint || st.statusLine
       text(frame, noteRect.x + 1, noteRect.y, truncate(firstLine, noteRect.columns - 2), frame.theme.muted)
-      text(
+      const inspectEnd = renderSemanticButtonRow(
         frame,
-        noteRect.x + 1,
+        { x: noteRect.x + 1, y: noteRect.y + 1, columns: noteRect.columns - 2, rows: 1 },
+        [{
+          id: "hf-inspect-selected",
+          label: "Inspect Repo",
+          disabled: !st.selectedRepoId || st.inspecting,
+          onPress: () => onInspectRepo(st.selectedRepoId),
+        }],
+        { compact: false, gap: 1 },
+      )
+      renderButtonRowSuffix(
+        frame,
+        inspectEnd + 1,
         noteRect.y + 1,
-        truncate("Press Enter to inspect files & auto-conversion plan (downloads go to USB SSD).", noteRect.columns - 2),
-        frame.theme.primary,
+        noteRect.x + noteRect.columns - 1,
+        "or Enter/double-click a repo · downloads go to USB SSD",
       )
     }
     return
@@ -417,6 +460,7 @@ export function renderDownloadView(
       Listbox.Root(
         frame,
         {
+          typeahead: false,
           id: "hf-file-picker",
           label: "Repo Files",
           items: selectableFiles.map((f) => ({ value: f, label: f })),
@@ -427,9 +471,10 @@ export function renderDownloadView(
             st.selectedFile = val
             rebuildDownloadPlan(st, cfg)
           },
-          onValueChange: (val) => {
+          onValueChange: (val, details) => {
             st.selectedFile = val
             rebuildDownloadPlan(st, cfg)
+            if (!shouldActivateListValue(st, `file:${val}`, details)) return
             if (onStartDownload) {
               onStartDownload()
             } else {
@@ -442,6 +487,7 @@ export function renderDownloadView(
     }
 
     if (planRect) {
+      const [planContentRect, planActionsRect] = split(planRect, "rows", [-1, 1], 0)
       const isRad = ins.format === "rad"
       const unsupportedConvert = ins.needsConvert && !ins.convertSupported
       const panelTitle = isRad
@@ -487,7 +533,7 @@ export function renderDownloadView(
                   ? [
                       {
                         key: "Recipe & Ctx",
-                        value: `${st.plan.recipeName}  ·  ${Math.round(st.plan.maxCtx / 1024)}K ctx  ([r] recipe · [c] ctx)`,
+                        value: `${st.plan.recipeName}  ·  ${Math.round(st.plan.maxCtx / 1024)}K ctx  ([e] recipe · [c] ctx)`,
                       },
                     ]
                   : []),
@@ -502,14 +548,39 @@ export function renderDownloadView(
             type: "StatusBadge",
             props: {
               label: multiFile
-                ? `${ins.compatNote}  (Press Enter on a file above or [d] to start)`
+                ? `${ins.compatNote}  (Enter/double-click a file above or Download below)`
                 : `${ins.compatNote}  ·  Press Enter to start`,
               status: isRad ? "ok" : ins.format === "unknown" ? "error" : "info",
             },
           },
         },
       }
-      renderGenUiSpec({ spec, store: createStateStore({}), frame, rect: planRect })
+      renderGenUiSpec({ spec, store: createStateStore({}), frame, rect: planContentRect ?? planRect, idPrefix: "hf-plan" })
+      if (planActionsRect) {
+        let x = planActionsRect.x + 1
+        const downloadWidth = Math.min(12, Math.max(0, planActionsRect.columns - 2))
+        renderSemanticButton(frame, { x, y: planActionsRect.y, columns: downloadWidth, rows: 1 }, {
+          id: "hf-start-download",
+          label: "Download",
+          disabled: st.running || !st.plan,
+          style: frame.theme.success,
+          onPress: () => {
+            if (onStartDownload) onStartDownload()
+            else startHfDownload(st, cfg, onRedraw, () => {})
+          },
+        })
+        x += downloadWidth + 2
+        renderSemanticButtonRow(
+          frame,
+          { x, y: planActionsRect.y, columns: Math.max(0, planActionsRect.x + planActionsRect.columns - x - 1), rows: 1 },
+          [
+            ...(ins.needsConvert ? [{ id: "hf-plan-autoconvert", label: `a auto:${st.autoConvert ? "on" : "off"}`, onPress: () => ui?.onAction?.("hf-autoconvert"), disabled: !ui?.onAction }] : []),
+            ...(st.recipeChoices.length > 0 ? [{ id: "hf-plan-recipe", label: "e recipe", onPress: () => ui?.onAction?.("hf-recipe"), disabled: !ui?.onAction }] : []),
+            { id: "hf-plan-ctx", label: `c ctx:${Math.round((st.plan?.maxCtx ?? 65536) / 1024)}K`, onPress: () => ui?.onAction?.("hf-ctx"), disabled: !ui?.onAction },
+          ],
+          { compact: true, gap: 1 },
+        )
+      }
     }
     return
   }

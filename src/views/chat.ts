@@ -21,6 +21,7 @@ import {
   renderGenUiSpec,
 } from "../genui/renderer.ts"
 import { formatGiB, getLocalProbeHost, resolveBindHost, streamChatCompletion, type TelemetrySnapshot } from "../system.ts"
+import { renderSemanticButton } from "../ui.ts"
 
 export interface ChatMessage {
   role: "user" | "assistant"
@@ -164,6 +165,11 @@ export function sendChatMessage(
   )
 }
 
+export interface ChatViewHandlers {
+  onAction?: (action: RenderedAction) => void
+  onToggleVisualCards?: () => void
+}
+
 export function renderChatView(
   frame: Frame,
   rect: Rect,
@@ -171,28 +177,45 @@ export function renderChatView(
   tel: TelemetrySnapshot,
   cfg: RadTuiUserConfig,
   onRedraw: () => void,
+  handlers: ChatViewHandlers = {},
 ): void {
   st.markdown ??= createMarkdown(frame.styles, frame.theme)
   const md = st.markdown
 
   if (!tel.apiReady && st.messages.length === 0) {
-    const noticeSpec: Spec = {
-      root: "chat-empty",
-      elements: {
-        "chat-empty": {
-          type: "AlertBanner",
-          props: {
-            title: tel.serverRunning ? "Starting Your Model..." : "No AI Model Running Yet",
-            message: tel.serverRunning
-              ? "Your model is still loading into GPU memory. Chat will become ready automatically in a few seconds."
-              : "Press [s] right now to start the recommended Qwen 3.8 27B model, or press [1]-[5] / Esc to switch tabs.",
-            severity: tel.serverRunning ? "warning" : "info",
-          },
+    const children = ["chat-empty"]
+    const elements: Spec["elements"] = {
+      "chat-empty-root": { type: "Stack", props: { direction: "vertical", gap: 0 }, children },
+      "chat-empty": {
+        type: "AlertBanner",
+        props: {
+          title: tel.serverRunning ? "Starting Your Model..." : "No AI Model Running Yet",
+          message: tel.serverRunning
+            ? "Your model is still loading into GPU memory. Chat will become ready automatically in a few seconds."
+            : "Start the recommended Qwen 3.8 27B model now, or use the numbered tabs to pick another model.",
+          severity: tel.serverRunning ? "warning" : "info",
         },
       },
     }
+    if (!tel.serverRunning) {
+      children.push("chat-start-button")
+      elements["chat-start-button"] = {
+        type: "ActionButton",
+        props: { label: "Start Qwen 3.8", action: "start_preset", params: { preset: "qwen38" }, tone: "primary" },
+      }
+    }
+    const noticeSpec: Spec = { root: "chat-empty-root", elements }
     const [boxRect] = split(rect, "rows", [6, -1])
-    if (boxRect) renderGenUiSpec({ spec: noticeSpec, store: createStateStore({}), frame, rect: boxRect })
+    if (boxRect) {
+      renderGenUiSpec({
+        spec: noticeSpec,
+        store: createStateStore({}),
+        frame,
+        rect: boxRect,
+        idPrefix: "chat-empty",
+        onAction: handlers.onAction,
+      })
+    }
     return
   }
 
@@ -211,14 +234,22 @@ export function renderChatView(
 
   const [statusRow, transcriptRect, ruleRect, inputRect] = split(chatInner, "rows", [1, -1, 1, 3])
   if (statusRow) {
-    const modeLabel = cfg.genUiEnabled ? "Visual Cards: ON (Ctrl+G)" : "Visual Cards: OFF (Ctrl+G)"
-    text(
-      frame,
-      statusRow.x + 1,
-      statusRow.y,
-      truncate(`${modeLabel} · ${st.lastStats}`, statusRow.columns - 2),
-      frame.theme.muted,
-    )
+    let x = statusRow.x + 1
+    if (handlers.onToggleVisualCards) {
+      renderSemanticButton(
+        frame,
+        { x, y: statusRow.y, columns: 12, rows: 1 },
+        {
+          id: "chat-visual-cards-toggle",
+          label: "Visual Cards",
+          compact: true,
+          onPress: handlers.onToggleVisualCards,
+        },
+      )
+      x += 13
+    }
+    const modeLabel = `${cfg.genUiEnabled ? "ON" : "OFF"} (Ctrl+G) · ${st.lastStats}`
+    text(frame, x, statusRow.y, truncate(modeLabel, Math.max(1, statusRow.x + statusRow.columns - x - 1)), frame.theme.muted)
   }
 
   if (transcriptRect) {
@@ -301,6 +332,8 @@ export function renderChatView(
       frame,
       rect: { x: gInner.x + 1, y: gInner.y, columns: Math.max(4, gInner.columns - 2), rows: gInner.rows },
       focusedButtonIndex: st.actionFocusIdx,
+      idPrefix: "chat-live-card",
+      onAction: handlers.onAction,
     })
     st.lastRenderedActions = res.actions
   } else {

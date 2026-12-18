@@ -14,6 +14,7 @@ import {
   needsMediumReasoning,
   type TelemetrySnapshot,
 } from "../system.ts"
+import { renderButtonRowSuffix, renderSemanticButtonRow, shouldActivateListValue } from "../ui.ts"
 
 export interface NetworkState {
   subview: "access" | "vallum"
@@ -235,6 +236,9 @@ export function renderNetworkView(
   cfg: RadTuiUserConfig,
   onSelectAccess: (choice: string) => void,
   onConfigDirty: () => void,
+  ui?: {
+    onAction?: (id: string) => boolean
+  },
 ): void {
   if (st.subview === "vallum") {
     const hasNativeRadcore = Boolean(findRadcoreBin()) || Boolean(tel.tunnelPublicLine)
@@ -285,24 +289,35 @@ export function renderNetworkView(
         truncate(`Authorized Peers: ${tel.tunnelAuthorizedPeers ?? 0} allowed ([p] add remote peer pin)`, w),
         frame.theme.selected,
       )
-      text(
-        frame,
-        inner.x + 1,
-        y++,
-        truncate(`[m] Mode: ${cfg.vallum.mode}   [e] Rendezvous: ${cfg.vallum.rendezvousAddr || "direct"}   [v] Back`, w),
-        frame.theme.muted,
-      )
       if (y < inner.y + inner.rows) {
-        text(
+        const primaryEnd = renderSemanticButtonRow(
           frame,
-          inner.x + 1,
-          y,
-          truncate(
-            st.notice || "[s] Start/Stop PQC Server  [p] Add Peer Pin  [y] Copy Command  [v]/[Esc] Back",
-            w,
-          ),
-          st.notice ? frame.theme.warning : frame.theme.info,
+          { x: inner.x + 1, y, columns: Math.min(34, w), rows: 1 },
+          [{
+            id: "vallum-toggle-server",
+            label: "[s] Start/Stop PQC Server",
+            disabled: !ui?.onAction,
+            onPress: () => ui?.onAction?.("vallum-serve"),
+          }],
+          { compact: true, gap: 1 },
         )
+        const controlsEnd = renderSemanticButtonRow(
+          frame,
+          { x: primaryEnd + 1, y, columns: Math.max(0, inner.x + 1 + w - primaryEnd - 1), rows: 1 },
+          [
+            { id: "vallum-add-peer", label: "p peer", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("vallum-peer") },
+            { id: "vallum-copy-cmd", label: "y copy", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("vallum-copy") },
+            { id: "vallum-cycle-mode", label: `m mode:${cfg.vallum.mode}`, disabled: !ui?.onAction, onPress: () => ui?.onAction?.("vallum-mode") },
+            { id: "vallum-edit-rendezvous", label: "e rendezvous", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("vallum-edit-rendezvous") },
+            { id: "vallum-back-access", label: "v back", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("vallum-back") },
+          ],
+          { compact: true, gap: 1 },
+        )
+        renderButtonRowSuffix(frame, controlsEnd + 1, y, inner.x + 1 + w, st.notice || "")
+        y++
+      }
+      if (y < inner.y + inner.rows && st.notice) {
+        text(frame, inner.x + 1, y, truncate(st.notice, w), frame.theme.warning)
       }
     }
 
@@ -337,6 +352,80 @@ export function renderNetworkView(
         frame,
         { id: "vallum-sub-log", label: "Vallum Output", total: st.vallumLogs.length, stickToEnd: true, lines: st.vallumLogs },
         (area) => ScrollArea.Viewport(area, { ...inner, x: inner.x + 1, columns: Math.max(1, inner.columns - 2) }),
+      )
+    }
+
+    if (st.editingField !== "none") {
+      const field = st.editingField
+      const title = field === "rendezvous" ? " Vallum Rendezvous Address " : " Vallum Pairing Phrase "
+      const value = field === "rendezvous" ? cfg.vallum.rendezvousAddr : cfg.vallum.phrase
+      const setValue = (next: string) => {
+        if (field === "rendezvous") cfg.vallum.rendezvousAddr = next
+        else cfg.vallum.phrase = next
+        onConfigDirty()
+      }
+      Dialog.Root(
+        frame,
+        {
+          id: `vallum-edit-${field}`,
+          title,
+          open: true,
+          dismissible: true,
+          onOpenChange: (open) => {
+            if (!open) st.editingField = "none"
+          },
+          keys: (key) => {
+            if (key.name === "escape") {
+              st.editingField = "none"
+              return true
+            }
+            return false
+          },
+        },
+        (dlg) =>
+          Dialog.Content(
+            dlg,
+            {
+              x: Math.max(3, Math.floor((frame.rect.columns - 66) / 2)),
+              y: Math.max(3, Math.floor((frame.rect.rows - 8) / 2)),
+              columns: Math.min(66, frame.rect.columns - 6),
+              rows: 8,
+            },
+            (part) => {
+              const pr = part.rect
+              text(
+                frame,
+                pr.x + 1,
+                pr.y,
+                field === "rendezvous" ? "Rendezvous host:port (blank means direct LAN):" : "Shared pairing phrase:",
+                frame.theme.info,
+              )
+              Input.Root(
+                frame,
+                {
+                  id: `vallum-${field}-input`,
+                  label: title.trim(),
+                  value,
+                  placeholder: field === "rendezvous" ? "example.ts.net:9443" : "three random words",
+                  onValueChange: setValue,
+                  onSubmit: () => {
+                    st.editingField = "none"
+                  },
+                },
+                (root) => Input.Field(root, { x: pr.x + 1, y: pr.y + 1, columns: Math.max(12, pr.columns - 2), rows: 1 }),
+              )
+              renderSemanticButtonRow(
+                frame,
+                { x: pr.x + 1, y: pr.y + 3, columns: Math.max(10, pr.columns - 2), rows: 1 },
+                [
+                  { id: `vallum-${field}-save`, label: "Save", onPress: () => (st.editingField = "none") },
+                  { id: `vallum-${field}-cancel`, label: "Cancel", onPress: () => (st.editingField = "none") },
+                ],
+                { compact: false, gap: 1 },
+              )
+              text(frame, pr.x + 26, pr.y + 3, "Enter/Esc also close", frame.theme.muted)
+            },
+          ),
       )
     }
 
@@ -382,7 +471,16 @@ export function renderNetworkView(
                 },
                 (root) => Input.Field(root, { x: pr.x + 1, y: pr.y + 1, columns: Math.max(12, pr.columns - 2), rows: 1 }),
               )
-              text(frame, pr.x + 1, pr.y + 3, "Enter = Allow Peer · Esc = Cancel", frame.theme.muted)
+              renderSemanticButtonRow(
+                frame,
+                { x: pr.x + 1, y: pr.y + 3, columns: Math.max(10, pr.columns - 2), rows: 1 },
+                [
+                  { id: "vallum-peer-allow", label: "Allow Peer", onPress: () => void submitVallumPeerPin(st) },
+                  { id: "vallum-peer-cancel", label: "Cancel", onPress: () => (st.vallumPeerInputOpen = false) },
+                ],
+                { compact: false, gap: 1 },
+              )
+              text(frame, pr.x + 28, pr.y + 3, "Enter/Esc also work", frame.theme.muted)
             },
           ),
       )
@@ -393,6 +491,34 @@ export function renderNetworkView(
   // Primary "Share & Tunnel" view
   const [listRect, detailsRect] = split(rect, "rows", [7, -1], 1)
   if (!listRect || !detailsRect) return
+  const [detailContentRect, detailActionsRect] = split(detailsRect, "rows", [-1, 1], 0)
+
+  const renderAccessActions = () => {
+    if (!detailActionsRect) return
+    const primaryLabel = st.selectedChoice === "vallum" ? "Open Vallum" : tel.serverRunning ? "Apply Access" : "Choose Access"
+    const primaryEnd = renderSemanticButtonRow(
+      frame,
+      { x: detailActionsRect.x + 1, y: detailActionsRect.y, columns: Math.min(18, detailActionsRect.columns - 2), rows: 1 },
+      [{
+        id: "network-apply-access",
+        label: primaryLabel,
+        disabled: !st.selectedChoice,
+        onPress: () => onSelectAccess(st.selectedChoice),
+      }],
+      { compact: false, gap: 1 },
+    )
+    renderSemanticButtonRow(
+      frame,
+      { x: primaryEnd + 1, y: detailActionsRect.y, columns: Math.max(0, detailActionsRect.x + detailActionsRect.columns - primaryEnd - 2), rows: 1 },
+      [
+        { id: "network-test-api", label: "t test API", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("net-test") },
+        { id: "network-copy-omh", label: "y copy OMH", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("net-copy") },
+        { id: "network-open-vallum", label: "v vallum PQC", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("net-vallum") },
+        { id: "network-api-key", label: cfg.apiKey ? "k clear key" : "k add key", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("net-key") },
+      ],
+      { compact: true, gap: 1 },
+    )
+  }
 
   const hasNativeTunnel = Boolean(findRadcoreBin()) || Boolean(tel.tunnelPublicLine)
   const choices = [
@@ -423,8 +549,8 @@ export function renderNetworkView(
   ]
 
   const listTitle = tel.serverRunning
-    ? " Network Access (Enter Applies & Rebinds Running Model) "
-    : " Step 1 of 2: Who Should Reach Your API? (Enter -> Pick Model) "
+    ? " Network Access (Enter/Double-click Applies & Rebinds) "
+    : " Step 1 of 2: Who Should Reach Your API? (Enter/Double-click) "
 
   const listInner = drawBox(frame.cells, listRect, {
     border: "rounded",
@@ -435,6 +561,7 @@ export function renderNetworkView(
   Listbox.Root(
     frame,
     {
+          typeahead: false,
       id: "network-choices",
       label: "Network Access",
       items: choices,
@@ -442,9 +569,9 @@ export function renderNetworkView(
       value: st.selectedChoice,
       activation: "manual",
       onHighlight: (val) => (st.selectedChoice = val),
-      onValueChange: (val) => {
+      onValueChange: (val, details) => {
         st.selectedChoice = val
-        onSelectAccess(val)
+        if (shouldActivateListValue(st, `access:${val}`, details)) onSelectAccess(val)
       },
     },
     (root) => Listbox.Content(root, { ...listInner, x: listInner.x + 1, columns: Math.max(1, listInner.columns - 2) }),
@@ -512,13 +639,14 @@ export function renderNetworkView(
           props: {
             title: "Next Step",
             message:
-              "Highlight Tailscale Tailnet or Home Network above and press Enter — you will be taken straight to Pick a Model so Radiance starts serving on that address.",
+              "Highlight Tailscale Tailnet or Home Network above, then press Enter/double-click, or use the Choose Access button below — you will be taken straight to Pick a Model.",
             severity: "info",
           },
         },
       },
     }
-    renderGenUiSpec({ spec: setupSpec, store: createStateStore({}), frame, rect: detailsRect })
+    renderGenUiSpec({ spec: setupSpec, store: createStateStore({}), frame, rect: detailContentRect ?? detailsRect, idPrefix: "network-setup" })
+    renderAccessActions()
     return
   }
 
@@ -606,5 +734,6 @@ export function renderNetworkView(
       },
     },
   }
-  renderGenUiSpec({ spec, store: createStateStore({}), frame, rect: detailsRect })
+  renderGenUiSpec({ spec, store: createStateStore({}), frame, rect: detailContentRect ?? detailsRect, idPrefix: "network-live" })
+  renderAccessActions()
 }

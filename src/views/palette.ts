@@ -1,4 +1,4 @@
-import { createFilter, Dialog, drawMatches, type Frame, Input, matchesShortcut, text, truncate } from "tui"
+import { Button, createFilter, Dialog, drawMatches, type Frame, Input, matchesShortcut, text, truncate } from "tui"
 
 export interface PaletteAction {
   id: string
@@ -70,6 +70,16 @@ export function renderCommandPalette(
     rows: height,
   }
 
+  const chooseAction = (action: PaletteAction | undefined) => {
+    if (!action) return
+    onClose()
+    if (action.danger) {
+      onDanger?.(action)
+    } else {
+      action.run()
+    }
+  }
+
   Dialog.Root(
     frame,
     {
@@ -98,14 +108,7 @@ export function renderCommandPalette(
           return true
         }
         if (key.name === "enter") {
-          const chosen = matches[st.selectedIndex] ?? matches[0]
-          onClose()
-          if (!chosen) return true
-          if (chosen.danger) {
-            onDanger?.(chosen)
-          } else {
-            chosen.run()
-          }
+          chooseAction(matches[st.selectedIndex] ?? matches[0])
           return true
         }
         return false
@@ -127,9 +130,7 @@ export function renderCommandPalette(
               st.selectedIndex = 0
             },
             onSubmit: () => {
-              const chosen = matches[st.selectedIndex] ?? matches[0]
-              onClose()
-              chosen?.run()
+              chooseAction(matches[st.selectedIndex] ?? matches[0])
             },
           },
           (root) =>
@@ -152,30 +153,43 @@ export function renderCommandPalette(
             const action = matches[idx]
             if (!action) break
             const selected = idx === st.selectedIndex
-            const prefix = selected ? "▶ " : "  "
-            const shortcut = action.shortcut ? `[${action.shortcut}]` : ""
-            const rowTextStr = `${prefix}[${action.category}] ${action.label}`
-            const avail = Math.max(8, r.columns - 2 - (shortcut ? shortcut.length + 2 : 0))
-            const clipped = truncate(rowTextStr, avail)
-            drawMatches(
+            const rowRect = { x: r.x + 1, y: listY + i, columns: Math.max(1, r.columns - 2), rows: 1 }
+            Button.Root(
               frame,
-              r.x + 1,
-              listY + i,
-              clipped,
-              st.query,
-              selected ? frame.theme.highlight : frame.theme.selected,
-              undefined,
-              frame.theme.primary,
+              {
+                id: `palette-action-${action.id}`,
+                label: action.label,
+                focusable: false,
+                onPress: () => chooseAction(action),
+              },
+              (root) =>
+                Button.Content(root, rowRect, () => {
+                  const prefix = selected ? "▶ " : "  "
+                  const shortcut = action.shortcut ? `[${action.shortcut}]` : ""
+                  const rowTextStr = `${prefix}[${action.category}] ${action.label}`
+                  const avail = Math.max(8, r.columns - 2 - (shortcut ? shortcut.length + 2 : 0))
+                  const clipped = truncate(rowTextStr, avail)
+                  drawMatches(
+                    frame,
+                    rowRect.x,
+                    rowRect.y,
+                    clipped,
+                    st.query,
+                    selected ? frame.theme.highlight : frame.theme.selected,
+                    undefined,
+                    frame.theme.primary,
+                  )
+                  if (shortcut && r.columns > shortcut.length + 6) {
+                    text(
+                      frame,
+                      r.x + r.columns - shortcut.length - 1,
+                      rowRect.y,
+                      shortcut,
+                      selected ? frame.theme.primary : frame.theme.muted,
+                    )
+                  }
+                }),
             )
-            if (shortcut && r.columns > shortcut.length + 6) {
-              text(
-                frame,
-                r.x + r.columns - shortcut.length - 1,
-                listY + i,
-                shortcut,
-                selected ? frame.theme.primary : frame.theme.muted,
-              )
-            }
           }
         }
 
@@ -184,7 +198,7 @@ export function renderCommandPalette(
             frame,
             r.x + 1,
             r.y + r.rows - 1,
-            truncate("↑/↓ Move · Enter Run · Esc Close · Type to fuzzy-filter", r.columns - 2),
+            truncate("↑/↓ Move · Enter/Click Run · Esc Close · Type to fuzzy-filter", r.columns - 2),
             frame.theme.muted,
           )
         }

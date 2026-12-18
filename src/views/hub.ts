@@ -22,6 +22,7 @@ import {
   type UnifiedFitEntry,
 } from "../fit.ts"
 import { type HfSearchHit } from "../hf.ts"
+import { renderButtonRowSuffix, renderSemanticButtonRow, shouldActivateListValue } from "../ui.ts"
 import {
   type BenchContender,
   type PresetItem,
@@ -155,19 +156,44 @@ export function renderHubView(
     onTriggerFitEntry: (entry: UnifiedFitEntry) => void
     onSearchHfQuery: (query: string) => void
     onRedraw: () => void
+    /** Direct semantic mode/action controls; keyboard behavior remains registry-owned. */
+    onSetHubMode?: (mode: HubMode) => void
+    onSetHfFeedTab?: (tab: import("../hf.ts").HfFeedTab) => void
+    onCancelConversion?: () => void
+    onAction?: (id: string) => boolean
   },
 ): void {
   const [barRect, bodyRect] = split(rect, "rows", [1, -1], 0)
   if (barRect) {
-    const fitBadge = hub.mode === "fit" ? "[● Hardware Fit (llmfit)]" : "[ Hardware Fit (llmfit) ]"
-    const convBadge = hub.mode === "convert" ? "[● Local Convert (.rad)]" : "[ Local Convert (.rad) ]"
-    const hfBadge = hub.mode === "hf" ? "[● HF Hub]" : "[ HF Hub ]"
-    text(
+    const prefix = "Hub & Convert:"
+    text(frame, barRect.x + 1, barRect.y, prefix, frame.theme.info)
+    const compactModes = barRect.columns < 96
+    const modes: Array<{ mode: HubMode; label: string }> = [
+      { mode: "fit", label: compactModes ? "Fit" : "Hardware Fit (llmfit)" },
+      { mode: "convert", label: compactModes ? "Convert" : "Local Convert (.rad)" },
+      { mode: "hf", label: compactModes ? "HF" : "HF Hub" },
+    ]
+    const items = modes.map((entry) => ({
+      id: `hub-mode-${entry.mode}`,
+      label: `${hub.mode === entry.mode ? "● " : ""}${entry.label}`,
+      active: hub.mode === entry.mode,
+      onPress: () => handlers.onSetHubMode?.(entry.mode),
+      disabled: !handlers.onSetHubMode,
+    }))
+    if (handlers.onAction) {
+      items.push({
+        id: "hub-mode-cycle",
+        label: "m cycle",
+        active: false,
+        onPress: () => handlers.onAction?.("hub-mode"),
+        disabled: false,
+      })
+    }
+    renderSemanticButtonRow(
       frame,
-      barRect.x + 1,
-      barRect.y,
-      truncate(`Hub & Convert:  ${fitBadge}  ${convBadge}  ${hfBadge}  ([m] cycle)`, barRect.columns - 2),
-      frame.theme.info,
+      { x: barRect.x + prefix.length + 2, y: barRect.y, columns: Math.max(1, barRect.columns - prefix.length - 3), rows: 1 },
+      items,
+      { compact: true, gap: 2 },
     )
   }
   if (!bodyRect) return
@@ -181,6 +207,7 @@ export function renderHubView(
       handlers.onInspectHfRepo,
       handlers.onRedraw,
       handlers.onStartHfDownload,
+      { onAction: handlers.onAction, onSetFeedTab: handlers.onSetHfFeedTab },
     )
     return
   }
@@ -196,6 +223,10 @@ export function renderHubView(
       {
         onEnterStep3: handlers.onEnterConvertStep3,
         onIncompatibleBlocked: handlers.onIncompatibleBlocked,
+        onCycleCtx: () => handlers.onAction?.("convert-ctx"),
+        onEditOutput: () => handlers.onAction?.("convert-output"),
+        onStartConversion: () => handlers.onAction?.("convert-start"),
+        onCancelConversion: handlers.onCancelConversion,
       },
     )
     return
@@ -218,10 +249,25 @@ export function renderHubView(
 
   if (hwStripRect) {
     const ctxK = `${Math.round(targetCtx / 1024)}K`
-    const incompatTag = hub.showIncompatible ? " [u]:+Incomp" : ""
     const tuneTag = hub.tunedMode ? "AUTO" : "RAW"
-    const strip = `RX 9060 XT ${hw.vramTotalGiB.toFixed(1)}G · [a]Tune:${tuneTag} · [f]Fit:${hub.fitFilter} · [s]Sort:${hub.sortMode} · [c]Src:${hub.categoryFilter} · [x]Ctx:${ctxK}${incompatTag} · (${rows.length})`
-    text(frame, hwStripRect.x + 1, hwStripRect.y, truncate(strip, hwStripRect.columns - 2), frame.theme.muted)
+    const prefix = `RX 9060 XT ${hw.vramTotalGiB.toFixed(1)}G ·`
+    text(frame, hwStripRect.x + 1, hwStripRect.y, prefix, frame.theme.muted)
+    const compactControls = hwStripRect.columns < 96
+    const controlItems = [
+      { id: "fit-strip-tunemode", label: compactControls ? `a ${tuneTag}` : `[a]Tune:${tuneTag}`, onPress: () => handlers.onAction?.("fit-tunemode") },
+      { id: "fit-strip-filter", label: compactControls ? `f ${hub.fitFilter}` : `[f]Fit:${hub.fitFilter}`, onPress: () => handlers.onAction?.("fit-filter") },
+      { id: "fit-strip-sort", label: compactControls ? `o ${hub.sortMode}` : `[o]Sort:${hub.sortMode}`, onPress: () => handlers.onAction?.("fit-sort") },
+      { id: "fit-strip-source", label: compactControls ? `c ${hub.categoryFilter}` : `[c]Src:${hub.categoryFilter}`, onPress: () => handlers.onAction?.("fit-source") },
+      { id: "fit-strip-ctx", label: compactControls ? `x ${ctxK}` : `[x]Ctx:${ctxK}`, onPress: () => handlers.onAction?.("fit-ctx") },
+      { id: "fit-strip-incompat", label: compactControls ? (hub.showIncompatible ? "u -incomp" : "u +incomp") : hub.showIncompatible ? "[u]-Incomp" : "[u]+Incomp", onPress: () => handlers.onAction?.("fit-incompat") },
+    ]
+    const endX = renderSemanticButtonRow(
+      frame,
+      { x: hwStripRect.x + prefix.length + 2, y: hwStripRect.y, columns: Math.max(1, hwStripRect.columns - prefix.length - 3), rows: 1 },
+      controlItems.map((item) => ({ ...item, disabled: !handlers.onAction })),
+      { compact: true, gap: 1 },
+    )
+    renderButtonRowSuffix(frame, endX + 1, hwStripRect.y, hwStripRect.x + hwStripRect.columns - 1, `(${rows.length})`)
   }
 
   if (showSearchRow && searchRect) {
@@ -249,8 +295,9 @@ export function renderHubView(
             rows: 1,
           }),
       )
+      frame.focus("hub-fit-search")
     } else {
-      const hfTag = hub.searchingHf ? " · querying HF Hub..." : " · [/] edit · [u] clear/incompat"
+      const hfTag = hub.searchingHf ? " · querying HF Hub..." : " · [/] edit · [u] unsupported"
       text(
         frame,
         searchRect.x + 1,
@@ -279,21 +326,26 @@ export function renderHubView(
       )
     } else {
       const tw = Math.max(40, tInner.columns - 2)
-      const tableRows = rows.map((r) => ({
-        value: r.id,
-        cells: [
+      const wide = tw >= 116
+      const tight = tw < 70
+      const tableRows = rows.map((r) => {
+        const cells = [
           r.installed ? "✓" : r.compatible ? " " : "✗",
           r.name,
-          r.paramsLabel,
-          r.format,
+        ]
+        if (wide) cells.push(r.paramsLabel, r.format)
+        cells.push(
           r.compatible ? r.score.toFixed(1) : "—",
           fitGlyph(r.fitLevel),
-          r.runMode,
+        )
+        if (!tight) cells.push(r.runMode)
+        cells.push(
           `${r.estMemGiB.toFixed(1)}G`,
           r.estTps > 0 ? `${r.estTps.toFixed(0)}/s` : "—",
-          r.sourceLabel,
-        ],
-      }))
+        )
+        if (!tight) cells.push(r.sourceLabel)
+        return { value: r.id, cells }
+      })
 
       Table.Root(
         frame,
@@ -302,24 +354,28 @@ export function renderHubView(
           label: "Hardware-Scored Models",
           columns: [
             { label: "✓", width: 2, align: "left" },
-            { label: "Model", width: Math.max(18, Math.floor(tw * 0.28)), align: "left" },
-            { label: "Params", width: 9, align: "right" },
-            { label: "Format", width: 10, align: "left" },
+            { label: "Model", align: "left" },
+            ...(wide
+              ? [
+                  { label: "Params", width: 9, align: "right" as const },
+                  { label: "Format", width: 10, align: "left" as const },
+                ]
+              : []),
             { label: "Score", width: 6, align: "right" },
             { label: "Fit", width: 8, align: "left" },
-            { label: "Mode", width: 7, align: "left" },
+            ...(!tight ? [{ label: "Mode", width: 7, align: "left" as const }] : []),
             { label: "Mem", width: 7, align: "right" },
             { label: "tok/s", width: 6, align: "right" },
-            { label: "Source", align: "right" },
+            ...(!tight ? [{ label: "Source", width: wide ? 14 : 12, align: "right" as const }] : []),
           ],
           rows: tableRows,
           highlighted: hub.selectedId,
           value: hub.selectedId,
           onHighlight: (val) => (hub.selectedId = val),
-          onValueChange: (val) => {
+          onValueChange: (val, details) => {
             hub.selectedId = val
             const picked = rows.find((x) => x.id === val)
-            if (picked) handlers.onTriggerFitEntry(picked)
+            if (picked && shouldActivateListValue(hub, val, details)) handlers.onTriggerFitEntry(picked)
           },
         },
         (root) => Table.Content(root, { ...tInner, x: tInner.x + 1, columns: tw }),
@@ -410,17 +466,32 @@ export function renderHubView(
         maxCtx: targetCtx,
       })
 
-      const actionHead = sel.installed
-        ? sel.presetId
-          ? "Action: [t] Auto-Tune (rad-autotune --apply) · Enter Serve"
-          : "Action: Installed (.rad) — Enter = Open on Models tab to serve"
+      const primaryLabel = sel.installed
+        ? "Open Models"
         : sel.sourceKind === "rad-hf" || sel.sourceKind === "hf-live"
-          ? `Action: Enter = Inspect & Download ${sel.repoId}`
+          ? "Inspect"
           : sel.compatible
-            ? `Action: [Enter] Open Convert Wizard  [r] Recipe:${chosenRecipe}  [p] Preflight`
-            : "Action: Not directly convertible via rad-convert ([u] toggle)"
+            ? "Convert"
+            : ""
+      const actionSuffix = sel.installed
+        ? sel.presetId
+          ? "installed · opens Models tab ([t] auto-tune)"
+          : "installed .rad · opens Models tab to serve"
+        : sel.sourceKind === "rad-hf" || sel.sourceKind === "hf-live"
+          ? `inspect & download ${sel.repoId}`
+          : sel.compatible
+            ? `open convert wizard · [e] recipe:${chosenRecipe} · [p] preflight`
+            : "not directly convertible via rad-convert ([u] toggle)"
 
-      text(frame, rightPlan.x, rightPlan.y, truncate(actionHead, rw), frame.theme.info)
+      const primaryEnd = primaryLabel
+        ? renderSemanticButtonRow(
+            frame,
+            { x: rightPlan.x, y: rightPlan.y, columns: rw, rows: 1 },
+            [{ id: "fit-inspector-primary", label: primaryLabel, onPress: () => handlers.onTriggerFitEntry(sel) }],
+            { compact: false, gap: 1 },
+          )
+        : rightPlan.x
+      renderButtonRowSuffix(frame, primaryEnd + 1, rightPlan.y, rightPlan.x + rw, actionSuffix)
       if (rightPlan.rows >= 2) {
         text(frame, rightPlan.x, rightPlan.y + 1, truncate(`$ ${cmdPreview}`, rw), frame.theme.code)
       }
@@ -443,7 +514,7 @@ export function renderHubView(
           frame,
           rightPlan.x,
           rightPlan.y + rightPlan.rows - 1,
-          truncate("[m] Wizard  [/] Search HF  [a] Tune/Raw  [t] Auto-Tune  [f] Fit  [s] Sort  [c] Source  [x] Ctx", rw),
+          truncate("[m] Wizard  [/] Search HF  [a] Tune/Raw  [t] Auto-Tune  [f] Fit  [o] Sort  [c] Source  [x] Ctx", rw),
           frame.theme.muted,
         )
       }

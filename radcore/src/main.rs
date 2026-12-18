@@ -6,14 +6,18 @@ mod tunnel;
 
 use std::env;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 #[derive(Parser)]
-#[command(name = "radcore", version, about = "Rust core for Radiance RX 9060 XT + Vallum PQC tunnel")]
+#[command(
+    name = "radcore",
+    version,
+    about = "Rust core for Radiance RX 9060 XT + Vallum PQC tunnel"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -28,6 +32,8 @@ enum Commands {
         #[arg(long)]
         api_key: Option<String>,
         #[arg(long)]
+        passive: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Stream 1-line JSON telemetry snapshots continuously for radtui
@@ -38,6 +44,8 @@ enum Commands {
         interval_ms: u64,
         #[arg(long)]
         api_key: Option<String>,
+        #[arg(long)]
+        passive: bool,
     },
     /// Deduplicated scan of PC + attached SSDs for .rad containers, recipes, and HF/GGUF sources
     Scan {
@@ -81,9 +89,7 @@ enum TunnelCommands {
         json: bool,
     },
     /// Authorize a remote peer's vallum1:... public identity line
-    Allow {
-        public_line: String,
-    },
+    Allow { public_line: String },
     /// Start Vallum PQC responder proxy (defaults: 0.0.0.0:8498 -> 127.0.0.1:8098)
     Serve {
         #[arg(long, default_value = "0.0.0.0:8498")]
@@ -135,7 +141,8 @@ fn resolve_radiance_paths(
         });
 
     let r_dir = recipes_dir.unwrap_or_else(|| rad_root.join("data").join("recipes"));
-    let bin = rad_convert_bin.unwrap_or_else(|| rad_root.join("build").join("bin").join("rad-convert"));
+    let bin =
+        rad_convert_bin.unwrap_or_else(|| rad_root.join("build").join("bin").join("rad-convert"));
     let home = radiance_home.unwrap_or_else(|| {
         env::var("RADIANCE_HOME")
             .map(PathBuf::from)
@@ -144,14 +151,19 @@ fn resolve_radiance_paths(
     (r_dir, bin, home)
 }
 
-async fn gather_telemetry(port: u16, api_key: Option<&str>) -> TelemetryPayload {
+async fn gather_telemetry(
+    port: u16,
+    api_key: Option<&str>,
+    probe_health: bool,
+    probe_api: bool,
+) -> TelemetryPayload {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let gpu_metrics = gpu::read_gpu_metrics();
     let (rad, net) = tokio::join!(
-        radiance::probe_radiance(port, api_key),
+        radiance::probe_radiance(port, api_key, probe_health, probe_api),
         network::collect_network_status(port),
     );
     let tun = tunnel::get_tunnel_status()
@@ -184,9 +196,10 @@ async fn main() -> Result<()> {
         Commands::Telemetry {
             port,
             api_key,
+            passive,
             json,
         } => {
-            let payload = gather_telemetry(port, api_key.as_deref()).await;
+            let payload = gather_telemetry(port, api_key.as_deref(), !passive, !passive).await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
@@ -212,10 +225,28 @@ async fn main() -> Result<()> {
             port,
             interval_ms,
             api_key,
+            passive,
         } => {
             let period = Duration::from_millis(interval_ms.clamp(400, 10_000));
+            let mut auth_failures = 0u32;
+            let mut next_api_probe_at = Instant::now();
             loop {
-                let payload = gather_telemetry(port, api_key.as_deref()).await;
+                let probe_api = !passive && Instant::now() >= next_api_probe_at;
+                let mut payload = gather_telemetry(port, api_key.as_deref(), !passive, probe_api).await;
+                if probe_api {
+                    if payload.radiance.auth_required {
+                        auth_failures = auth_failures.saturating_add(1);
+                        next_api_probe_at = Instant::now()
+                            + Duration::from_millis(radiance::telemetry_auth_backoff_ms(
+                                auth_failures,
+                            ));
+                    } else {
+                        auth_failures = 0;
+                        next_api_probe_at = Instant::now();
+                    }
+                } else if auth_failures > 0 {
+                    payload.radiance.auth_required = true;
+                }
                 println!("{}", serde_json::to_string(&payload)?);
                 tokio::time::sleep(period).await;
             }

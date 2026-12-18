@@ -30,6 +30,7 @@ export interface RadcoreRadianceProbe {
   loaded_max_ctx: number
   load_seconds: number | null
   fleet: unknown
+  memory: unknown
   stats: unknown
 }
 
@@ -116,9 +117,13 @@ export async function runRadcoreTelemetry(port: number, apiKey = ""): Promise<Ra
   if (!bin) return null
   try {
     const args = ["telemetry", "--port", String(port), "--json"]
-    if (apiKey.trim()) args.push("--api-key", apiKey.trim())
+    const explicitKey = apiKey.trim()
     const { stdout } = await execFileAsync(bin, args, {
-      env: { ...process.env, RADIANCE_ROOT: PATHS.radianceRoot },
+      env: {
+        ...process.env,
+        RADIANCE_ROOT: PATHS.radianceRoot,
+        ...(explicitKey ? { RADIANCE_API_KEY: explicitKey } : {}),
+      },
       timeout: 3500,
     })
     return JSON.parse(stdout) as RadcoreTelemetryPayload
@@ -185,7 +190,7 @@ export async function runRadcorePreflight(opts: {
 }
 
 export function startRadcoreWatch(
-  opts: { port: number; intervalMs?: number; apiKey?: string },
+  opts: { port: number; intervalMs?: number; apiKey?: string; passive?: boolean },
   onPayload: (payload: RadcoreTelemetryPayload) => void,
 ): { stop: () => void } | null {
   const bin = findRadcoreBin()
@@ -196,10 +201,15 @@ export function startRadcoreWatch(
     String(opts.port),
     "--interval-ms",
     String(opts.intervalMs ?? 1200),
+    ...(opts.passive ? ["--passive"] : []),
   ]
-  if (opts.apiKey?.trim()) args.push("--api-key", opts.apiKey.trim())
+  const explicitKey = (opts.apiKey ?? "").trim()
   let child: ChildProcess | null = spawn(bin, args, {
-    env: { ...process.env, RADIANCE_ROOT: PATHS.radianceRoot },
+    env: {
+      ...process.env,
+      RADIANCE_ROOT: PATHS.radianceRoot,
+      ...(explicitKey ? { RADIANCE_API_KEY: explicitKey } : {}),
+    },
     stdio: ["ignore", "pipe", "ignore"],
   })
   let buf = ""

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Test-double for rad-autotune: no GPU, no yaml writes. Records the invocation and exits 0.
+log="${RADTUI_STUB_LOG:-/tmp/radtui-stub-serve.log}"
+echo "autotune $*" >> "$log"
+echo "stub autotune: analyzed container"
+exit 0

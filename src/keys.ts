@@ -84,7 +84,7 @@ const CONFIRM_TIMEOUT_MS = 3500
 
 export class ActionRegistry<C> {
   private actions: Action<C>[] = []
-  private pending: { actionId: string; expiresAt: number } | null = null
+  private pending: { actionId: string; armedAt: number; expiresAt: number } | null = null
 
   registerAll(actions: Action<C>[]): this {
     for (const a of actions) this.actions.push(a)
@@ -110,32 +110,78 @@ export class ActionRegistry<C> {
     return null
   }
 
-  dispatch(key: KeyLike, scope: string, ctx: C, now = Date.now()): DispatchResult {
-    const action = this.match(key, scope, ctx)
-
-    if (this.pending) {
-      if (now > this.pending.expiresAt) {
-        this.pending = null
-      } else if (action && action.id === this.pending.actionId) {
-        /* second press of the same danger key: execute */
-        this.pending = null
-        action.run(ctx)
-        return { handled: true, actionId: action.id }
-      } else if (key.name !== "shift") {
-        /* any other key cancels the armed confirm and then falls through normally */
-        this.pending = null
-        if (!action) return { handled: true, cancelled: true }
-      }
-    }
-
-    if (!action) return { handled: false }
-
+  private activate(action: Action<C>, ctx: C, now: number): DispatchResult {
     if (action.danger) {
-      this.pending = { actionId: action.id, expiresAt: now + CONFIRM_TIMEOUT_MS }
+      this.pending = { actionId: action.id, armedAt: now, expiresAt: now + CONFIRM_TIMEOUT_MS }
       return { handled: true, confirmPrompt: this.resolve(action.danger.confirm, ctx), actionId: action.id }
     }
     action.run(ctx)
     return { handled: true, actionId: action.id }
+  }
+
+  private activateMatched(action: Action<C>, ctx: C, now: number): DispatchResult {
+    if (this.pending) {
+      if (now > this.pending.expiresAt) {
+        this.pending = null
+      } else if (action.id === this.pending.actionId) {
+        /* second activation of the same danger action: execute */
+        this.pending = null
+        action.run(ctx)
+        return { handled: true, actionId: action.id }
+      } else {
+        /* activating anything else cancels the armed confirm, then proceeds normally */
+        this.pending = null
+      }
+    }
+    return this.activate(action, ctx, now)
+  }
+
+  dispatch(key: KeyLike, scope: string, ctx: C, now = Date.now()): DispatchResult {
+    const action = this.match(key, scope, ctx)
+
+    if (this.pending && now <= this.pending.expiresAt && (!action || action.id !== this.pending.actionId) && key.name !== "shift") {
+      /* any other key cancels the armed confirm and then falls through normally */
+      this.pending = null
+      if (!action) return { handled: true, cancelled: true }
+    }
+
+    if (!action) return { handled: false }
+    return this.activateMatched(action, ctx, now)
+  }
+
+  /** Invoke an action by id. Semantic mouse controls use the same table as keys;
+   * danger actions keep the same first-arm/second-execute behavior as keyboard presses. */
+  runAction(id: string, ctx: C, now = Date.now()): DispatchResult {
+    const action = this.actions.find((candidate) => candidate.id === id)
+    if (!action || (action.when && !action.when(ctx))) return { handled: false }
+    return this.activateMatched(action, ctx, now)
+  }
+
+  /** Whether an action is currently available under its state predicate. */
+  canRun(id: string, ctx: C): boolean {
+    const action = this.actions.find((candidate) => candidate.id === id)
+    return Boolean(action && (!action.when || action.when(ctx)))
+  }
+
+  /** Id of the danger action currently awaiting its second activation, if any. */
+  pendingActionId(now = Date.now()): string | null {
+    if (!this.pending) return null
+    if (now > this.pending.expiresAt) {
+      this.pending = null
+      return null
+    }
+    return this.pending.actionId
+  }
+
+  /** When the current confirm was armed — mouse confirm clicks use this to ignore
+   * the second half of an accidental double-click that both armed and confirmed. */
+  pendingArmedAt(now = Date.now()): number | null {
+    if (!this.pending) return null
+    if (now > this.pending.expiresAt) {
+      this.pending = null
+      return null
+    }
+    return this.pending.armedAt
   }
 
   /** Confirm prompt currently armed, if any (for rendering a persistent indicator). */

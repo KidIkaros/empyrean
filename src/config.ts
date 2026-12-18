@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 
 export type BindMode = "localhost" | "tailnet" | "lan"
 export type VallumMode = "tailnet-direct" | "vallum-offer" | "vallum-join" | "vallum-lan"
+export type TelemetryMode = "passive" | "normal" | "debug"
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const RADIANCE_ROOT = process.env.RADIANCE_ROOT || resolve(APP_ROOT, "..", "radiance")
@@ -99,6 +100,7 @@ export interface RadTuiUserConfig {
   ctxOverride: number | null
   kvOverride: "" | "i8" | "i4r" | "bf16"
   genUiEnabled: boolean
+  telemetryMode: TelemetryMode
   portlessName: string
   omhProfileDir: string
   hfDownloadDir: string
@@ -120,21 +122,21 @@ export const PATHS = {
     : existsSync(join(homedir(), ".local", "bin", "radcore"))
       ? join(homedir(), ".local", "bin", "radcore")
       : "radcore",
-  serveScript: join(RADIANCE_ROOT, "scripts", "rx9060xt-serve.sh"),
+  serveScript: process.env.RADTUI_SERVE_SCRIPT || join(RADIANCE_ROOT, "scripts", "rx9060xt-serve.sh"),
   radianceBin: join(RADIANCE_ROOT, "build", "bin", "radiance"),
   radConvertBin: join(RADIANCE_ROOT, "build", "bin", "rad-convert"),
   radInfoBin: join(RADIANCE_ROOT, "build", "bin", "rad-info"),
   radTuneBin: join(RADIANCE_ROOT, "build", "bin", "rad-tune"),
-  radAutotuneBin: join(RADIANCE_ROOT, "build", "bin", "rad-autotune"),
+  radAutotuneBin: process.env.RADTUI_AUTOTUNE_BIN || join(RADIANCE_ROOT, "build", "bin", "rad-autotune"),
   radianceHome: process.env.RADIANCE_HOME || join(RADIANCE_ROOT, "build", "radiance_home"),
   deployDir: join(RADIANCE_ROOT, "deploy", "rx9060xt"),
   fleetYaml: join(RADIANCE_ROOT, "deploy", "rx9060xt", "fleet.yaml"),
   recipesDir: join(RADIANCE_ROOT, "data", "recipes"),
   benchDir: resolve(APP_ROOT, "..", "radiance-bench"),
   benchSummary: process.env.RADIANCE_BENCH_SUMMARY || resolve(APP_ROOT, "..", "radiance-bench", "omh-quality-summary.json"),
-  radianceLog: "/tmp/rx9060xt-radiance.log",
-  pidFile: "/tmp/rx9060xt-radiance.pid",
-  metaFile: "/tmp/rx9060xt-radiance.meta",
+  radianceLog: process.env.RADTUI_RADIANCE_LOG || "/tmp/rx9060xt-radiance.log",
+  pidFile: process.env.RADTUI_PID_FILE || "/tmp/rx9060xt-radiance.pid",
+  metaFile: process.env.RADTUI_META_FILE || "/tmp/rx9060xt-radiance.meta",
   defaultRadOutDir: resolveDefaultRadDir(),
   defaultHfDownloadDir: resolveDefaultHfDir(),
   omhProfileDir: join(homedir(), ".hermes", "profiles", "omh-tui"),
@@ -145,8 +147,74 @@ export const PATHS = {
   userConfigDir: join(homedir(), ".config", "radtui"),
   userConfigFile: join(homedir(), ".config", "radtui", "config.json"),
   envFile: join(homedir(), ".config", "radtui", "env"),
+  radianceFleetEnvFile: process.env.RADTUI_FLEET_ENV_FILE || join(homedir(), ".config", "radiance", "fleet.env"),
   systemdUserDir: join(homedir(), ".config", "systemd", "user"),
 } as const
+
+export function readEnvFileValue(path: string, key: string): string {
+  try {
+    if (!existsSync(path)) return ""
+    for (const rawLine of readFileSync(path, "utf8").split("\n")) {
+      let line = rawLine.trim()
+      if (!line || line.startsWith("#")) continue
+      if (line.startsWith("export ")) line = line.slice(7).trimStart()
+      const eq = line.indexOf("=")
+      if (eq <= 0 || line.slice(0, eq).trim() !== key) continue
+      let value = line.slice(eq + 1).trim()
+      if (value.length >= 2) {
+        const quote = value[0]
+        if ((quote === "\"" || quote === "'") && value.endsWith(quote)) {
+          value = value.slice(1, -1)
+        }
+      }
+      return value.trim()
+    }
+  } catch {
+  }
+  return ""
+}
+
+export interface RadianceApiKeyResolution {
+  key: string
+  source: "configured" | "process-env" | "fleet-env" | "radtui-env" | "none"
+  path: string
+}
+
+export function resolveRadianceApiKeyDetail(
+  configured = "",
+  env: NodeJS.ProcessEnv = process.env,
+  files: string[] = [PATHS.radianceFleetEnvFile, PATHS.envFile],
+): RadianceApiKeyResolution {
+  const explicit = configured.trim()
+  if (explicit) return { key: explicit, source: "configured", path: PATHS.userConfigFile }
+  const fromProcess = (env.RADIANCE_API_KEY ?? "").trim()
+  if (fromProcess) return { key: fromProcess, source: "process-env", path: "RADIANCE_API_KEY" }
+  for (const path of files) {
+    const fromFile = readEnvFileValue(path, "RADIANCE_API_KEY").trim()
+    if (fromFile) {
+      return {
+        key: fromFile,
+        source: path === PATHS.radianceFleetEnvFile ? "fleet-env" : "radtui-env",
+        path,
+      }
+    }
+  }
+  return { key: "", source: "none", path: "" }
+}
+
+export function resolveRadianceApiKey(
+  configured = "",
+  env: NodeJS.ProcessEnv = process.env,
+  files: string[] = [PATHS.radianceFleetEnvFile, PATHS.envFile],
+): string {
+  return resolveRadianceApiKeyDetail(configured, env, files).key
+}
+
+export function telemetryModeTimings(mode: TelemetryMode): { watcherIntervalMs: number | null; fallbackIntervalMs: number } {
+  if (mode === "passive") return { watcherIntervalMs: 5000, fallbackIntervalMs: 5000 }
+  if (mode === "debug") return { watcherIntervalMs: 1200, fallbackIntervalMs: 1500 }
+  return { watcherIntervalMs: 5000, fallbackIntervalMs: 5000 }
+}
 
 export const DEFAULT_USER_CONFIG: RadTuiUserConfig = {
   bindMode: "localhost",
@@ -156,6 +224,7 @@ export const DEFAULT_USER_CONFIG: RadTuiUserConfig = {
   ctxOverride: 65536,
   kvOverride: "",
   genUiEnabled: true,
+  telemetryMode: "normal",
   portlessName: "radiance",
   omhProfileDir: join(homedir(), ".hermes", "profiles", "omh-tui"),
   hfDownloadDir: PATHS.defaultHfDownloadDir,
@@ -179,7 +248,7 @@ export function loadUserConfig(): RadTuiUserConfig {
       return structuredClone(DEFAULT_USER_CONFIG)
     }
     const raw = JSON.parse(readFileSync(PATHS.userConfigFile, "utf8")) as Partial<RadTuiUserConfig>
-    return {
+    const merged: RadTuiUserConfig = {
       ...DEFAULT_USER_CONFIG,
       ...raw,
       vallum: {
@@ -187,6 +256,8 @@ export function loadUserConfig(): RadTuiUserConfig {
         ...(raw.vallum ?? {}),
       },
     }
+    if (!["passive", "normal", "debug"].includes(merged.telemetryMode)) merged.telemetryMode = "normal"
+    return merged
   } catch {
     return structuredClone(DEFAULT_USER_CONFIG)
   }

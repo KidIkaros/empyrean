@@ -2,8 +2,11 @@
 
 ## Verify
 
-- `npm test` — node --test test/*.test.ts (currently 50/50; tests run against the REAL
-  radiance checkout at ../radiance via PATHS, so environment fixtures matter)
+- `npm test` — node --test test/*.test.ts (98/98 as of the fleet-killer hardening).
+  Tests MUST NEVER control real servers: PATHS serve-script/pid/meta/fleet-env are
+  env-overridden to a stub control plane in test processes, and control assertions read
+  the stub's invocation log. A test that can `rx9060xt-serve.sh stop` the production
+  fleet is itself a fleet-killer — proven live, it killed the fleet mid-session.
 - tsc has no project tsconfig; check with:
   `/usr/bin/tsc --noEmit --target esnext --module nodenext --moduleResolution nodenext --allowImportingTsExtensions --strict false --skipLibCheck src/index.ts`
 - Runtime smoke test needs a pty (`script -qec` or a pty driver) — the app is a raw-mode TUI.
@@ -11,13 +14,60 @@
 
 ## Architecture invariants (do not regress)
 
-- `src/keys.ts` is the single source of truth for keybindings: dispatch AND footer render
-  from it. Never add key handling inside views that duplicates registry actions — dialogs
-  forward into the registry via `onDialogKey` because `Dialog` traps keys while open.
-- Enter is never destructive. Destructive actions use the registry's `danger` two-step.
+- `src/keys.ts` is the single source of truth for activation semantics: key dispatch,
+  footer rendering, and semantic mouse buttons all use it. Never add key/mouse handling
+  inside views that duplicates registry actions — dialogs forward into the registry via
+  `onDialogKey` because `Dialog` traps keys while open.
+- Mouse semantics are deliberate: real controls (buttons/tabs/inputs/rows) are clickable;
+  plain explanatory text stays inert. A first row click selects; only Enter or a quick
+  second click activates. Enter is never destructive. Destructive actions use the
+  registry's `danger` two-step for both keys and clicks.
 - Presentation facts (hub list, model details) must derive from real data (fleet.yaml
   metadata, sysfs VRAM, file sizes, bench scorecard) — never hand-written per-model strings.
 - Toasts overlay the footer row; footer-truth tests must not press keys that notify.
+- Listbox typeahead is DISABLED everywhere (`typeahead: false`): single letters belong
+  to the action registry, and a row whose name starts with one (StartLux vs [s]tart —
+  real incident) otherwise hijacks the key so the action never fires. Search is the
+  explicit / filter.
+- Never stop an unidentified server: activation must refuse when telemetry cannot
+  identify what is serving (auth-blind probing once made the fleet look like a foreign
+  single-model server and clicking a model STOPPED THE FLEET). The guard lives in
+  startModelById; invariant is "unidentified => no stop", regardless of auth state.
+- Pid files outlive processes and pids get recycled: aliveness checks must verify
+  /proc/<pid>/exe is really radiance — kill(pid,0) alone accepts ANY process. The
+  rx9060xt-serve.sh is_alive got the same hardening, without which `stop` could
+  sigterm whatever innocent process inherited the number.
+- Async failure messages must be actionable: autotune surfaces the binary's own
+  diagnosis line, server-start surfaces the engine log's first E-line, fleet API
+  errors surface the engine's message field (never raw json, never TypeError: fetch
+  failed), unreachable servers say so in words. A toast that says only "exit 1" is
+  a dead end.
+- Zero residents + high vram = the retention-leak signature (15.4 GiB once observed,
+  503s on an empty card, restart-only fix). detectVramLeakSignature flags it in the
+  models view; the 3.5 GiB threshold is conservative on purpose — the ~2 GiB desktop
+  baseline must never false-positive.
+
+
+## Telemetry auth correctness (added after the 401-spam fix)
+
+- Never pass bearer keys in child-process argv. radcore internally resolves
+  RADIANCE_API_KEY in this order: explicit config/CLI, process env,
+  ~/.config/radiance/fleet.env, then ~/.config/radtui/env. radtui spawns radcore
+  without --api-key; explicit keys are carried in the child environment instead.
+- Protected endpoints (/v1/models, /admin/fleet, /stats) are not a right derived
+  from public /health. fleet/stats may be queried only after /v1/models itself
+  succeeds; a 401/403 enters exponential auth backoff (5s, 15s, 30s, then 60s)
+  while passive GPU/process/log telemetry continues.
+- The top-level TUI must surface that state as "Server up — API key needed" rather
+  than looking like a model is merely starting.
+
+## pid-identity invariant (production incident 2026-12-17)
+
+- `/proc/<pid>/exe` readlink output carries a " (deleted)" suffix when the binary was
+  replaced underneath a running server — isPidAlive strips it before comparing. Without the
+  strip, a rebuilt-underneath fleet reads as not-running, and the serve script's "stale pid"
+  path duplicated the production port with two live servers. Regression test emulates with a
+  renamed deleted copy of /bin/sleep.
 
 ## Known upstream issues
 
@@ -25,3 +75,36 @@
   quit; `runCli` exits explicitly after teardown. Remove the workaround if tui fixes it.
 - ctrl+digit requires the kitty keyboard protocol (framework enables `\x1b[>1u`); on legacy
   terminals bare digits are the fallback when not typing.
+
+## Telemetry modes (Settings tab, added 2026-12-17)
+
+- Three modes in user config (`telemetryMode`): passive / normal / debug.
+  passive NEVER probes Radiance over HTTP automatically — radcore watch runs
+  with `--passive` (sysfs GPU, pid/meta, logs only); fallback polling passes
+  `includeApi:false`. normal/debug probe at 5s/1.2s cadence with auth backoff
+  (5/15/30/60s) on 401/403.
+- `configureWatcher()` in runCli re-diffs mode+apiKey every 1s and restarts
+  the radcore watcher live — do not revert to spawn-once-at-startup.
+- radcore re-resolves the API key EVERY probe (fleet.env rotation is live);
+  the explicit radtui override is baked into the child env at spawn, which is
+  why watcher restart on key change matters.
+- The manual debug probe (Settings → advanced wall) always probes regardless
+  of mode — that is the documented escape hatch, keep the copy honest.
+
+## Mouse semantics (semantic-mouse pass, 2026-12-17)
+
+- Mouse reports must NEVER enter the keyboard action registry: the press half of a
+  click is consumed by its semantic component, but the RELEASE falls through to the
+  app keys handler, where the danger-confirm "any other key cancels" rule treated it
+  as a cancellation. `keys` returns false early for any item with `.mouse`.
+- An armed danger confirm outranks the toast in the footer: the toast is what armed
+  it, and rendering the toast instead hid the only control a mouse user could complete
+  it with. Armed state renders confirm + `esc cancel` as real semantic buttons.
+- Mouse confirm clicks within 600ms of the arm are ignored (`pendingArmedAt`): the
+  second half of one accidental double-click gesture must not count as confirmation.
+  Keyboard x-x stays two deliberate keystrokes with no guard.
+- Row lists use `shouldActivateListValue` everywhere: first click selects, quick
+  second click activates. Verified on models/hub/network/convert/download/settings.
+- When probing mouse behavior in tests, needle strings can match box TITLES before
+  list rows (`Telemetry probes` matched the detail panel title) — anchor on row-unique
+  text like `[General] Telemetry`.

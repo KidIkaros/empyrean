@@ -4,11 +4,13 @@ import { type BindMode, type RadTuiUserConfig } from "../config.ts"
 import { renderGenUiSpec, renderJsonRenderTuiSpec } from "../genui/renderer.ts"
 import {
   assessKvCapacity,
+  detectVramLeakSignature,
   buildEndpointInfo,
   type FleetModelInfo,
   type PresetItem,
   type TelemetrySnapshot,
 } from "../system.ts"
+import { renderSemanticButton, shouldActivateListValue } from "../ui.ts"
 
 export interface ModelsState {
   presets: PresetItem[]
@@ -68,6 +70,18 @@ function baseShortName(p: PresetItem): string {
   return p.label
 }
 
+function compactDriveLabel(drive: string): string {
+  if (drive === "Fast local") return "fast"
+  if (drive === "USB SSD") return "USB"
+  return drive
+}
+
+function describeStorageCopies(p: PresetItem): string | null {
+  if (!p.copies || p.copies.length < 2) return null
+  const drives = Array.from(new Set(p.copies.map((c) => compactDriveLabel(c.drive))))
+  return `${p.copies.length} copies: ${drives.join("+")}${p.copySizeMismatch ? " · sizes differ" : ""}`
+}
+
 export interface AdvancedDialogActions {
   onCycleBind: () => void
   onCycleCtx: () => void
@@ -79,6 +93,8 @@ export interface AdvancedDialogActions {
   /** forward a key into the app's action registry — the dialog traps keys while open,
    * so without this the cheat-sheet keys it documents would be dead inside it */
   onDialogKey?: (key: Key) => boolean
+  /** Invoke the app action registry by stable action id (semantic buttons use this). */
+  onAction?: (id: string) => boolean
 }
 
 export function renderModelsView(
@@ -96,17 +112,31 @@ export function renderModelsView(
   if (!leftRect || !rightRect) return
 
   const visible = getVisiblePresets(st)
+  const narrowList = leftRect.columns < 40
+  const compressedName = (p: PresetItem) => p.friendlyName.replace(/\s*\(([^)]*\s[^)]*)\)/g, "")
+  const compressedCounts = new Map<string, number>()
+  if (narrowList) {
+    for (const p of visible) {
+      const key = compressedName(p).toLowerCase()
+      compressedCounts.set(key, (compressedCounts.get(key) ?? 0) + 1)
+    }
+  }
+  const narrowName = (p: PresetItem) => {
+    const compressed = compressedName(p)
+    return (compressedCounts.get(compressed.toLowerCase()) ?? 0) > 1 ? p.id : compressed
+  }
 
   const shortListLabel = (p: PresetItem): string => {
     if (!tel.fleet) {
-      return baseShortName(p)
+      return narrowList ? narrowName(p) : baseShortName(p)
     }
     const fm = matchFleetEntry(p, tel)
-    /* narrow-column compression: parentheticals of one token (MTP, DFlash2) distinguish
-     * variants and stay; multi-word ones (Fast + Vision) are tagline noise the detail
-     * pane already shows — keeping them would truncate the live-state badge off the row */
-    const rawName = p.friendlyName.replace(/\s*\(([^)]*\s[^)]*)\)/g, "")
-    if (!fm) return `+ ${rawName} [TUNE+ADD]`
+    /* narrow rows prefer a unique recognizable name; if compression collapses variants
+     * into the same text, the canonical id is the distinguishing name */
+    const rawName = narrowList
+      ? narrowName(p)
+      : p.friendlyName.replace(/\s*\(([^)]*\s[^)]*)\)/g, "")
+    if (!fm) return `+ ${rawName} [${p.experimental ? "EXP" : "TUNE+ADD"}]`
     const state = fm.state.toLowerCase()
     if (state === "resident" || state === "open") return `● ${rawName} [LIVE]`
     if (state === "loading") return `◐ ${rawName} [LOADING]`
@@ -143,6 +173,9 @@ export function renderModelsView(
         (root) =>
           Input.Field(root, { x: filterRect.x + 9, y: filterRect.y, columns: Math.max(8, filterRect.columns - 10), rows: 1 }),
       )
+      /* Opening filter mode is an explicit keyboard mode: focus follows it, rather than
+       * leaving keystrokes in the listbox while the visible input sits unfocused. */
+      frame.focus("model-filter-input")
     } else {
       text(
         frame,
@@ -173,6 +206,9 @@ export function renderModelsView(
         {
           id: "model-picker",
           label: "AI Models",
+          /* typeahead off: single letters are registry actions (s start, t autotune...), and a row
+           * whose name starts with one would otherwise hijack the key. Search is the / filter. */
+          typeahead: false,
           items: listItems,
           highlighted: st.selectedId,
           value: st.selectedId,
@@ -181,8 +217,8 @@ export function renderModelsView(
             st.selectedId = val
             onHighlight(val)
           },
-          onValueChange: (val) => {
-            onTrigger(val)
+          onValueChange: (val, details) => {
+            if (shouldActivateListValue(st, val, details)) onTrigger(val)
           },
         },
         (root) => Listbox.Content(root, { ...listInner, x: listInner.x + 1, columns: Math.max(1, listInner.columns - 2) }),
@@ -209,15 +245,34 @@ export function renderModelsView(
   const kvStarved = kvCap?.severity === "starved"
   const kvTight = kvCap?.severity === "tight"
 
+  /* a running server whose API does not answer is NOT a server you can operate — the worst
+   * version of this failure offered "switch model" actions that silently could not work.
+   * name the actual problem before any action hint. */
+  /* passive mode never probes the API — absence of apiReady there is by design, not breakage */
+  const apiBroken = tel.serverRunning && !tel.apiReady && !st.busyMessage && cfg.telemetryMode !== "passive"
+  const apiBrokenHint = tel.authRequired
+    ? `⚠ server is running but API key auth fails — fix the key in Settings, then press [r]`
+    : `⚠ server process is alive but its API does not answer — check the Logs tab before acting`
+
+  /* the zero-resident vram-retention leak is a real recurring bug on this class of box —
+   * surface it before any action hint or the user debugs phantoms (503s on an empty card) */
+  const leak = detectVramLeakSignature(tel)
+
   const actionHint = st.busyMessage
     ? st.busyMessage
-    : kvStarved
+    : apiBroken
+      ? apiBrokenHint
+      : leak
+        ? `⚠ server holds ${leak.heldGib} GiB VRAM with zero residents — likely the retention leak; restart the server to reclaim`
+        : kvStarved
       ? `⚠ ${kvCap!.message}`
       : tel.fleet
         ? !preset
           ? "Press [r] to rescan local PC & SSD drives for .rad containers."
           : !fleetEntry
-            ? `Found on disk (${preset.driveLabel || "local"}) — Enter = Auto-Tune & Load into VRAM.`
+            ? preset.inFleet
+              ? `In fleet.yaml but this server does not serve it — Enter = Reload fleet & warm.`
+              : `Found on disk (${preset.driveLabel || "local"}) — Enter = Auto-Tune & Load into VRAM.`
             : isFleetResident
               ? `● LIVE now · Enter = Open Chat · [u] = Unload VRAM to standby · [x] = Stop server`
               : isFleetLoading
@@ -232,6 +287,22 @@ export function renderModelsView(
   const [telStripRect, detailRect] =
     rightRect.rows >= 22 ? split(rightRect, "rows", [6, -1], 0) : [null, rightRect]
 
+  const primaryActionLabel = !preset || st.busyMessage || isFleetLoading || apiBroken
+    ? ""
+    : tel.fleet
+      ? !fleetEntry
+        ? preset.inFleet
+          ? "Reload Fleet & Load"
+          : "Auto-Tune & Load"
+        : isFleetResident
+          ? "Open Chat"
+          : "Load & Hot-Swap"
+      : isThisRunning
+        ? "Open Chat"
+        : tel.serverRunning
+          ? "Switch To This Model"
+          : "Start This Model"
+
   const summaryChildren = telStripRect ? ["hero-card", "info-kv"] : ["hero-card", "gpu-meter", "info-kv"]
   const detailSpec: Spec = {
     root: "detail-root",
@@ -239,7 +310,7 @@ export function renderModelsView(
       "detail-root": {
         type: "Stack",
         props: { direction: "vertical", gap: 1 },
-        children: ["summary-panel", "action-banner"],
+        children: primaryActionLabel ? ["summary-panel", "action-banner", "model-primary-action"] : ["summary-panel", "action-banner"],
       },
       "summary-panel": {
         type: "Panel",
@@ -282,6 +353,9 @@ export function renderModelsView(
           items: preset
             ? [
                 { key: "GPU Fit", value: preset.vramNote },
+                ...(describeStorageCopies(preset)
+                  ? [{ key: "Storage Copies", value: describeStorageCopies(preset)! }]
+                  : []),
                 ...(kvCap && kvCap.severity !== "unknown"
                   ? [
                       {
@@ -307,6 +381,15 @@ export function renderModelsView(
                 },
               ]
             : [],
+        },
+      },
+      "model-primary-action": {
+        type: "ActionButton",
+        props: {
+          label: primaryActionLabel || "Activate",
+          action: "activate_model",
+          params: { preset: preset?.id ?? "" },
+          tone: isThisRunning ? "secondary" : "primary",
         },
       },
       "action-banner": {
@@ -374,7 +457,18 @@ export function renderModelsView(
     renderJsonRenderTuiSpec(frame, { ...tInner, x: tInner.x + 1, columns: Math.max(8, tInner.columns - 2) }, telemetrySpec)
   }
 
-  renderGenUiSpec({ spec: detailSpec, store: createStateStore({}), frame, rect: detailRect ?? rightRect })
+  renderGenUiSpec({
+    spec: detailSpec,
+    store: createStateStore({}),
+    frame,
+    rect: detailRect ?? rightRect,
+    idPrefix: "models-detail",
+    onAction: preset && primaryActionLabel
+      ? (action) => {
+          if (action.action === "activate_model") onTrigger(preset.id)
+        }
+      : undefined,
+  })
 
   if (st.advancedOpen) {
     Dialog.Root(
@@ -408,24 +502,50 @@ export function renderModelsView(
           },
           (part) => {
             const r = part.rect
-            const lines = [
-              `[b] Network Access : ${describeBindMode(cfg.bindMode, tel, cfg.port)}`,
-              `[c] Context Limit  : ${cfg.ctxOverride ? `${cfg.ctxOverride} tokens` : "Preset default"}`,
-              `[k] KV Cache Mode  : ${cfg.kvOverride || "Preset default"}`,
-              `[t] Auto-Tune Model: Run native rad-autotune & register for switching`,
-              `[r] Rescan Drives  : Scan PC & SSDs for new .rad containers`,
-              `[u] Unload VRAM    : Unload active model to 0 GB standby`,
-              `[x] Stop Server    : Press twice to cleanly shut down server`,
-              "",
-              `API Host Now: ${buildEndpointInfo(cfg, tel).openAiBaseUrl}`,
-              "",
-              "Press a or Esc to close.",
-            ]
-            lines.forEach((line, i) => {
-              if (i < r.rows) {
-                text(frame, r.x + 1, r.y + i, truncate(line, r.columns - 2), i < 3 ? frame.theme.info : undefined)
-              }
-            })
+            const actionLine = (
+              y: number,
+              id: string,
+              keyLabel: string,
+              description: string,
+              danger = false,
+            ) => {
+              if (y >= r.rows) return
+              const width = Math.min(keyLabel.length, Math.max(0, r.columns - 2))
+              renderSemanticButton(frame, { x: r.x + 1, y: r.y + y, columns: width, rows: 1 }, {
+                id: `advanced-${id}`,
+                label: keyLabel,
+                compact: true,
+                disabled: !advancedActions?.onAction,
+                style: danger ? frame.theme.destructive : frame.theme.info,
+                onPress: () => advancedActions?.onAction?.(id),
+              })
+              text(
+                frame,
+                r.x + 1 + width + 1,
+                r.y + y,
+                truncate(description, Math.max(0, r.columns - width - 4)),
+                danger ? frame.theme.warning : undefined,
+              )
+            }
+            actionLine(0, "models-bind", "b network", `: ${describeBindMode(cfg.bindMode, tel, cfg.port)}`)
+            actionLine(1, "models-ctx", "c context", `: ${cfg.ctxOverride ? `${cfg.ctxOverride} tokens` : "Preset default"}`)
+            actionLine(2, "models-kv", "k kv cache", `: ${cfg.kvOverride || "Preset default"}`)
+            actionLine(3, "models-autotune", "t autotune", ": run native rad-autotune & register for switching")
+            actionLine(4, "models-rescan", "r rescan", ": scan PC & SSDs for new .rad containers")
+            actionLine(5, "models-unload", "u unload", ": unload active model to 0 GB standby")
+            actionLine(6, "models-stop", "x stop", ": press twice to cleanly shut down server", true)
+            if (r.rows > 8) {
+              text(frame, r.x + 1, r.y + 8, truncate(`API Host Now: ${buildEndpointInfo(cfg, tel).openAiBaseUrl}`, r.columns - 2), frame.theme.muted)
+            }
+            if (r.rows > 10) {
+              renderSemanticButton(frame, { x: r.x + 1, y: r.y + 10, columns: 10, rows: 1 }, {
+                id: "advanced-close",
+                label: "Close",
+                style: frame.theme.info,
+                onPress: () => (st.advancedOpen = false),
+              })
+              text(frame, r.x + 13, r.y + 10, truncate("a/Esc also closes", Math.max(0, r.columns - 15)), frame.theme.muted)
+            }
           },
         ),
     )

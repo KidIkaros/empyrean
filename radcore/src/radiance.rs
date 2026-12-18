@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ pub struct RadianceProbe {
     pub loaded_max_ctx: u64,
     pub load_seconds: Option<f64>,
     pub fleet: Option<serde_json::Value>,
+    pub memory: Option<serde_json::Value>,
     pub stats: Option<serde_json::Value>,
 }
 
@@ -74,7 +75,86 @@ pub fn local_probe_host(server_host: &str) -> &str {
     }
 }
 
-pub async fn probe_radiance(fallback_port: u16, api_key: Option<&str>) -> RadianceProbe {
+pub fn telemetry_auth_backoff_ms(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 | 1 => 5_000,
+        2 => 15_000,
+        3 => 30_000,
+        _ => 60_000,
+    }
+}
+
+fn read_env_file_value(path: &Path, key: &str) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim_start();
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() != key {
+            continue;
+        }
+        let mut value = value.trim().to_string();
+        if value.len() >= 2 {
+            let bytes = value.as_bytes();
+            let first = bytes[0];
+            let last = bytes[bytes.len() - 1];
+            if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+                value.remove(0);
+                value.pop();
+            }
+        }
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn home_config_file(parts: &[&str]) -> Option<PathBuf> {
+    let mut path = PathBuf::from(env::var_os("HOME")?);
+    for part in parts {
+        path.push(part);
+    }
+    Some(path)
+}
+
+pub fn resolve_api_key(cli_key: Option<&str>) -> Option<String> {
+    if let Some(key) = cli_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(key.to_string());
+    }
+    if let Some(key) = env::var("RADIANCE_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(key);
+    }
+    let mut candidates = Vec::new();
+    if let Some(path) = home_config_file(&[".config", "radiance", "fleet.env"]) {
+        candidates.push(path);
+    }
+    if let Some(path) = home_config_file(&[".config", "radtui", "env"]) {
+        candidates.push(path);
+    }
+    candidates
+        .iter()
+        .find_map(|path| read_env_file_value(path, "RADIANCE_API_KEY"))
+}
+
+pub async fn probe_radiance(
+    fallback_port: u16,
+    api_key: Option<&str>,
+    probe_health: bool,
+    probe_api: bool,
+) -> RadianceProbe {
     let mut server_pid = None;
     let mut server_running = false;
     if let Ok(raw_pid) = fs::read_to_string("/tmp/rx9060xt-radiance.pid") {
@@ -110,44 +190,46 @@ pub async fn probe_radiance(fallback_port: u16, api_key: Option<&str>) -> Radian
         .build()
         .unwrap_or_default();
 
-    let key = api_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| env::var("RADIANCE_API_KEY").ok().filter(|s| !s.is_empty()));
+    let key = resolve_api_key(api_key);
 
     let mut health_ok = false;
-    if let Ok(resp) = client.get(format!("{base}/health")).send().await {
-        health_ok = resp.status().is_success();
+    if probe_health {
+        if let Ok(resp) = client.get(format!("{base}/health")).send().await {
+            health_ok = resp.status().is_success();
+        }
     }
 
     let mut auth_required = false;
+    let mut models_endpoint_ok = false;
     let mut api_ready = false;
     let mut loaded_model_id = String::new();
     let mut loaded_max_ctx = 0u64;
     let mut load_seconds = None;
     let mut models_data: Vec<serde_json::Value> = Vec::new();
 
-    let mut req = client.get(format!("{base}/v1/models"));
-    if let Some(ref k) = key {
-        req = req.bearer_auth(k);
-    }
-    if let Ok(resp) = req.send().await {
-        if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-            auth_required = true;
-        } else if resp.status().is_success() {
-            if let Ok(v) = resp.json::<serde_json::Value>().await {
-                if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
-                    models_data = arr.clone();
-                    if let Some(first) = arr.first() {
-                        if let Some(id) = first.get("id").and_then(|s| s.as_str()) {
-                            api_ready = true;
-                            loaded_model_id = id.to_string();
-                            loaded_max_ctx = first
-                                .get("max_model_len")
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0);
-                            load_seconds = first.get("load_seconds").and_then(|n| n.as_f64());
+    if probe_api {
+        let mut req = client.get(format!("{base}/v1/models"));
+        if let Some(ref k) = key {
+            req = req.bearer_auth(k);
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+                auth_required = true;
+            } else if resp.status().is_success() {
+                models_endpoint_ok = true;
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                        models_data = arr.clone();
+                        if let Some(first) = arr.first() {
+                            if let Some(id) = first.get("id").and_then(|s| s.as_str()) {
+                                api_ready = true;
+                                loaded_model_id = id.to_string();
+                                loaded_max_ctx = first
+                                    .get("max_model_len")
+                                    .and_then(|n| n.as_u64())
+                                    .unwrap_or(0);
+                                load_seconds = first.get("load_seconds").and_then(|n| n.as_f64());
+                            }
                         }
                     }
                 }
@@ -157,8 +239,9 @@ pub async fn probe_radiance(fallback_port: u16, api_key: Option<&str>) -> Radian
 
     let mut fleet: Option<serde_json::Value> = None;
     let mut stats: Option<serde_json::Value> = None;
+    let mut memory: Option<serde_json::Value> = None;
 
-    if api_ready || health_ok {
+    if probe_api && models_endpoint_ok {
         let mut freq = client.get(format!("{base}/admin/fleet"));
         if let Some(ref k) = key {
             freq = freq.bearer_auth(k);
@@ -173,13 +256,30 @@ pub async fn probe_radiance(fallback_port: u16, api_key: Option<&str>) -> Radian
             }
         }
 
+        // /admin/memory answers from the engine's own 15 s cache of the sidecar's status,
+        // so this probe is essentially free at any watcher cadence.
+        let mut mreq = client.get(format!("{base}/admin/memory"));
+        if let Some(ref k) = key {
+            mreq = mreq.bearer_auth(k);
+        }
+        if let Ok(resp) = mreq.send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    memory = Some(v);
+                }
+            }
+        }
+
         let open_fleet_id = fleet
             .as_ref()
             .and_then(|f| f.get("models"))
             .and_then(|m| m.as_array())
             .and_then(|arr| {
                 arr.iter().find(|item| {
-                    let is_adapter = item.get("adapter").and_then(|b| b.as_bool()).unwrap_or(false);
+                    let is_adapter = item
+                        .get("adapter")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
                     let st = item
                         .get("state")
                         .and_then(|s| s.as_str())
@@ -202,9 +302,9 @@ pub async fn probe_radiance(fallback_port: u16, api_key: Option<&str>) -> Radian
                     .iter()
                     .find(|m| m.get("id").and_then(|s| s.as_str()) == Some(open_id.as_str()))
                     .or_else(|| {
-                        models_data
-                            .iter()
-                            .find(|m| m.get("parent").and_then(|s| s.as_str()) == Some(open_id.as_str()))
+                        models_data.iter().find(|m| {
+                            m.get("parent").and_then(|s| s.as_str()) == Some(open_id.as_str())
+                        })
                     });
                 if let Some(m) = entry {
                     loaded_max_ctx = m
@@ -248,6 +348,7 @@ pub async fn probe_radiance(fallback_port: u16, api_key: Option<&str>) -> Radian
         loaded_max_ctx,
         load_seconds,
         fleet,
+        memory,
         stats,
     }
 }
@@ -302,7 +403,9 @@ pub fn run_preflight(
             .find_map(|l| {
                 let idx = l.find("--plan-only: about ")?;
                 let rest = &l[idx + "--plan-only: about ".len()..];
-                rest.split(" would be written").next().map(|s| s.trim().to_string())
+                rest.split(" would be written")
+                    .next()
+                    .map(|s| s.trim().to_string())
             })
             .unwrap_or_default();
         let plan_line = combined
@@ -334,13 +437,75 @@ pub fn run_preflight(
                     || l.contains("does not serve")
             })
             .last()
-            .or_else(|| combined.lines().map(str::trim).filter(|l| !l.is_empty()).last())
+            .or_else(|| {
+                combined
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .last()
+            })
             .unwrap_or("rad-convert --plan-only failed");
         PreflightResult {
             ok: false,
             estimated_size: String::new(),
             summary: String::new(),
-            error: err_line.trim_start_matches("E ").chars().take(160).collect(),
+            error: err_line
+                .trim_start_matches("E ")
+                .chars()
+                .take(160)
+                .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_env_file(contents: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = env::temp_dir().join(format!(
+            "radcore-env-test-{}-{unique}.env",
+            std::process::id()
+        ));
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn env_file_parser_handles_export_quotes_and_unrelated_lines() {
+        let path = temp_env_file(
+            "# comment\nnot-an-assignment\nOTHER=plain\nexport RADIANCE_API_KEY='quoted secret'\n",
+        );
+        assert_eq!(
+            read_env_file_value(&path, "OTHER"),
+            Some("plain".to_string())
+        );
+        assert_eq!(
+            read_env_file_value(&path, "RADIANCE_API_KEY"),
+            Some("quoted secret".to_string())
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn auth_backoff_rises_and_caps() {
+        assert_eq!(telemetry_auth_backoff_ms(1), 5_000);
+        assert_eq!(telemetry_auth_backoff_ms(2), 15_000);
+        assert_eq!(telemetry_auth_backoff_ms(3), 30_000);
+        assert_eq!(telemetry_auth_backoff_ms(4), 60_000);
+        assert_eq!(telemetry_auth_backoff_ms(99), 60_000);
+    }
+
+    #[test]
+    fn explicit_key_wins_without_reading_files() {
+        assert_eq!(
+            resolve_api_key(Some("  explicit  ")),
+            Some("explicit".to_string())
+        );
     }
 }

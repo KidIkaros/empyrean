@@ -19,7 +19,8 @@ import {
 import { agentServer } from "tui/agent"
 import { dispatchCliSubcommand, formatHelpText } from "./cli.ts"
 import { ActionRegistry } from "./keys.ts"
-import { type BindMode, loadUserConfig, PATHS, type RadTuiUserConfig, saveUserConfig } from "./config.ts"
+import { type BindMode, loadUserConfig, PATHS, type RadTuiUserConfig, saveUserConfig, telemetryModeTimings } from "./config.ts"
+import { type RenderedAction } from "./genui/renderer.ts"
 import { searchHfModels } from "./hf.ts"
 import { findRadcoreBin, runRadcorePreflight, startRadcoreWatch } from "./radcore.ts"
 import {
@@ -36,9 +37,12 @@ import {
   resolveBindHost,
   runRadAutotune,
   runRadConvertPlanCheck,
+  diagnoseServerStartFailure,
   startRadianceServer,
   stopRadianceServer,
+  telemetryAuthBackoffMs,
   testRadianceApi,
+  verifyFleetHasModel,
   type TelemetrySnapshot,
 } from "./system.ts"
 import { createInitialChatState, renderChatView } from "./views/chat.ts"
@@ -78,6 +82,14 @@ import {
   toggleRandomApiKey,
   toggleVallumTunnelServer,
 } from "./views/network.ts"
+import { renderSemanticButton } from "./ui.ts"
+import {
+  buildSettingsRows,
+  createInitialSettingsState,
+  cycleAgentAccess,
+  cycleTelemetryMode,
+  renderSettingsView,
+} from "./views/settings.ts"
 import {
   createInitialPaletteState,
   type PaletteAction,
@@ -85,23 +97,25 @@ import {
   renderCommandPalette,
 } from "./views/palette.ts"
 
-export type WorkspaceTabId = "models" | "network" | "chat" | "hub" | "logs"
+export type WorkspaceTabId = "models" | "network" | "chat" | "hub" | "logs" | "settings"
 export type ScreenId = WorkspaceTabId | "home" | "download" | "convert"
 
 const WORKSPACE_TABS: ReadonlyArray<{ value: WorkspaceTabId; label: string }> = [
   { value: "models", label: " [1] Models " },
-  { value: "network", label: " [2] Share & Tunnel " },
+  { value: "network", label: " [2] Access " },
   { value: "chat", label: " [3] Chat " },
-  { value: "hub", label: " [4] Hub & Convert " },
-  { value: "logs", label: " [5] Monitor & Logs " },
+  { value: "hub", label: " [4] Library " },
+  { value: "logs", label: " [5] Monitor " },
+  { value: "settings", label: " [6] Settings " },
 ]
 
 const COMPACT_WORKSPACE_TABS: ReadonlyArray<{ value: WorkspaceTabId; label: string }> = [
   { value: "models", label: "[1]Models" },
-  { value: "network", label: "[2]Share" },
+  { value: "network", label: "[2]Access" },
   { value: "chat", label: "[3]Chat" },
-  { value: "hub", label: "[4]Hub" },
-  { value: "logs", label: "[5]Logs" },
+  { value: "hub", label: "[4]Library" },
+  { value: "logs", label: "[5]Monitor" },
+  { value: "settings", label: "[6]Settings" },
 ]
 
 export const RADIANCE_THEME: Theme = {
@@ -137,6 +151,7 @@ export interface RadTuiAppContext {
   hub: HubState
   palette: PaletteState
   network: ReturnType<typeof createInitialNetworkState>
+  settings: ReturnType<typeof createInitialSettingsState>
   logs: LogsBenchState
 }
 
@@ -145,6 +160,7 @@ export function getActiveWorkspaceTab(screen: ScreenId): WorkspaceTabId {
   if (screen === "chat") return "chat"
   if (screen === "hub" || screen === "download" || screen === "convert") return "hub"
   if (screen === "logs") return "logs"
+  if (screen === "settings") return "settings"
   return "models"
 }
 
@@ -173,6 +189,7 @@ export function createAppContext(): RadTuiAppContext {
     loadSeconds: null,
     liveStats: null,
     fleet: null,
+    memory: null,
     portlessUrl: "",
     tailscaleOnline: false,
     tailscaleIp: "",
@@ -229,6 +246,7 @@ export function createAppContext(): RadTuiAppContext {
     hub: createInitialHubState("fit"),
     palette: createInitialPaletteState(),
     network: createInitialNetworkState(userConfig.bindMode),
+    settings: createInitialSettingsState(),
     logs: logsState,
   }
 }
@@ -239,6 +257,8 @@ export function createRadTuiApp(
     redraw?: () => void
     stop?: () => void
     headless?: boolean
+    /** Test harnesses may enable mouse routing explicitly; interactive mode defaults on. */
+    mouse?: boolean
   },
 ): AppOptions {
   let latestFrame: Frame | null = null
@@ -260,6 +280,7 @@ export function createRadTuiApp(
       ctx.userConfig.apiKey,
       ctx.userConfig.vallum.binPath,
       ctx.userConfig.portlessName,
+      { includeApi: ctx.userConfig.telemetryMode !== "passive" },
     )
     ctx.telemetry = snap
     if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
@@ -284,6 +305,15 @@ export function createRadTuiApp(
       void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
     }
     hooks?.redraw?.()
+  }
+
+  const setHubMode = (nextMode: "fit" | "convert" | "hf") => {
+    if (ctx.hub.mode === nextMode) return
+    ctx.hub.mode = nextMode
+    if (nextMode === "hf" && !hooks?.headless && !ctx.download.feedLoaded && !ctx.download.searching) {
+      void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
+    }
+    notify(`Hub & Convert: ${nextMode === "fit" ? "Hardware Fit (llmfit)" : nextMode === "convert" ? "Local Convert (.rad)" : "Hugging Face Hub"}`)
   }
 
   const startDownloadAndRefresh = () => {
@@ -318,11 +348,34 @@ export function createRadTuiApp(
         ctx.models.busyMessage = ""
         refreshLibrary()
         void triggerTelemetryRefresh()
-        if (res.ok) {
-          notify(`Auto-tuned & added ${friendly} to Fleet!`)
-        } else {
-          notify(`Auto-tune failed (exit ${res.code})`)
+        if (!res.ok) {
+          /* surface the binary's own diagnosis — "exit 1" alone is a dead end for the user */
+          const why = res.lastLine ? `: ${res.lastLine.slice(0, 160)}` : ` (exit ${res.code})`
+          notify(`Auto-tune failed${why}`)
+          return
         }
+        /* The chain (yaml apply, runtime render, script reload, server accept) is not the
+         * truth — the live fleet API is. Verify before claiming anything, because the
+         * silent version of this failure cost the user a session of dead clicks. */
+        if (!preset.radPath) {
+          notify(`Auto-tuned ${friendly}.`)
+          return
+        }
+        const radPath = preset.radPath
+        ctx.models.busyMessage = `Verifying ${friendly} reached the live fleet...`
+        hooks?.redraw?.()
+        void verifyFleetHasModel(ctx.userConfig, ctx.telemetry, PATHS.fleetYaml, radPath).then((v) => {
+          ctx.models.busyMessage = ""
+          void triggerTelemetryRefresh()
+          if (v.found) {
+            notify(`${friendly} is live in the fleet — Enter warms it into VRAM.`)
+          } else if (!res.reloadOk && res.reloadDetail) {
+            notify(`Added to fleet.yaml but NOT serving: fleet reload failed (${res.reloadDetail.split("\n")[0]})`)
+          } else {
+            notify(`Added to fleet.yaml but NOT serving: ${v.detail}`)
+          }
+          hooks?.redraw?.()
+        })
       },
     )
   }
@@ -398,6 +451,10 @@ export function createRadTuiApp(
           })
           return
         }
+        if (code !== 0) {
+          /* the exit code alone is a dead end — surface the engine's own fatal line */
+          notify(`Could not start: ${diagnoseServerStartFailure()}`)
+        }
         ctx.models.busyMessage = code === 0 ? "" : `Could not start (${code})`
         if (code === 0) {
           if (ctx.models.returnToNetworkAfterStart) {
@@ -410,6 +467,55 @@ export function createRadTuiApp(
         void triggerTelemetryRefresh()
       },
     )
+  }
+
+  const reloadFleetAndWarm = (preset: { id: string; radPath?: string; friendlyName?: string }) => {
+    const friendly = preset.friendlyName || preset.id
+    ctx.models.busyMessage = `Reloading fleet.yaml into the server...`
+    notify(`Reloading the fleet so ${friendly} can serve...`)
+    hooks?.redraw?.()
+    void (async () => {
+      const { execFile } = await import("node:child_process")
+      const { promisify } = await import("node:util")
+      const execFileAsync = promisify(execFile)
+      let reloadOk = false
+      let detail = ""
+      try {
+        const r = await execFileAsync("bash", [PATHS.serveScript, "reload"], { timeout: 15000 })
+        reloadOk = true
+        detail = [r.stdout, r.stderr].filter(Boolean).join("\n").trim()
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string; message?: string }
+        detail = [e.stdout, e.stderr, e.message].filter(Boolean).join("\n").trim()
+      }
+      if (!reloadOk) {
+        ctx.models.busyMessage = ""
+        notify(`Fleet reload failed: ${detail.split("\n")[0] || "unknown"} — restart with 'rx9060xt-serve.sh start fleet'`)
+        hooks?.redraw?.()
+        return
+      }
+      if (!preset.radPath) {
+        ctx.models.busyMessage = ""
+        notify(`Fleet reloaded.`)
+        void triggerTelemetryRefresh()
+        hooks?.redraw?.()
+        return
+      }
+      const v = await verifyFleetHasModel(ctx.userConfig, ctx.telemetry, PATHS.fleetYaml, preset.radPath)
+      ctx.models.busyMessage = ""
+      void triggerTelemetryRefresh()
+      if (v.found) {
+        ctx.models.busyMessage = `Warming ${friendly} into VRAM...`
+        hooks?.redraw?.()
+        const res = await manageFleetModel(ctx.userConfig, ctx.telemetry, v.entryId, "load")
+        ctx.models.busyMessage = ""
+        void triggerTelemetryRefresh()
+        notify(res.ok ? `${friendly} is live!` : `Could not warm ${friendly}: ${res.message}`)
+      } else {
+        notify(`Reloaded, but ${friendly} is still not served — restart with 'rx9060xt-serve.sh start fleet'`)
+      }
+      hooks?.redraw?.()
+    })()
   }
 
   const startModelById = (targetId: string) => {
@@ -441,6 +547,13 @@ export function createRadTuiApp(
         return
       }
       if (preset?.radPath) {
+        /* A model already configured in fleet.yaml must not be re-tuned — its tuned values
+         * are the config. The correct move is pushing the yaml into the running server and
+         * verifying the outcome; re-tuning is only for containers the fleet has never seen. */
+        if (preset.inFleet) {
+          reloadFleetAndWarm(preset)
+          return
+        }
         autotuneModelById(targetId)
         return
       }
@@ -461,6 +574,19 @@ export function createRadTuiApp(
         ctx.screen = "chat"
         notify(`Chatting with ${friendly} (already running)`)
         hooks?.redraw?.()
+        return
+      }
+      /* Never auto-stop a server whose nature is unknown. When the API key is missing or
+       * unauthorized, /admin/fleet is invisible and telemetry.fleet is null — but null means
+       * "cannot see", not "single-model". Treating an unseen fleet as a single-model server
+       * and stopping it to "switch" is exactly how a fleet dies from one click. A server is
+       * identified when radtui started it (serverTarget) or its api answers what is loaded;
+       * anything else is a guess, and a guess must never be destructive. */
+      const serverUnidentified = !ctx.telemetry.serverTarget && !ctx.telemetry.loadedModelId
+      if (serverUnidentified && !ctx.telemetry.apiReady) {
+        notify(ctx.telemetry.authRequired
+          ? "Refusing to stop an unidentified server: the API key is missing or unauthorized — fix it in Settings, then switch."
+          : "Refusing to stop an unidentified server: its API is not answering — investigate before switching.")
         return
       }
       ctx.models.busyMessage = `Stopping current model before starting ${friendly}...`
@@ -603,12 +729,15 @@ export function createRadTuiApp(
     if (ctx.network.apiTestRunning) return
     ctx.network.apiTestRunning = true
     ctx.network.apiTestLine = "Testing /health, /v1/models & live reply..."
+    ctx.settings.debugLine = "Testing /health, /v1/models & live reply..."
     notify("Testing Radiance API...")
     void testRadianceApi(ctx.userConfig, ctx.telemetry).then((res) => {
       ctx.network.apiTestRunning = false
-      ctx.network.apiTestLine = res.ok
+      const line = res.ok
         ? `PASS (${res.modelId}) · TTFT ${Math.round(res.ttftMs)}ms · ${res.tokPerSec.toFixed(1)} tok/s · "${res.replyPreview}"`
         : `FAIL: ${res.error}`
+      ctx.network.apiTestLine = line
+      ctx.settings.debugLine = line
       notify(res.ok ? `API PASS · ${res.tokPerSec.toFixed(1)} tok/s` : `API FAIL: ${res.error}`)
     })
   }
@@ -617,6 +746,94 @@ export function createRadTuiApp(
     const { hermesCmd } = getRemoteCopyCommand(ctx.userConfig, ctx.telemetry)
     latestFrame?.copy(hermesCmd)
     notify("Copied remote OMH command to clipboard")
+  }
+
+  const toggleVisualCards = () => {
+    ctx.userConfig.genUiEnabled = !ctx.userConfig.genUiEnabled
+    persistConfig()
+    notify(`Visual UI Cards: ${ctx.userConfig.genUiEnabled ? "ON" : "OFF"}`)
+  }
+
+  const changeTelemetryMode = () => {
+    const mode = cycleTelemetryMode(ctx.userConfig)
+    persistConfig()
+    notify(
+      mode === "passive"
+        ? "Telemetry: passive — automatic HTTP probes off"
+        : mode === "debug"
+          ? "Telemetry: debug — fast authenticated probes"
+          : "Telemetry: normal — 5s authenticated probes",
+    )
+  }
+
+  const triggerSettingsRow = (id: string) => {
+    if (!buildSettingsRows(ctx.userConfig, ctx.settings).some((row) => row.id === id)) {
+      notify(`Unknown setting: ${id}`)
+      return
+    }
+    ctx.settings.selectedId = id
+    switch (id) {
+      case "telemetry-mode":
+        changeTelemetryMode()
+        return
+      case "visual-cards":
+        toggleVisualCards()
+        return
+      case "agent-access": {
+        const mode = cycleAgentAccess(ctx.userConfig)
+        persistConfig()
+        notify(`Agent socket: ${mode} — applies on next radtui launch`)
+        return
+      }
+      case "bind-mode":
+        switchWorkspaceTab("network")
+        notify("Choose access in the Access tab — it applies rebinding safely")
+        return
+      case "api-key":
+        switchWorkspaceTab("network")
+        notify("API password controls live in the Access tab")
+        return
+      case "context":
+        cycleCtx()
+        notify(`Context window: ${ctx.userConfig.ctxOverride ?? "Preset default"}`)
+        return
+      case "kv-cache":
+        cycleKv()
+        notify(`KV cache mode: ${ctx.userConfig.kvOverride || "Preset default"}`)
+        return
+      case "auto-convert":
+        ctx.userConfig.autoConvertDownloads = !ctx.userConfig.autoConvertDownloads
+        ctx.download.autoConvert = ctx.userConfig.autoConvertDownloads
+        rebuildDownloadPlan(ctx.download, ctx.userConfig)
+        persistConfig()
+        notify(`Auto-convert downloads: ${ctx.userConfig.autoConvertDownloads ? "ON" : "OFF"}`)
+        return
+      case "auto-tune":
+        ctx.userConfig.autoTuneDownloads = !ctx.userConfig.autoTuneDownloads
+        persistConfig()
+        notify(`Auto-tune conversions: ${ctx.userConfig.autoTuneDownloads ? "ON" : "OFF"}`)
+        return
+      case "advanced":
+        ctx.settings.advancedOpen = !ctx.settings.advancedOpen
+        notify(`Advanced/debug settings: ${ctx.settings.advancedOpen ? "shown" : "hidden"}`)
+        return
+      case "debug-probe":
+        runLiveApiTest()
+        return
+      case "memory-status": {
+        /* Informational: there is nothing here to toggle -- memory is declared in fleet.yaml
+         * and managed with scripts/rad-memory. The probe refreshes on the telemetry cadence. */
+        const mem = ctx.telemetry.memory
+        if (!mem || !mem.configured) {
+          notify("Memory is not configured on this server -- fleet.yaml server.memory-url enables it")
+        } else if (!mem.reachable) {
+          notify("Memory sidecar unreachable -- serving without memory until it returns")
+        } else {
+          notify(`Memory archive: ${mem.entries} entries, ${mem.augments} augmentations so far`)
+        }
+        return
+      }
+    }
   }
 
   const isTypingInInput = (): boolean => {
@@ -730,6 +947,10 @@ export function createRadTuiApp(
       if (ctx.network.subview === "vallum") { ctx.network.subview = "access"; return true }
       return false
     }
+    if (tab === "settings") {
+      if (ctx.settings.advancedOpen) { ctx.settings.advancedOpen = false; return true }
+      return false
+    }
     return false
   }
 
@@ -747,6 +968,7 @@ export function createRadTuiApp(
     { id: "tab-chat", keys: ["3", "ctrl+3"], scope: "global", label: "Chat", run: () => switchWorkspaceTab("chat") },
     { id: "tab-hub", keys: ["4", "ctrl+4"], scope: "global", label: "Hub", run: () => switchWorkspaceTab("hub") },
     { id: "tab-logs", keys: ["5", "ctrl+5"], scope: "global", label: "Logs", run: () => switchWorkspaceTab("logs") },
+    { id: "tab-settings", keys: ["6", "ctrl+6"], scope: "global", label: "Settings", run: () => switchWorkspaceTab("settings") },
 
     /* models */
     { id: "models-filter", keys: ["/"], scope: "models", label: "filter", footerPriority: 50, when: () => !ctx.models.filterActive, run: () => { ctx.models.filterActive = true } },
@@ -775,6 +997,13 @@ export function createRadTuiApp(
       danger: { confirm: "server stop: press x again to confirm (any other key cancels)" },
       run: () => stopActiveServer(false) },
 
+    /* settings */
+    { id: "settings-telemetry", keys: ["t"], scope: "settings", label: (c) => `telemetry: ${c.userConfig.telemetryMode}`, footerPriority: 80, run: () => changeTelemetryMode() },
+    { id: "settings-advanced", keys: ["a"], scope: "settings", label: (c) => c.settings.advancedOpen ? "hide debug" : "advanced", footerPriority: 60, run: () => triggerSettingsRow("advanced") },
+    { id: "settings-debug", keys: ["d"], scope: "settings", label: "debug probe", footerPriority: 50,
+      when: () => ctx.settings.advancedOpen,
+      run: () => triggerSettingsRow("debug-probe") },
+
     /* chat */
     { id: "chat-start", keys: ["s"], scope: "chat", label: "start qwen38",
       when: () => !ctx.telemetry.apiReady && ctx.chat.messages.length === 0,
@@ -791,11 +1020,7 @@ export function createRadTuiApp(
         ctx.chat.reasoningEffort = nextEffort
         notify(`Reasoning effort: ${nextEffort || "model default"}`)
       } },
-    { id: "chat-cards", keys: ["ctrl+g"], scope: "chat", label: "visual cards", run: () => {
-      ctx.userConfig.genUiEnabled = !ctx.userConfig.genUiEnabled
-      persistConfig()
-      notify(`Visual UI Cards: ${ctx.userConfig.genUiEnabled ? "ON" : "OFF"}`)
-    } },
+    { id: "chat-cards", keys: ["ctrl+g"], scope: "chat", label: "visual cards", run: () => toggleVisualCards() },
     { id: "chat-abort", keys: ["ctrl+x"], scope: "chat", label: "abort stream",
       when: () => ctx.chat.streaming,
       run: () => ctx.chat.abortCtrl?.abort() },
@@ -851,12 +1076,7 @@ export function createRadTuiApp(
     /* hub: mode cycle (all hub modes) */
     { id: "hub-mode", keys: ["m"], scope: ["hub:fit", "hub:convert", "hub:hf"], label: "wizard mode", run: () => {
       const order = ["fit", "convert", "hf"] as const
-      const nextMode = order[(order.indexOf(ctx.hub.mode) + 1) % order.length]!
-      ctx.hub.mode = nextMode
-      if (nextMode === "hf" && !hooks?.headless && !ctx.download.feedLoaded && !ctx.download.searching) {
-        void loadDynamicFeed(ctx.download, ctx.download.feedTab, () => hooks?.redraw?.())
-      }
-      notify(`Hub & Convert: ${nextMode === "fit" ? "Hardware Fit (llmfit)" : nextMode === "convert" ? "Local Convert (.rad)" : "Hugging Face Hub"}`)
+      setHubMode(order[(order.indexOf(ctx.hub.mode) + 1) % order.length]!)
     } },
 
     /* hub:fit */
@@ -1010,12 +1230,76 @@ export function createRadTuiApp(
     } },
   ])
 
+  const runRegistryAction = (id: string): boolean => {
+    const result = registry.runAction(id, ctx)
+    if (result.confirmPrompt) notify(result.confirmPrompt)
+    return result.handled
+  }
+
+  const handleGenUiAction = (action: RenderedAction): void => {
+    const params = action.params ?? {}
+    switch (action.action) {
+      case "start_preset": {
+        const preset = String(params.preset ?? "qwen38")
+        startModelById(preset)
+        return
+      }
+      case "stop_server": {
+        ctx.confirmDialog = {
+          title: "Stop Radiance Server",
+          message: "Stop the running server and free VRAM? In-flight sessions drop.",
+          onConfirm: () => stopActiveServer(Boolean(params.force)),
+        }
+        return
+      }
+      case "switch_tab": {
+        const tab = String(params.tab ?? "")
+        if (tab === "launch") switchWorkspaceTab("models")
+        else if (tab === "chat") switchWorkspaceTab("chat")
+        else if (tab === "convert") switchWorkspaceTab("hub", "convert")
+        else if (tab === "network") switchWorkspaceTab("network")
+        else if (tab === "logs") switchWorkspaceTab("logs")
+        else if (tab === "settings") switchWorkspaceTab("settings")
+        else notify(`Unknown UI card tab: ${tab}`)
+        return
+      }
+      case "prefill_convert": {
+        ctx.hub.mode = "convert"
+        ctx.convert.step = 1
+        const query = String(params.query ?? "")
+        if (query) {
+          ctx.convert.filterQuery = query
+          ctx.convert.filterActive = true
+        }
+        switchWorkspaceTab("hub", "convert")
+        return
+      }
+      case "apply_network_mode": {
+        const mode = String(params.mode ?? "")
+        if (mode === "localhost" || mode === "tailnet" || mode === "lan") {
+          applyBindModeChoice(mode)
+        } else {
+          notify(`Unknown network mode in UI card: ${mode}`)
+        }
+        return
+      }
+      case "run_health_check": {
+        notify("Refreshing live GPU/API/network health...")
+        void triggerTelemetryRefresh()
+        return
+      }
+      default:
+        notify(`Unknown UI card action: ${action.action}`)
+    }
+  }
+
   const buildPaletteActions = (): PaletteAction[] => [
     { id: "tab-models", category: "Tab", label: "Models", shortcut: "1", run: () => switchWorkspaceTab("models") },
-    { id: "tab-network", category: "Tab", label: "Share & Tunnel", shortcut: "2", run: () => switchWorkspaceTab("network") },
+    { id: "tab-network", category: "Tab", label: "Access & Tunnel", shortcut: "2", run: () => switchWorkspaceTab("network") },
     { id: "tab-chat", category: "Tab", label: "Chat Playground", shortcut: "3", run: () => switchWorkspaceTab("chat") },
-    { id: "tab-hub", category: "Tab", label: "Hub & Convert (.rad / HF)", shortcut: "4", run: () => switchWorkspaceTab("hub") },
+    { id: "tab-hub", category: "Tab", label: "Library & Convert (.rad / HF)", shortcut: "4", run: () => switchWorkspaceTab("hub") },
     { id: "tab-logs", category: "Tab", label: "Monitor & Logs", shortcut: "5", run: () => switchWorkspaceTab("logs") },
+    { id: "tab-settings", category: "Tab", label: "Settings", shortcut: "6", run: () => switchWorkspaceTab("settings") },
     /* serve entries are generated from the discovered library in fleet-priority order —
      * the palette reflects the user's real models exactly like the hub does, instead of
      * naming a hardcoded few */
@@ -1077,14 +1361,18 @@ export function createRadTuiApp(
       const activeName = activePreset?.friendlyName || ctx.telemetry.loadedModelId || ctx.telemetry.serverTarget
       const statusStr = ctx.telemetry.apiReady
         ? `● Running: ${activeName}`
-        : ctx.telemetry.serverRunning
-          ? `◐ Starting: ${activeName}`
-          : "○ Ready"
+        : ctx.telemetry.authRequired
+          ? "◐ Server up — API key needed"
+          : ctx.telemetry.serverRunning
+            ? `◐ Starting: ${activeName}`
+            : "○ Stopped"
       const statusStyle = ctx.telemetry.apiReady
         ? frame.theme.success
-        : ctx.telemetry.serverRunning
-          ? frame.theme.warning
-          : frame.theme.muted
+        : ctx.telemetry.authRequired
+          ? frame.theme.destructive
+          : ctx.telemetry.serverRunning
+            ? frame.theme.warning
+            : frame.theme.muted
       text(frame, topRect.x + leftBrand.length + 2, topRect.y, statusStr, statusStyle)
 
       const usedGB = (ctx.telemetry.vramUsedBytes / 1024 ** 3).toFixed(1)
@@ -1149,6 +1437,7 @@ export function createRadTuiApp(
                 if (r.confirmPrompt) notify(r.confirmPrompt)
                 return r.handled
               },
+              onAction: runRegistryAction,
             },
           )
           break
@@ -1169,10 +1458,14 @@ export function createRadTuiApp(
               }
             },
             () => persistConfig(),
+            { onAction: runRegistryAction },
           )
           break
         case "chat":
-          renderChatView(frame, bodyRect, ctx.chat, ctx.telemetry, ctx.userConfig, () => hooks?.redraw?.())
+          renderChatView(frame, bodyRect, ctx.chat, ctx.telemetry, ctx.userConfig, () => hooks?.redraw?.(), {
+            onAction: handleGenUiAction,
+            onToggleVisualCards: () => runRegistryAction("chat-cards"),
+          })
           break
         case "hub":
           renderHubView(
@@ -1247,11 +1540,31 @@ export function createRadTuiApp(
                   })
               },
               onRedraw: () => hooks?.redraw?.(),
+              onSetHubMode: setHubMode,
+              onCancelConversion: () => {
+                if (!ctx.convert.running) return
+                ctx.convert.child?.kill("SIGTERM")
+                ctx.convert.running = false
+                ctx.convert.statusLine = "Conversion cancelled"
+              },
+              onSetHfFeedTab: (tab) => {
+                if (hooks?.headless) {
+                  ctx.download.feedTab = tab
+                  ctx.download.searchHits = []
+                  notify(`Hugging Face feed: ${tab}`)
+                } else {
+                  void loadDynamicFeed(ctx.download, tab, () => hooks?.redraw?.())
+                }
+              },
+              onAction: runRegistryAction,
             },
           )
           break
         case "logs":
-          renderLogsBenchView(frame, bodyRect, ctx.logs, ctx.telemetry)
+          renderLogsBenchView(frame, bodyRect, ctx.logs, ctx.telemetry, { onAction: runRegistryAction })
+          break
+        case "settings":
+          renderSettingsView(frame, bodyRect, ctx.settings, ctx.userConfig, ctx.telemetry, triggerSettingsRow)
           break
       }
     }
@@ -1266,7 +1579,7 @@ export function createRadTuiApp(
           items: frame.rect.columns < 96 ? COMPACT_WORKSPACE_TABS : WORKSPACE_TABS,
           value: activeTab,
           onValueChange: (val) => {
-            if (val === "models" || val === "network" || val === "chat" || val === "hub" || val === "logs") {
+            if (val === "models" || val === "network" || val === "chat" || val === "hub" || val === "logs" || val === "settings") {
               switchWorkspaceTab(val)
             }
           },
@@ -1277,31 +1590,109 @@ export function createRadTuiApp(
 
     if (footerRect) {
       const activeToast = ctx.toast && Date.now() - ctx.toastAt < 6500 ? ctx.toast : ""
-      if (activeToast) {
+      const armedConfirm = registry.pendingConfirm(ctx)
+      if (armedConfirm) {
+        /* An armed danger confirm outranks the toast: the toast is what armed it, and
+         * rendering the toast instead would hide the only control a mouse user can
+         * complete the action with. Confirm and cancel are both real buttons — cancel
+         * must be clickable because "any other key cancels" is keyboard-only. */
+        const pendingActionId = registry.pendingActionId()
+        const cancelLabel = "esc cancel"
+        const cancelWidth = cancelLabel.length
+        const confirmLabel = armedConfirm
+        const confirmWidth = Math.min(confirmLabel.length, Math.max(10, footerRect.columns - cancelWidth - 10))
+        let cx = footerRect.x + 2
+        if (pendingActionId) {
+          renderSemanticButton(
+            frame,
+            { x: cx, y: footerRect.y, columns: confirmWidth, rows: 1 },
+            {
+              id: "footer-danger-confirm",
+              label: truncate(confirmLabel, confirmWidth),
+              compact: true,
+              style: frame.theme.destructive,
+              onPress: () => {
+                /* Ignore clicks arriving within one double-click interval of the arm:
+                 * a double-click on the original footer button is ONE gesture, and its
+                 * second half must not count as deliberate confirmation. Keyboard x-x is
+                 * two distinct keystrokes and keeps its own semantics. */
+                const armedAt = registry.pendingArmedAt()
+                if (armedAt !== null && Date.now() - armedAt < 600) return
+                runRegistryAction(pendingActionId)
+              },
+            },
+          )
+        } else {
+          text(frame, cx, footerRect.y, truncate(confirmLabel, confirmWidth), frame.theme.destructive)
+        }
+        cx += confirmWidth + 2
+        renderSemanticButton(
+          frame,
+          { x: cx, y: footerRect.y, columns: cancelWidth, rows: 1 },
+          {
+            id: "footer-danger-cancel",
+            label: cancelLabel,
+            compact: true,
+            style: frame.theme.muted,
+            onPress: () => {
+              registry.cancelPending()
+              notify("cancelled")
+            },
+          },
+        )
+      } else if (activeToast) {
         text(frame, footerRect.x + 2, footerRect.y, truncate(activeToast, footerRect.columns - 4), frame.theme.warning)
       } else {
-        const confirmNow = registry.pendingConfirm(ctx)
         /* composition: the scope's own actions come from the registry (the truthful part),
-         * the framework globals compress to fixed short hints. Truth costs width: when the
-         * line would overflow, low-priority entries (secondary cyclers already documented
-         * inside the advanced dialog) drop out first, and a +N marker says how many more
-         * keys the command palette lists — truncation never silently hides the primaries. */
+         * the framework globals compress to fixed short hints. Every actionable entry is
+         * a real semantic Button: clicking it invokes the same registry action as its key.
+         * Truth costs width: low-priority entries drop out first, and a +N marker says how
+         * many more keys the command palette lists — truncation never hides the primaries. */
         const scopedItems = registry
           .footer(currentScope(), ctx)
           .filter((f) => !f.id.startsWith("tab-") && f.id !== "help" && f.id !== "quit")
         const footerWidth = Math.max(8, footerRect.columns - 4)
-        type FooterEntry = { action: string; keys: [string]; description: string; priority: number }
-        const fixedHead: FooterEntry = { action: "commands", keys: ["ctrl+k"], description: "commands", priority: 100 }
+        type FooterEntry = {
+          id: string
+          action: string
+          keys: [string]
+          description: string
+          priority: number
+          danger?: boolean
+          run?: () => void
+        }
+        const fixedHead: FooterEntry = {
+          id: "footer-commands",
+          action: "commands",
+          keys: ["ctrl+k"],
+          description: "commands",
+          priority: 100,
+          run: () => {
+            ctx.helpOpen = false
+            ctx.palette.open = !ctx.palette.open
+            if (ctx.palette.open) {
+              ctx.palette.query = ""
+              ctx.palette.selectedIndex = 0
+            }
+          },
+        }
         const fixedTail: FooterEntry[] = [
-          { action: "tabs", keys: ["1-5"], description: "tabs", priority: 45 },
-          { action: "help", keys: ["?"], description: "help", priority: 45 },
-          { action: "quit", keys: ["q"], description: "quit", priority: 45 },
+          { id: "footer-tabs", action: "tabs", keys: ["1-6"], description: "tabs", priority: 45 },
+          { id: "help", action: "help", keys: ["?"], description: "help", priority: 45, run: () => runRegistryAction("help") },
+          { id: "quit", action: "quit", keys: ["q"], description: "quit", priority: 45, run: () => runRegistryAction("quit") },
         ]
         const measure = (e: FooterEntry) => e.keys[0]!.length + 1 + e.description.length
         const composeFooter = (): FooterEntry[] => {
-          if (confirmNow) return [{ action: "confirm", keys: ["x"], description: confirmNow, priority: 100 }]
           const scoped: FooterEntry[] = scopedItems
-            .map((f) => ({ action: f.label, keys: [f.key] as [string], description: f.label, priority: f.priority }))
+            .map((f) => ({
+              id: f.id,
+              action: f.label,
+              keys: [f.key] as [string],
+              description: f.label,
+              priority: f.priority,
+              danger: f.danger,
+              run: () => runRegistryAction(f.id),
+            }))
             .sort((a, b) => b.priority - a.priority)
           const tailWidth = fixedTail.reduce((n, e) => n + measure(e) + 3, 0)
           const headWidth = measure(fixedHead) + 3
@@ -1319,14 +1710,32 @@ export function createRadTuiApp(
             }
           }
           const entries = [fixedHead, ...kept, ...fixedTail]
-          if (dropped > 0) entries.push({ action: "more", keys: [`+${dropped}`], description: "more", priority: 0 })
+          if (dropped > 0) entries.push({ id: "footer-more", action: "more", keys: [`+${dropped}`], description: "more", priority: 0 })
           return entries
         }
-        drawHelp(
-          frame,
-          { x: footerRect.x + 2, y: footerRect.y, columns: footerWidth, rows: 1 },
-          composeFooter(),
-        )
+        let x = footerRect.x + 2
+        const endX = footerRect.x + 2 + footerWidth
+        for (const entry of composeFooter()) {
+          const label = `${entry.keys[0]} ${entry.description}`
+          const width = measure(entry)
+          if (x + width > endX) break
+          if (entry.run) {
+            renderSemanticButton(
+              frame,
+              { x, y: footerRect.y, columns: width, rows: 1 },
+              {
+                id: `footer-${entry.id}`,
+                label,
+                compact: true,
+                style: entry.danger ? frame.theme.destructive : frame.theme.info,
+                onPress: entry.run,
+              },
+            )
+          } else {
+            text(frame, x, footerRect.y, label, frame.theme.muted)
+          }
+          x += width + 2
+        }
       }
     }
 
@@ -1370,7 +1779,26 @@ export function createRadTuiApp(
             (part) => {
               const r = part.rect
               text(frame, r.x + 1, r.y + 1, truncate(cd.message, r.columns - 2), frame.theme.primary)
-              text(frame, r.x + 1, r.y + 3, "Enter/y confirms · Esc/n cancels", frame.theme.muted)
+              renderSemanticButton(frame, { x: r.x + 1, y: r.y + 3, columns: 11, rows: 1 }, {
+                id: "confirm-dialog-yes",
+                label: "Confirm",
+                style: frame.theme.destructive,
+                onPress: () => {
+                  const run = cd.onConfirm
+                  ctx.confirmDialog = null
+                  run()
+                },
+              })
+              renderSemanticButton(frame, { x: r.x + 13, y: r.y + 3, columns: 10, rows: 1 }, {
+                id: "confirm-dialog-cancel",
+                label: "Cancel",
+                style: frame.theme.info,
+                onPress: () => {
+                  ctx.confirmDialog = null
+                  notify("cancelled")
+                },
+              })
+              text(frame, r.x + 25, r.y + 3, truncate("Enter/y · Esc/n", Math.max(0, r.columns - 27)), frame.theme.muted)
             },
           ),
       )
@@ -1421,13 +1849,14 @@ export function createRadTuiApp(
             (part) => {
               const r = part.rect
               const lines = [
-                "5-Tab Workspace:  [1] Models   [2] Share/PQC   [3] Chat   [4] Hub   [5] Monitor",
-                "Global Keys    :  Ctrl+K Palette · 1-5 Tabs (Ctrl+1-5 even while typing) · ? Help · q Quit",
+                "6-Tab Workspace:  [1] Models   [2] Access   [3] Chat   [4] Library   [5] Monitor   [6] Settings",
+                "Global Keys    :  Ctrl+K Palette · 1-6 Tabs (Ctrl+1-6 even while typing) · ? Help · q Quit",
                 "Key Grammar    :  Enter activates/inspects — never destructive · x arms a press-twice",
                 "                  confirm for stops · Esc closes the innermost open thing, never jumps tabs",
                 "Letters        :  per-view but stable — s starts what the view is about, r refreshes,",
                 "                  / or f filters. The footer below always shows what works right now.",
-                "",
+                "Mouse          :  click buttons, tabs and inputs; one row click selects, a quick second",
+                "                  click activates. Wheel scrolls lists/log panels. Plain text stays inert.",
                 "Active Tab Shortcuts (rendered live from the dispatch table — they cannot lie):",
               ]
               lines.forEach((line, i) => {
@@ -1438,13 +1867,19 @@ export function createRadTuiApp(
               if (r.rows > 9) {
                 drawHelp(
                   frame,
-                  { x: r.x + 1, y: r.y + 8, columns: Math.max(10, r.columns - 2), rows: 1 },
+                  { x: r.x + 1, y: r.y + 9, columns: Math.max(10, r.columns - 2), rows: 1 },
                   registry.footer(currentScope(), ctx).map((f) => ({ action: f.label, keys: [f.key], description: f.label })),
                   { style: frame.theme.info },
                 )
               }
               if (r.rows > 9) {
-                text(frame, r.x + 1, r.y + r.rows - 1, "Press Esc or ? to close.", frame.theme.muted)
+                renderSemanticButton(frame, { x: r.x + 1, y: r.y + r.rows - 1, columns: 10, rows: 1 }, {
+                  id: "help-close",
+                  label: "Close",
+                  style: frame.theme.info,
+                  onPress: () => (ctx.helpOpen = false),
+                })
+                text(frame, r.x + 13, r.y + r.rows - 1, "Esc/? also closes", frame.theme.muted)
               }
             },
           ),
@@ -1453,6 +1888,13 @@ export function createRadTuiApp(
   }
 
   const keys = (key: Key): boolean => {
+    /* Mouse reports that no semantic component consumed must never enter the keyboard
+     * action registry: no action matches them, but the danger-confirm "any other key
+     * cancels" rule would treat a click's release event as a cancellation — silently
+     * disarming a confirm the user was clicking to complete. Mouse activation belongs
+     * to semantic components; cancellation for mouse users is the explicit cancel button. */
+    if ((key as { mouse?: unknown }).mouse !== undefined) return false
+
     if (matchesShortcut(key, "ctrl+c")) {
       hooks?.stop?.()
       return true
@@ -1512,7 +1954,7 @@ export function createRadTuiApp(
 
   return {
     theme: RADIANCE_THEME,
-    mouse: !hooks?.headless,
+    mouse: hooks?.mouse ?? !hooks?.headless,
     view,
     keys,
   }
@@ -1586,40 +2028,95 @@ async function runCli(): Promise<void> {
   appRef = runApp({ ...opts, agent: (userConfigForAgent.agentAccess ?? "full") === "off" ? undefined : agent })
 
   let portlessCached = ""
-  const watcher = !process.env.RADTUI_NO_RADCORE && findRadcoreBin()
-    ? startRadcoreWatch(
-        {
-          port: ctx.userConfig.port,
-          intervalMs: 1200,
-          apiKey: ctx.userConfig.apiKey || process.env.RADIANCE_API_KEY || "",
-        },
-        (payload) => {
-          ctx.telemetry = radcorePayloadToTelemetry(payload, ctx.telemetry, portlessCached)
-          if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
-          appRef?.redraw()
-        },
-      )
-    : null
-
-  const refreshFallbackOrLogs = async () => {
-    portlessCached = await probePortlessUrl(ctx.userConfig.portlessName)
-    if (!watcher) {
-      const snap = await pollTelemetry(
-        ctx.userConfig.port,
-        ctx.userConfig.apiKey,
-        ctx.userConfig.vallum.binPath,
-        ctx.userConfig.portlessName,
-      )
-      ctx.telemetry = snap
+  let watcher: ReturnType<typeof startRadcoreWatch> = null
+  let watcherMode: "passive" | "normal" | "debug" | null = null
+  let watcherKey = ""
+  const configureWatcher = () => {
+    const mode = ctx.userConfig.telemetryMode
+    const shouldWatch = !process.env.RADTUI_NO_RADCORE && Boolean(findRadcoreBin())
+    if (!shouldWatch) {
+      watcher?.stop()
+      watcher = null
+      watcherMode = null
+      watcherKey = ""
+      return
     }
-    if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
-    appRef?.redraw()
+    const desiredMode: "passive" | "normal" | "debug" = mode
+    const desiredKey = ctx.userConfig.apiKey ?? ""
+    if (watcher && watcherMode === desiredMode && watcherKey === desiredKey) return
+    watcher?.stop()
+    watcherMode = desiredMode
+    watcherKey = desiredKey
+    watcher = startRadcoreWatch(
+      {
+        port: ctx.userConfig.port,
+        intervalMs: telemetryModeTimings(desiredMode).watcherIntervalMs ?? 5000,
+        apiKey: ctx.userConfig.apiKey,
+        passive: desiredMode === "passive",
+      },
+      (payload) => {
+        ctx.telemetry = radcorePayloadToTelemetry(payload, ctx.telemetry, portlessCached)
+        if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
+        appRef?.redraw()
+      },
+    )
+    if (!watcher) watcherMode = null
+  }
+  configureWatcher()
+  const watcherConfigTimer = setInterval(configureWatcher, 1000)
+
+  let fallbackAuthFailures = 0
+  let fallbackNextApiProbeAt = 0
+  let fallbackRefreshInFlight = false
+  const refreshFallbackOrLogs = async () => {
+    if (fallbackRefreshInFlight) return
+    fallbackRefreshInFlight = true
+    try {
+      portlessCached = await probePortlessUrl(ctx.userConfig.portlessName)
+      if (!watcher) {
+        const passive = ctx.userConfig.telemetryMode === "passive"
+        const includeApi = !passive && Date.now() >= fallbackNextApiProbeAt
+        const snap = await pollTelemetry(
+          ctx.userConfig.port,
+          ctx.userConfig.apiKey,
+          ctx.userConfig.vallum.binPath,
+          ctx.userConfig.portlessName,
+          { includeApi },
+        )
+        if (includeApi) {
+          if (snap.authRequired) {
+            fallbackAuthFailures += 1
+            fallbackNextApiProbeAt = Date.now() + telemetryAuthBackoffMs(fallbackAuthFailures)
+          } else {
+            fallbackAuthFailures = 0
+            fallbackNextApiProbeAt = 0
+          }
+        } else if (fallbackAuthFailures > 0) {
+          snap.authRequired = true
+        }
+        ctx.telemetry = snap
+      }
+      if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
+      appRef?.redraw()
+    } finally {
+      fallbackRefreshInFlight = false
+    }
   }
 
-  void refreshFallbackOrLogs()
-  const timer = setInterval(() => void refreshFallbackOrLogs(), watcher ? 5000 : 1500)
+  let telemetryDisposed = false
+  let refreshTimer: NodeJS.Timeout | null = null
+  const scheduleRefresh = () => {
+    if (telemetryDisposed) return
+    const delay = telemetryModeTimings(ctx.userConfig.telemetryMode).fallbackIntervalMs
+    refreshTimer = setTimeout(() => {
+      void refreshFallbackOrLogs().then(scheduleRefresh, scheduleRefresh)
+    }, delay)
+  }
+  void refreshFallbackOrLogs().then(scheduleRefresh, scheduleRefresh)
   await appRef.done()
-  clearInterval(timer)
+  telemetryDisposed = true
+  if (refreshTimer) clearTimeout(refreshTimer)
+  clearInterval(watcherConfigTimer)
   watcher?.stop()
   /* tui 0.5's agentServer.listen() discards the stop function of its unix-socket server
    * (framework bug), so the listener plus the raw-mode stdin reader outlive the TUI and

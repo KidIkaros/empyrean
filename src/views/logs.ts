@@ -2,6 +2,7 @@ import { createStateStore, type Spec } from "@json-render/core"
 import { drawBox, drawMeter, drawSparkline, type Frame, type Rect, ScrollArea, split, Table, text, truncate } from "tui"
 import { renderGenUiSpec } from "../genui/renderer.ts"
 import { assessKvCapacity, type BenchContender, readLogTail, type TelemetrySnapshot } from "../system.ts"
+import { renderSemanticButtonRow } from "../ui.ts"
 
 export type LogFilterMode = "all" | "errors" | "requests"
 
@@ -44,6 +45,7 @@ export function renderLogsBenchView(
   rect: Rect,
   st: LogsBenchState,
   tel?: TelemetrySnapshot,
+  ui?: { onAction?: (id: string) => boolean },
 ): void {
   const showTelBar = rect.rows >= 22
   const hasLiveQueue = Boolean(tel?.apiReady && tel.liveStats)
@@ -201,9 +203,21 @@ export function renderLogsBenchView(
 
   const visibleLines = filterLogLines(st.logLines, st.logFilter)
   const filterTag = st.logFilter === "all" ? "All" : st.logFilter === "errors" ? "Errors & 400s" : "Requests"
-  const inner = drawBox(frame.cells, logRect, {
+  const [logControlsRect, logBodyRect] = split(logRect, "rows", [1, -1], 0)
+  if (logControlsRect) {
+    renderSemanticButtonRow(
+      frame,
+      { x: logControlsRect.x + 2, y: logControlsRect.y, columns: Math.max(1, logControlsRect.columns - 4), rows: 1 },
+      [
+        { id: "logs-cycle-filter", label: `f filter:${st.logFilter}`, disabled: !ui?.onAction, onPress: () => ui?.onAction?.("logs-filter") },
+        { id: "logs-refresh-now", label: "r refresh", disabled: !ui?.onAction, onPress: () => ui?.onAction?.("logs-refresh") },
+      ],
+      { compact: true, gap: 2 },
+    )
+  }
+  const inner = drawBox(frame.cells, logBodyRect ?? logRect, {
     border: "rounded",
-    title: ` Background Server Log [Filter: ${filterTag}] ([f] Filter · [r] Refresh) `,
+    title: ` Background Server Log [Filter: ${filterTag}] `,
     style: frame.styles.style(frame.theme.border),
     titleStyle: frame.styles.style(frame.theme.info),
   })

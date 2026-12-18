@@ -24,6 +24,7 @@ import {
   truncate,
   wrap,
 } from "tui"
+import { renderSemanticButton } from "../ui.ts"
 
 export interface RenderedAction {
   elementId: string
@@ -39,6 +40,12 @@ export interface GenUiRenderOptions {
   frame: Frame
   rect: Rect
   focusedButtonIndex?: number
+  /** Invoke a rendered ActionButton. Without it buttons render disabled rather than pretending. */
+  onAction?: (action: RenderedAction) => void
+  /** Stable component-id namespace when several specs render in one frame. */
+  idPrefix?: string
+  /** Whether generated buttons participate in Tab focus (they remain clickable either way). */
+  focusableActions?: boolean
   onMeasureOnly?: boolean
 }
 
@@ -170,6 +177,12 @@ export function measureSpecNode(
   }
 }
 
+interface RenderInteraction {
+  onAction?: (action: RenderedAction) => void
+  idPrefix: string
+  focusableActions: boolean
+}
+
 function renderNode(
   spec: Spec,
   key: string,
@@ -178,6 +191,7 @@ function renderNode(
   store: StateStore,
   actions: RenderedAction[],
   focusedButtonIndex: number,
+  interaction: RenderInteraction,
 ): number {
   if (rect.columns <= 1 || rect.rows <= 0) return 0
   const resolved = resolveElement(spec, key, store)
@@ -204,6 +218,7 @@ function renderNode(
             store,
             actions,
             focusedButtonIndex,
+            interaction,
           )
           maxUsed = Math.max(maxUsed, used)
         }
@@ -221,6 +236,7 @@ function renderNode(
           store,
           actions,
           focusedButtonIndex,
+          interaction,
         )
         curY += used + (i < children.length - 1 ? gap : 0)
       }
@@ -259,6 +275,7 @@ function renderNode(
           store,
           actions,
           focusedButtonIndex,
+          interaction,
         )
         curY += used
       }
@@ -443,7 +460,7 @@ function renderNode(
 
     case "ActionButton": {
       const idx = actions.length
-      const label = `[ ${String(props.label ?? "Run")} ]`
+      const label = String(props.label ?? "Run")
       const focused = idx === focusedButtonIndex
       const tone = String(props.tone ?? "primary")
       const baseStyle: StyleInput = focused
@@ -456,20 +473,27 @@ function renderNode(
       const btnRect: Rect = {
         x: rect.x,
         y: rect.y,
-        columns: Math.min(rect.columns, label.length + 2),
+        columns: Math.min(rect.columns, label.length + 4),
         rows: 1,
       }
-      if (focused) {
-        paint(frame, btnRect, frame.theme.highlight)
-      }
-      text(frame, rect.x, rect.y, truncate(focused ? `▶ ${label}` : `  ${label}`, rect.columns), baseStyle)
-      actions.push({
+      const action: RenderedAction = {
         elementId: key,
-        label: String(props.label ?? "Run"),
+        label,
         action: String(props.action ?? ""),
         params: (props.params as Record<string, unknown> | undefined) ?? {},
         rect: btnRect,
+      }
+      /* A visible button is a real semantic button, not styled text: mouse presses,
+       * Enter/Space when focused, and agent introspection all share this control. */
+      renderSemanticButton(frame, btnRect, {
+        id: `${interaction.idPrefix}-${key}`,
+        label,
+        style: baseStyle,
+        disabled: !interaction.onAction,
+        focusable: interaction.focusableActions,
+        onPress: () => interaction.onAction?.(action),
       })
+      actions.push(action)
       return 1
     }
 
@@ -485,7 +509,12 @@ export function renderGenUiSpec(options: GenUiRenderOptions): GenUiRenderResult 
   if (!spec?.root || !spec.elements?.[spec.root] || rect.columns <= 1 || rect.rows <= 0) {
     return { usedRows: 0, actions }
   }
-  const usedRows = renderNode(spec, spec.root, frame, rect, store, actions, focusedButtonIndex)
+  const interaction: RenderInteraction = {
+    onAction: options.onAction,
+    idPrefix: options.idPrefix ?? `genui-${rect.x}-${rect.y}`,
+    focusableActions: options.focusableActions ?? Boolean(options.onAction),
+  }
+  const usedRows = renderNode(spec, spec.root, frame, rect, store, actions, focusedButtonIndex, interaction)
   return { usedRows, actions }
 }
 

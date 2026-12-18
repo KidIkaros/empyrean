@@ -1,9 +1,16 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process"
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs"
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs"
 import { createConnection } from "node:net"
 import { basename, dirname, join } from "node:path"
 import { promisify } from "node:util"
-import { type BindMode, discoverModelRoots, PATHS, type RadTuiUserConfig, type VallumSettings } from "./config.ts"
+import {
+  type BindMode,
+  discoverModelRoots,
+  PATHS,
+  type RadTuiUserConfig,
+  resolveRadianceApiKey,
+  type VallumSettings,
+} from "./config.ts"
 import { checkHfCli } from "./hf.ts"
 import { findRadcoreBin, type RadcoreTelemetryPayload, runRadcoreTelemetry } from "./radcore.ts"
 
@@ -131,6 +138,37 @@ export interface FleetSnapshot {
   models: FleetModelInfo[]
 }
 
+export interface MemorySnapshot {
+  configured: boolean
+  reachable: boolean
+  stale: boolean
+  url: string
+  entries: number
+  messages: number
+  summaries: number
+  namespaces: string[]
+  augments: number
+  archives: number
+}
+
+export function parseMemoryStatus(raw: unknown): MemorySnapshot | null {
+  if (!raw || typeof raw !== "object") return null
+  const obj = raw as Record<string, unknown>
+  const ops = (obj.operations && typeof obj.operations === "object" ? obj.operations : {}) as Record<string, unknown>
+  return {
+    configured: obj.configured === true,
+    reachable: obj.reachable === true,
+    stale: obj.stale === true,
+    url: typeof obj.url === "string" ? obj.url : "",
+    entries: typeof obj.entries === "number" ? obj.entries : 0,
+    messages: typeof obj.messages === "number" ? obj.messages : 0,
+    summaries: typeof obj.summaries === "number" ? obj.summaries : 0,
+    namespaces: Array.isArray(obj.namespaces) ? obj.namespaces.filter((n): n is string => typeof n === "string") : [],
+    augments: typeof ops.augments === "number" ? ops.augments : 0,
+    archives: typeof ops.archives === "number" ? ops.archives : 0,
+  }
+}
+
 export interface TelemetrySnapshot {
   timestamp: number
   vramUsedBytes: number
@@ -149,6 +187,7 @@ export interface TelemetrySnapshot {
   loadSeconds: number | null
   liveStats: LiveRadianceStats | null
   fleet: FleetSnapshot | null
+  memory: MemorySnapshot | null
   portlessUrl: string
   tailscaleOnline: boolean
   tailscaleIp: string
@@ -171,6 +210,13 @@ export interface TelemetrySnapshot {
   tunnelAuthorizedPeers?: number
   tunnelListenAddr?: string
   tunnelTargetAddr?: string
+}
+
+export interface RadCopyInfo {
+  path: string
+  drive: string
+  sizeGiB: number | null
+  primary: boolean
 }
 
 export interface PresetItem {
@@ -197,6 +243,9 @@ export interface PresetItem {
   fleetPriority?: number
   inFleet?: boolean
   driveLabel?: string
+  copies?: RadCopyInfo[]
+  copySizeMismatch?: boolean
+  experimental?: boolean
 }
 
 export interface ConvertSource {
@@ -263,7 +312,17 @@ function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
-    return true
+  } catch {
+    return false
+  }
+  /* a pid file outlives its process and pids get recycled: kill(pid, 0) alone would treat
+   * systemd-journald as the serving fleet. the process must BE radiance — the real binary,
+   * not a cmdline substring (the repo path itself contains the word). */
+  try {
+    /* a binary rebuilt underneath a running server reads as "radiance (deleted)" — still
+     * radiance; an exact match here once hid a live server and duplicated the port */
+    const exe = readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, "")
+    return basename(exe) === "radiance"
   } catch {
     return false
   }
@@ -443,6 +502,7 @@ export function radcorePayloadToTelemetry(
   portlessUrl = "",
 ): TelemetrySnapshot {
   const fleet = payload.radiance.fleet ? parseFleetStatus(payload.radiance.fleet) : null
+  const memory = payload.radiance.memory ? parseMemoryStatus(payload.radiance.memory) : null
   const liveStats = payload.radiance.stats ? parseRadianceStats(payload.radiance.stats) : null
   const decodeSample = liveStats?.decodeTps ?? 0
   const vramGiB = Number((payload.gpu.vram_used_bytes / 1024 ** 3).toFixed(2))
@@ -469,6 +529,7 @@ export function radcorePayloadToTelemetry(
     loadSeconds: payload.radiance.load_seconds,
     liveStats,
     fleet,
+    memory,
     portlessUrl,
     tailscaleOnline: payload.network.tailscale_online,
     tailscaleIp: payload.network.tailscale_ip,
@@ -494,15 +555,28 @@ export function radcorePayloadToTelemetry(
   }
 }
 
+export interface TelemetryProbeOptions {
+  includeApi?: boolean
+}
+
+export function telemetryAuthBackoffMs(consecutiveFailures: number): number {
+  if (consecutiveFailures <= 1) return 5000
+  if (consecutiveFailures === 2) return 15000
+  if (consecutiveFailures === 3) return 30000
+  return 60000
+}
+
 export async function pollTelemetry(
   fallbackPort: number,
   apiKey = "",
   vallumBin = "vallum-demo",
   portlessName = "radiance",
+  opts: TelemetryProbeOptions = {},
 ): Promise<TelemetrySnapshot> {
-  if (!process.env.RADTUI_NO_RADCORE && findRadcoreBin()) {
+  const includeApi = opts.includeApi ?? true
+  if (includeApi && !process.env.RADTUI_NO_RADCORE && findRadcoreBin()) {
     const [rcPayload, portlessUrl] = await Promise.all([
-      runRadcoreTelemetry(fallbackPort, apiKey || process.env.RADIANCE_API_KEY || ""),
+      runRadcoreTelemetry(fallbackPort, resolveRadianceApiKey(apiKey)),
       probePortlessUrl(portlessName),
     ])
     if (rcPayload) {
@@ -535,63 +609,70 @@ export async function pollTelemetry(
 
   let healthOk = false
   let authRequired = false
+  let modelsEndpointOk = false
   let apiReady = false
   let loadedModelId = ""
   let loadedMaxCtx = 0
   let loadSeconds: number | null = null
   let liveStats: LiveRadianceStats | null = null
   let fleet: FleetSnapshot | null = null
+  let memory: MemorySnapshot | null = null
   let modelsData: Array<{ id?: string; max_model_len?: number; load_seconds?: number; parent?: string }> = []
 
   const probeHost = getLocalProbeHost(serverHost)
   const headers: Record<string, string> = {}
-  const effectiveKey = apiKey || process.env.RADIANCE_API_KEY || ""
+  const effectiveKey = resolveRadianceApiKey(apiKey)
   if (effectiveKey) headers.Authorization = `Bearer ${effectiveKey}`
 
-  try {
-    const ctrlH = new AbortController()
-    const timerH = setTimeout(() => ctrlH.abort(), 700)
+  if (includeApi) {
     try {
-      const hResp = await fetch(`http://${probeHost}:${serverPort}/health`, { signal: ctrlH.signal })
-      healthOk = hResp.ok
-    } finally {
-      clearTimeout(timerH)
-    }
-  } catch {
-    // offline
-  }
-
-  try {
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), 800)
-    try {
-      const resp = await fetch(`http://${probeHost}:${serverPort}/v1/models`, {
-        signal: ctrl.signal,
-        headers,
-      })
-      if (resp.status === 401 || resp.status === 403) {
-        authRequired = true
-      } else if (resp.ok) {
-        const json = (await resp.json()) as {
-          data?: Array<{ id?: string; max_model_len?: number; load_seconds?: number; parent?: string }>
-        }
-        modelsData = json.data ?? []
-        const first = modelsData[0]
-        if (first?.id) {
-          apiReady = true
-          loadedModelId = first.id
-          loadedMaxCtx = first.max_model_len ?? 0
-          loadSeconds = typeof first.load_seconds === "number" ? first.load_seconds : null
-        }
+      const ctrlH = new AbortController()
+      const timerH = setTimeout(() => ctrlH.abort(), 700)
+      try {
+        const hResp = await fetch(`http://${probeHost}:${serverPort}/health`, { signal: ctrlH.signal })
+        healthOk = hResp.ok
+      } finally {
+        clearTimeout(timerH)
       }
-    } finally {
-      clearTimeout(timer)
+    } catch {
+      // offline
     }
-  } catch {
-    // endpoint offline or loading
   }
 
-  if (apiReady || healthOk) {
+  if (includeApi) {
+    try {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 800)
+      try {
+        const resp = await fetch(`http://${probeHost}:${serverPort}/v1/models`, {
+          signal: ctrl.signal,
+          headers,
+        })
+        if (resp.status === 401 || resp.status === 403) {
+          authRequired = true
+        } else if (resp.ok) {
+          modelsEndpointOk = true
+          const json = (await resp.json()) as {
+            data?: Array<{ id?: string; max_model_len?: number; load_seconds?: number; parent?: string }>
+          }
+          modelsData = json.data ?? []
+          const first = modelsData[0]
+          if (first?.id) {
+            apiReady = true
+            loadedModelId = first.id
+            loadedMaxCtx = first.max_model_len ?? 0
+            loadSeconds = typeof first.load_seconds === "number" ? first.load_seconds : null
+          }
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch {
+      // endpoint offline or loading
+    }
+  }
+
+  if (includeApi && modelsEndpointOk) {
     try {
       const ctrlF = new AbortController()
       const timerF = setTimeout(() => ctrlF.abort(), 700)
@@ -608,6 +689,27 @@ export async function pollTelemetry(
       }
     } catch {
       // single-model or unavailable
+    }
+
+    /* /admin/memory is memoized server-side (15 s) and answers from cache, so this probe costs
+     * the fleet essentially nothing even at the debug cadence. */
+    memory = null
+    try {
+      const ctrlM = new AbortController()
+      const timerM = setTimeout(() => ctrlM.abort(), 700)
+      try {
+        const mResp = await fetch(`http://${probeHost}:${serverPort}/admin/memory`, {
+          signal: ctrlM.signal,
+          headers,
+        })
+        if (mResp.ok) {
+          memory = parseMemoryStatus(await mResp.json())
+        }
+      } finally {
+        clearTimeout(timerM)
+      }
+    } catch {
+      // older engine or unavailable
     }
 
     const openFleetModel = fleet?.models.find((m) => {
@@ -733,6 +835,7 @@ export async function pollTelemetry(
     loadSeconds,
     liveStats,
     fleet,
+    memory,
     portlessUrl,
     tailscaleOnline: tailscaleInfo.tailscaleOnline,
     tailscaleIp: tailscaleInfo.tailscaleIp,
@@ -807,13 +910,22 @@ export function loadBenchScorecard(): BenchContender[] {
 }
 
 export function describeDriveLabel(fullPath: string): string {
+  if (fullPath.startsWith(PATHS.benchDir)) return "Bench"
+  if (/\/\.local\/share\/radiance\/(fast|hot)\//.test(fullPath)) return "Fast local"
+  if (/^\/mnt\/usb-/i.test(fullPath)) return "USB SSD"
   if (fullPath.startsWith("/mnt/")) {
-    const seg = fullPath.slice(5).split("/")[0] ?? "mnt"
-    return seg.length > 18 ? `${seg.slice(0, 15)}...` : seg
+    const seg = fullPath.slice(5).split("/")[0] ?? "external"
+    const cleaned = seg
+      .replace(/^(ata|sata|nvme)[_-]+/i, "")
+      .replace(/[_-]?part\d+.*$/i, "")
+      .replace(/_/g, " ")
+      .trim()
+    if (!cleaned) return "External"
+    return cleaned.length > 18 ? `${cleaned.slice(0, 15)}...` : cleaned
   }
   const mediaMatch = fullPath.match(/^\/media\/[^/]+\/([^/]+)/)
   if (mediaMatch?.[1]) return mediaMatch[1]
-  return "local"
+  return "Local"
 }
 
 export function scanLocalRadFiles(extraRoots: string[] = [], maxDepth = 3): string[] {
@@ -849,8 +961,12 @@ export function scanLocalRadFiles(extraRoots: string[] = [], maxDepth = 3): stri
       for (const ent of entries) {
         if (ent.name.startsWith(".") || skipDirs.has(ent.name)) continue
         const full = join(dir, ent.name)
-        if (ent.isFile() && ent.name.endsWith(".rad")) {
-          found.add(full)
+        if ((ent.isFile() || ent.isSymbolicLink()) && ent.name.endsWith(".rad")) {
+          try {
+            if (statSync(full).isFile()) found.add(full)
+          } catch {
+            // a dangling symlink is not a runnable container
+          }
         } else if (ent.isDirectory() && depth < maxDepth) {
           walk(full, depth + 1)
         }
@@ -996,7 +1112,7 @@ const FILENAME_NOISE_TOKENS = new Set([
 
 /** Best-effort human title from a container filename when no display_name exists:
  * keeps family+size+drafter tokens, drops quant/version noise.
- * "qwen3.8-27b-iq3r-s-v4" -> "Qwen 3.8 27B", "gemma4-e4b-w4a8" -> "Gemma4 E4B" */
+ * "qwen3.8-27b-iq3r-s-v4" -> "Qwen 3.8 27B", "gemma4-e4b-w4a8" -> "Gemma 4 E4B" */
 export function humanizeModelTitle(slug: string): string {
   /* split on dashes/underscores only: the dot in qwen3.8 or 1.7b is part of the token */
   const tokens = slug.replace(/\.rad$/, "").split(/[-_]+/).filter(Boolean)
@@ -1005,17 +1121,56 @@ export function humanizeModelTitle(slug: string): string {
     const low = t.toLowerCase()
     if (FILENAME_NOISE_TOKENS.has(low)) continue
     if (/^\d+$/.test(t)) continue
+    if (low === "df2" || low === "df2i8") {
+      kept.push(low === "df2i8" ? "DF2-I8" : "DF2")
+      continue
+    }
+    if (low === "e4b") {
+      kept.push("E4B")
+      continue
+    }
+    if (low === "dflash" || low === "dflash2") {
+      kept.push(low === "dflash2" ? "DFlash2" : "DFlash")
+      continue
+    }
+    if (low === "moe") {
+      kept.push("MoE")
+      continue
+    }
+    if (/^a\d+b$/i.test(t)) {
+      kept.push(t.toUpperCase())
+      continue
+    }
     if (/^\d+(\.\d+)?b$/i.test(t)) {
       kept.push(t.toUpperCase()) // parameter size: 27b -> 27B
       continue
     }
     if (/^[a-z]+[\d.]*$/i.test(t)) {
-      kept.push(t.length <= 2 ? t.toUpperCase() : t[0]!.toUpperCase() + t.slice(1))
+      if (/^lfm/i.test(t)) kept.push(t.toUpperCase())
+      else if (/^minicpm/i.test(t)) kept.push("MiniCPM" + t.slice(7))
+      else if (/^qwen/i.test(t)) kept.push("Qwen" + (/\d/.test(t) ? " " + t.replace(/^[a-z]+/i, "") : ""))
+      else if (/^gemma/i.test(t)) kept.push("Gemma" + (/\d/.test(t) ? " " + t.replace(/^[a-z]+/i, "") : ""))
+      else if (low === "gpt" || low === "oss" || low === "tts" || low === "mtp") kept.push(low.toUpperCase())
+      else if (low === "startlux") kept.push("StartLux")
+      else kept.push(t.length <= 2 ? t.toUpperCase() : t[0]!.toUpperCase() + t.slice(1))
       continue
     }
     kept.push(t)
   }
   return kept.join(" ") || slug
+}
+
+function humanizeRoleLabel(role: string): string {
+  return role
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((token) => {
+      const low = token.toLowerCase()
+      if (low === "moe") return "MoE"
+      if (low === "tts" || low === "gpt" || low === "lfm") return low.toUpperCase()
+      return token[0]!.toUpperCase() + token.slice(1)
+    })
+    .join(" ")
 }
 
 /** Every fact in the hub's presentation is sourced from measurement or config — never
@@ -1031,6 +1186,7 @@ function buildPresetPresentation(input: {
   inFleet: boolean
   role: string
   drive: string
+  experimental?: boolean
 }): { badge: string; tagline: string; vramNote: string; summary: string } {
   const sizeText = input.sizeGiB !== null ? `${input.sizeGiB.toFixed(1)} GB` : "size unknown"
   const ctxK = `${Math.round(input.ctx / 1024)}K`
@@ -1044,10 +1200,14 @@ function buildPresetPresentation(input: {
   if (input.benchDecode) facts.push(`${input.benchDecode} measured`)
   const tagline = facts.join(" · ")
   const badge = input.role
-    ? input.role[0]!.toUpperCase() + input.role.slice(1)
+    ? humanizeRoleLabel(input.role)
     : input.inFleet
       ? "Auto-Switch Ready"
-      : `Local (${input.drive})`
+      : input.experimental
+        ? "Experimental"
+        : input.drive === "Local"
+          ? "Local"
+          : `Local · ${input.drive}`
   const fitText = fitsVram ? "runs fully in GPU memory" : "uses GPU + system RAM"
   const summary = `${ctxK} context, ${input.kv} KV cache, ${fitText}.${input.benchScore !== undefined ? ` Bench score ${input.benchScore}.` : ""}`
   return { badge, tagline, vramNote, summary }
@@ -1095,24 +1255,121 @@ export function discoverPresets(): PresetItem[] {
     return {}
   }
 
-  const seenRadPaths = new Set<string>()
-  const pushPreset = (input: {
+  type CandidateInput = {
     radPath: string
     yamlPath?: string
     sourceType: "preset" | "rad"
     yamlCtx?: number
     yamlKv?: string
     yamlPlacement?: string
-  }) => {
-    if (!input.radPath || seenRadPaths.has(input.radPath)) return
-    seenRadPaths.add(input.radPath)
-    const fleetMatch = matchFleet(input.radPath)
-    let sizeGiB: number | null = null
+  }
+  type RadCandidate = CandidateInput & {
+    sizeBytes: number | null
+    sizeGiB: number | null
+    realPath: string
+    drive: string
+    experimental: boolean
+  }
+
+  const fleetBaseNames = fleetEntries.map((e) => basename(e.radPath, ".rad").toLowerCase())
+  const derivedFromFleetBase = (radPath: string): boolean => {
+    const base = basename(radPath, ".rad").toLowerCase()
+    return fleetBaseNames.some((fleetBase) => base !== fleetBase && base.startsWith(`${fleetBase}-`))
+  }
+
+  const candidates: RadCandidate[] = []
+  const seenCandidatePaths = new Set<string>()
+  const addCandidate = (input: CandidateInput) => {
+    if (!input.radPath || seenCandidatePaths.has(input.radPath)) return
+    seenCandidatePaths.add(input.radPath)
+    let sizeBytes: number | null = null
+    let realPath = input.radPath
     try {
-      if (existsSync(input.radPath)) sizeGiB = statSync(input.radPath).size / 1024 ** 3
+      if (existsSync(input.radPath)) {
+        sizeBytes = statSync(input.radPath).size
+        realPath = realpathSync(input.radPath)
+      }
     } catch {
       // unmounted or inaccessible — the note says so instead of pretending
     }
+    candidates.push({
+      ...input,
+      sizeBytes,
+      sizeGiB: sizeBytes !== null ? sizeBytes / 1024 ** 3 : null,
+      realPath,
+      drive: describeDriveLabel(realPath),
+      experimental: input.radPath.startsWith(PATHS.benchDir) || (!matchFleet(input.radPath) && derivedFromFleetBase(input.radPath)),
+    })
+  }
+
+  /* every preset yaml in the deploy directory appears — adding one needs no code change */
+  try {
+    if (existsSync(PATHS.deployDir)) {
+      for (const f of readdirSync(PATHS.deployDir).filter((f) => f.endsWith(".yaml") && f !== "fleet.yaml").sort()) {
+        const parsed = parseSimplePresetYaml(join(PATHS.deployDir, f))
+        if (!parsed.radPath) continue
+        addCandidate({
+          radPath: parsed.radPath,
+          yamlPath: join(PATHS.deployDir, f),
+          sourceType: "preset",
+          yamlCtx: parsed.ctx,
+          yamlKv: parsed.kv,
+          yamlPlacement: parsed.placement,
+        })
+      }
+    }
+  } catch {
+    // deploy dir unreadable — scanned .rad files below still surface
+  }
+
+  /* fleet entries whose rad never had a preset yaml still appear (autotune-only models) */
+  for (const e of fleetEntries) {
+    if (e.radPath) addCandidate({ radPath: e.radPath, sourceType: "rad" })
+  }
+
+  /* loose .rad files on any drive, fleet or not */
+  const scannedRadPaths = scanLocalRadFiles(
+    fleetEntries.map((e) => dirname(e.radPath)).filter(Boolean),
+    3,
+  )
+  for (const full of scannedRadPaths) {
+    addCandidate({ radPath: full, sourceType: "rad" })
+  }
+
+  /* Replicated containers are one logical model. The fleet-configured copy is primary;
+   * otherwise a local fast copy beats a USB bridge copy, and bench artifacts never win
+   * over a normal install. Every other copy stays visible on the primary entry. */
+  const exactFleetPaths = new Set(fleetEntries.map((e) => e.radPath).filter(Boolean))
+  const fastLocalRe = /\/\.local\/share\/radiance\/(fast|hot)\//
+  const removableRe = /^\/(mnt|media)\//
+  const rankCandidate = (c: RadCandidate): number =>
+    (exactFleetPaths.has(c.radPath) ? (c.sizeBytes !== null ? 1000 : -100) : 0)
+    + (c.experimental ? -300 : 0)
+    + (!removableRe.test(c.realPath) ? 160 : 0)
+    + (fastLocalRe.test(c.realPath) ? 60 : 0)
+    + (c.yamlPath ? 20 : 0)
+    + (c.sizeBytes !== null ? 10 : 0)
+
+  const groups = new Map<string, RadCandidate[]>()
+  for (const c of candidates) {
+    const key = basename(c.radPath).toLowerCase()
+    const group = groups.get(key) ?? []
+    group.push(c)
+    groups.set(key, group)
+  }
+
+  const pushPreset = (primary: RadCandidate, group: RadCandidate[]) => {
+    const yamlMeta = group.find((c) => c.yamlPath)
+    const input: CandidateInput & { sizeGiB: number | null; realPath: string; drive: string; experimental: boolean } = {
+      ...primary,
+      yamlPath: primary.yamlPath ?? yamlMeta?.yamlPath,
+      sourceType: (primary.yamlPath ?? yamlMeta?.yamlPath) ? "preset" : "rad",
+      yamlCtx: primary.yamlCtx ?? yamlMeta?.yamlCtx,
+      yamlKv: primary.yamlKv ?? yamlMeta?.yamlKv,
+      yamlPlacement: primary.yamlPlacement ?? yamlMeta?.yamlPlacement,
+    }
+    const fleetMatch = matchFleet(input.radPath)
+    const sizeGiB = input.sizeGiB
     const base = basename(input.radPath, ".rad")
     const familyTokens = [base.replace(/^(qwen|gemma|inkling|ling|lfm|glm|deepseek|ernie).*/i, "$1").toLowerCase()]
     const bench = matchBench([
@@ -1120,7 +1377,7 @@ export function discoverPresets(): PresetItem[] {
       `radiance-${canonicalFleetShortId(fleetMatch ?? { aliases: [], id: base } as FleetYamlEntry)}`,
       ...familyTokens.map((t) => `radiance-${t}`),
     ])
-    const drive = describeDriveLabel(input.radPath)
+    const drive = input.drive
     const id = claimId(
       fleetMatch ? canonicalFleetShortId(fleetMatch) : base.replace(/-highctx$/, ""),
     )
@@ -1142,7 +1399,21 @@ export function discoverPresets(): PresetItem[] {
       inFleet: Boolean(fleetMatch),
       role: fleetMatch?.role ?? "",
       drive,
+      experimental: input.experimental,
     })
+    const uniqueFiles = new Map<string, RadCandidate>()
+    for (const c of group.slice().sort((a, b) => rankCandidate(b) - rankCandidate(a))) {
+      if (!uniqueFiles.has(c.realPath)) uniqueFiles.set(c.realPath, c)
+    }
+    const copies = uniqueFiles.size > 1
+      ? Array.from(uniqueFiles.values()).map((c) => ({
+          path: c.radPath,
+          drive: c.drive,
+          sizeGiB: c.sizeGiB,
+          primary: c.realPath === input.realPath,
+        }))
+      : undefined
+    const distinctSizes = new Set(group.map((c) => c.sizeBytes).filter((v): v is number => v !== null))
     presets.push({
       id,
       friendlyName,
@@ -1169,41 +1440,15 @@ export function discoverPresets(): PresetItem[] {
       fleetPriority: fleetMatch?.priority ?? 0,
       inFleet: Boolean(fleetMatch),
       driveLabel: drive,
+      copies,
+      copySizeMismatch: distinctSizes.size > 1,
+      experimental: input.experimental,
     })
   }
 
-  /* every preset yaml in the deploy directory appears — adding one needs no code change */
-  try {
-    if (existsSync(PATHS.deployDir)) {
-      for (const f of readdirSync(PATHS.deployDir).filter((f) => f.endsWith(".yaml") && f !== "fleet.yaml").sort()) {
-        const parsed = parseSimplePresetYaml(join(PATHS.deployDir, f))
-        if (!parsed.radPath) continue
-        pushPreset({
-          radPath: parsed.radPath,
-          yamlPath: join(PATHS.deployDir, f),
-          sourceType: "preset",
-          yamlCtx: parsed.ctx,
-          yamlKv: parsed.kv,
-          yamlPlacement: parsed.placement,
-        })
-      }
-    }
-  } catch {
-    // deploy dir unreadable — scanned .rad files below still surface
-  }
-
-  /* fleet entries whose rad never had a preset yaml still appear (autotune-only models) */
-  for (const e of fleetEntries) {
-    if (e.radPath) pushPreset({ radPath: e.radPath, sourceType: "rad" })
-  }
-
-  /* loose .rad files on any drive, fleet or not */
-  const scannedRadPaths = scanLocalRadFiles(
-    fleetEntries.map((e) => dirname(e.radPath)).filter(Boolean),
-    3,
-  )
-  for (const full of scannedRadPaths) {
-    pushPreset({ radPath: full, sourceType: "rad" })
+  for (const group of groups.values()) {
+    const primary = group.slice().sort((a, b) => rankCandidate(b) - rankCandidate(a))[0]!
+    pushPreset(primary, group)
   }
 
   /* most useful first: the user's own priority ordering, then measured quality, then size */
@@ -1862,9 +2107,17 @@ export function runRadConvert(
     env: { ...process.env, RADIANCE_HOME: PATHS.radianceHome },
     stdio: ["ignore", "pipe", "pipe"],
   })
+  /* the binary explains its own failures on stderr — keep the last substantive line so a
+   * failure toast can say WHY, not just "exit 1". ring of 4: the true cause is often
+   * followed by summary noise. */
+  const recentLines: string[] = []
   const pump = (buf: Buffer) => {
     for (const l of buf.toString("utf8").split("\n")) {
-      if (l.trim()) onOutput(l)
+      if (l.trim()) {
+        recentLines.push(l.trim())
+        if (recentLines.length > 4) recentLines.shift()
+        onOutput(l)
+      }
     }
   }
   child.stdout?.on("data", pump)
@@ -1894,6 +2147,25 @@ export function runRadConvert(
   return child
 }
 
+
+/* the serve script's exit code alone is a dead end — the actual cause lives in the server
+ * log, and fatal lines print BEFORE the startup report, so a plain tail misses them.
+ * grep the E-lines (then W-lines) from the log tail and return the first substantive one. */
+export function diagnoseServerStartFailure(logFile = "/tmp/rx9060xt-radiance.log"): string {
+  try {
+    if (!existsSync(logFile)) return "no server log found — the serve script never launched the engine"
+    const lines = readFileSync(logFile, "utf8").split("\n")
+    const tail = lines.slice(-400)
+    const errLine = tail.find((l) => /^E /.test(l)) ?? tail.find((l) => /\b(fatal|refused|cannot bind|address already in use)\b/i.test(l))
+    if (errLine) return errLine.trim().slice(0, 200)
+    const warnLine = tail.find((l) => /^W /.test(l))
+    if (warnLine) return warnLine.trim().slice(0, 200)
+    return "server exited without an error line — check the Logs tab"
+  } catch {
+    return "could not read the server log"
+  }
+}
+
 export function runRadAutotune(
   radPath: string,
   opts: {
@@ -1905,7 +2177,7 @@ export function runRadAutotune(
     json?: boolean
   },
   onOutput: (line: string) => void,
-  onDone: (res: { ok: boolean; code: number; applied: boolean }) => void,
+  onDone: (res: { ok: boolean; code: number; applied: boolean; reloadOk: boolean; reloadDetail: string; lastLine: string }) => void,
 ): ChildProcess {
   const args = [radPath]
   if (opts.targetCtx && opts.targetCtx > 0) {
@@ -1932,29 +2204,55 @@ export function runRadAutotune(
     env: { ...process.env, RADIANCE_HOME: PATHS.radianceHome },
     stdio: ["ignore", "pipe", "pipe"],
   })
+  /* the binary explains its own failures on stderr — keep the last substantive line so a
+   * failure toast can say WHY, not just "exit 1". ring of 4: the true cause is often
+   * followed by summary noise. */
+  const recentLines: string[] = []
   const pump = (buf: Buffer) => {
     for (const l of buf.toString("utf8").split("\n")) {
-      if (l.trim()) onOutput(l)
+      if (l.trim()) {
+        recentLines.push(l.trim())
+        if (recentLines.length > 4) recentLines.shift()
+        onOutput(l)
+      }
     }
   }
   child.stdout?.on("data", pump)
   child.stderr?.on("data", pump)
   child.on("error", (err: Error) => {
     onOutput(`rad-autotune failed to start: ${err.message}`)
-    onDone({ ok: false, code: 1, applied: false })
+    onDone({ ok: false, code: 1, applied: false, reloadOk: false, reloadDetail: err.message, lastLine: err.message })
   })
   child.on("close", async (code) => {
     const rc = code ?? 1
-    let applied = rc === 0 && Boolean(opts.apply)
+    const applied = rc === 0 && Boolean(opts.apply)
+    let reloadOk = false
+    let reloadDetail = "apply was not requested"
     if (applied) {
       try {
-        await execFileAsync("bash", [PATHS.serveScript, "reload"], { timeout: 15000 })
+        const r = await execFileAsync("bash", [PATHS.serveScript, "reload"], { timeout: 15000 })
+        reloadDetail = [r.stdout, r.stderr].filter(Boolean).join("\n").trim()
+        /* the script prints nothing on some success paths; a clean exit means the render,
+         * validation, and the server's /admin/reload all accepted */
+        reloadOk = true
         onOutput("✔ Live Fleet reloaded with newly tuned model.")
-      } catch {
-        // Fleet not running or single-model mode; YAML update is still saved
+      } catch (err) {
+        /* This failure is load-bearing, not noise: the yaml edit is real, but nothing reached
+         * the server. The classic cause is a server started outside the serve script (no
+         * pid/meta tracking — the script answers "Radiance is not running"), and the user
+         * must hear it, because their next click was never going to work either. */
+        const e = err as { stdout?: string; stderr?: string; message?: string }
+        reloadDetail = [e.stdout, e.stderr, e.message].filter(Boolean).join("\n").trim()
+        onOutput(`⚠ fleet reload failed: ${reloadDetail.split("\n")[0] || "unknown error"}`)
       }
     }
-    onDone({ ok: rc === 0, code: rc, applied })
+    /* prefer the first error-class line from the tail (E-prefix or 'error'/'refused' wording);
+     * the very last line is usually a summary that says nothing */
+    const errLine =
+      [...recentLines].reverse().find((l) => /^(E |error|✗|refus)/i.test(l) || l.includes("failed") || l.includes("refused")) ??
+      recentLines[recentLines.length - 1] ??
+      ""
+    onDone({ ok: rc === 0, code: rc, applied, reloadOk, reloadDetail, lastLine: errLine })
   })
   return child
 }
@@ -2261,7 +2559,7 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
           ? "qwen3.8-27b-iq3r-s-v4"
           : ""
   const modelId = tel.loadedModelId || inferredFromTarget || "qwen3.8-27b-iq3r-s-v4"
-  const apiKey = cfg.apiKey.trim() || process.env.RADIANCE_API_KEY || ""
+  const apiKey = resolveRadianceApiKey(cfg.apiKey)
   const reasoningFlag = needsMediumReasoning(`${tel.serverTarget} ${modelId}`) ? "--reasoning medium" : ""
 
   const openAiBaseUrl = useHttpsTailnetAsPrimary && httpsTailnetBaseUrl ? httpsTailnetBaseUrl : `http://${host}:${port}/v1`
@@ -2313,7 +2611,7 @@ export async function reloadFleetApi(
   const port = tel.serverRunning && tel.serverPort > 0 ? tel.serverPort : cfg.port
   const probeHost = getLocalProbeHost(tel.serverHost)
   const headers: Record<string, string> = {}
-  const apiKey = cfg.apiKey.trim() || process.env.RADIANCE_API_KEY || ""
+  const apiKey = resolveRadianceApiKey(cfg.apiKey)
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`
   try {
     const resp = await fetch(`http://${probeHost}:${port}/admin/reload`, {
@@ -2322,10 +2620,117 @@ export async function reloadFleetApi(
       signal: AbortSignal.timeout(15000),
     })
     const body = await resp.text()
-    return { ok: resp.ok, status: resp.status, message: body.trim() || `HTTP ${resp.status}` }
+    return { ok: resp.ok, status: resp.status, message: humanizeFleetError(body, resp.status) }
   } catch (err) {
-    return { ok: false, status: 0, message: String(err) }
+    /* a bare TypeError: fetch failed is a dead end — translate into what the user can act on */
+    const cause = (err as { cause?: { code?: string } })?.cause?.code ?? ""
+    if (cause === "ECONNREFUSED") {
+      return { ok: false, status: 0, message: `server unreachable at ${probeHost}:${port} — it may have stopped; check Home` }
+    }
+    if (cause === "UND_ERR_HEADERS_TIMEOUT" || cause === "UND_ERR_BODY_TIMEOUT" || (err as Error).name === "TimeoutError") {
+      return { ok: false, status: 0, message: `server did not answer in time — it may be saturated or mid-eviction; retry` }
+    }
+    return { ok: false, status: 0, message: cause ? `connection failed (${cause})` : String(err) }
   }
+}
+
+/* fleet error bodies are JSON — surface the engine's own message, not raw json in a toast */
+export function humanizeFleetError(body: string, status: number): string {
+  const trimmed = body.trim()
+  if (!trimmed) return `HTTP ${status}`
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown }
+    const err = parsed.error
+    if (typeof err === "string") return err
+    if (err && typeof err === "object") {
+      const eo = err as { message?: unknown }
+      if (typeof eo.message === "string") return eo.message
+    }
+    if (typeof parsed.message === "string") return parsed.message
+  } catch {
+    // not json — plain-text error, return as-is
+  }
+  return trimmed.length > 240 ? `${trimmed.slice(0, 240)}…` : trimmed
+}
+
+export interface FleetAddVerification {
+  found: boolean
+  entryId: string
+  detail: string
+}
+
+/**
+ * The only trustworthy end of an autotune-and-add: the model visible in the live fleet API.
+ * The chain behind it (yaml edit, runtime render, script reload, server accept) has several
+ * independent failure points — a server started outside the serve script cannot be reloaded
+ * at all — so the outcome is probed rather than the chain trusted. Matches the yaml entry by
+ * model path (basename-tolerant, since the yaml may carry template variables or symlinked
+ * paths), then polls /admin/fleet for that entry's id or aliases.
+ */
+export async function verifyFleetHasModel(
+  cfg: RadTuiUserConfig,
+  tel: TelemetrySnapshot,
+  fleetYamlPath: string,
+  radPath: string,
+  timeoutMs = 8000,
+): Promise<FleetAddVerification> {
+  const entries = parseFleetYamlModels(fleetYamlPath)
+  const wantBase = radPath.split("/").pop() ?? radPath
+  const entry = entries.find((e) => e.radPath === radPath || e.radPath.split("/").pop() === wantBase)
+  if (!entry) {
+    return {
+      found: false,
+      entryId: "",
+      detail: "no fleet.yaml entry names this container — the apply never landed",
+    }
+  }
+  const port = tel.serverRunning && tel.serverPort > 0 ? tel.serverPort : cfg.port
+  const probeHost = getLocalProbeHost(tel.serverHost)
+  const apiKey = resolveRadianceApiKey(cfg.apiKey)
+  const headers: Record<string, string> = {}
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+  const names = new Set([entry.id, ...entry.aliases])
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      const resp = await fetch(`http://${probeHost}:${port}/admin/fleet`, {
+        headers,
+        signal: AbortSignal.timeout(1200),
+      })
+      if (resp.ok) {
+        const fleet = parseFleetStatus(await resp.json())
+        const hit = fleet?.models.find((m) => names.has(m.id) || m.aliases.some((a) => names.has(a)))
+        if (hit) return { found: true, entryId: hit.id, detail: "" }
+      }
+    } catch {
+      // server unreachable in this window — keep polling until the deadline
+    }
+    if (Date.now() >= deadline) break
+    await new Promise((r) => setTimeout(r, 600))
+  }
+  return {
+    found: false,
+    entryId: entry.id,
+    detail:
+      `${entry.id} is in fleet.yaml but the running server does not expose it. The reload only ` +
+      `reaches servers started through rx9060xt-serve.sh — restart with 'rx9060xt-serve.sh start fleet'.`,
+  }
+}
+
+
+/* the fleet server can RETAIN vram with zero residents after heavy load/fail cycles —
+ * observed on this box: 15.4 GiB held, 503s claiming no room on an empty card, fixed only
+ * by restart. the user must be able to SEE this state or they will debug phantoms.
+ * returns the held gib when the signature is present, null otherwise.
+ * conservative thresholds: the desktop baseline is ~1.7-2 GiB, and small external use
+ * (browser video) must not false-positive. */
+export function detectVramLeakSignature(tel: TelemetrySnapshot): { heldGib: number } | null {
+  if (!tel.serverRunning || !tel.fleet) return null
+  const busy = tel.fleet.models.some((m) => m.state === "resident" || m.state === "loading")
+  if (busy) return null
+  const heldGib = tel.vramUsedBytes / 1024 ** 3
+  if (heldGib < 3.5) return null
+  return { heldGib: Math.round(heldGib * 10) / 10 }
 }
 
 export async function manageFleetModel(
@@ -2337,7 +2742,7 @@ export async function manageFleetModel(
   const port = tel.serverRunning && tel.serverPort > 0 ? tel.serverPort : cfg.port
   const probeHost = getLocalProbeHost(tel.serverHost)
   const headers: Record<string, string> = {}
-  const apiKey = cfg.apiKey.trim() || process.env.RADIANCE_API_KEY || ""
+  const apiKey = resolveRadianceApiKey(cfg.apiKey)
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`
   const timeoutMs = action === "load" ? 310_000 : 45_000
   try {
@@ -2350,11 +2755,20 @@ export async function manageFleetModel(
       },
     )
     const body = await resp.text()
-    return { ok: resp.ok, status: resp.status, message: body.trim() || `HTTP ${resp.status}` }
+    return { ok: resp.ok, status: resp.status, message: humanizeFleetError(body, resp.status) }
   } catch (err) {
-    return { ok: false, status: 0, message: String(err) }
+    /* a bare TypeError: fetch failed is a dead end — translate into what the user can act on */
+    const cause = (err as { cause?: { code?: string } })?.cause?.code ?? ""
+    if (cause === "ECONNREFUSED") {
+      return { ok: false, status: 0, message: `server unreachable at ${probeHost}:${port} — it may have stopped; check Home` }
+    }
+    if (cause === "UND_ERR_HEADERS_TIMEOUT" || cause === "UND_ERR_BODY_TIMEOUT" || (err as Error).name === "TimeoutError") {
+      return { ok: false, status: 0, message: `server did not answer in time — it may be saturated or mid-eviction; retry` }
+    }
+    return { ok: false, status: 0, message: cause ? `connection failed (${cause})` : String(err) }
   }
 }
+
 
 export async function manageTailscaleHttps(
   action: "enable" | "disable" | "status",
@@ -2473,7 +2887,7 @@ export async function testRadianceApi(cfg: RadTuiUserConfig, tel: TelemetrySnaps
   const port = tel.serverRunning && tel.serverPort > 0 ? tel.serverPort : cfg.port
   const probeHost = tel.serverRunning ? getLocalProbeHost(tel.serverHost) : "127.0.0.1"
   const baseRoot = `http://${probeHost}:${port}`
-  const effectiveKey = cfg.apiKey.trim() || process.env.RADIANCE_API_KEY || ""
+  const effectiveKey = resolveRadianceApiKey(cfg.apiKey)
   const authHeaders: Record<string, string> = {}
   if (effectiveKey) authHeaders.Authorization = `Bearer ${effectiveKey}`
 
@@ -2943,7 +3357,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
   // network, but it must never be invisible.
   {
     const exposed = tel.serverRunning && tel.serverHost && tel.serverHost !== "127.0.0.1" && tel.serverHost !== "::1" && tel.serverHost !== "localhost"
-    const keyed = Boolean(cfg.apiKey || process.env.RADIANCE_API_KEY)
+    const keyed = Boolean(resolveRadianceApiKey(cfg.apiKey))
     checks.push({
       id: "bind-auth",
       category: "Endpoint Exposure",

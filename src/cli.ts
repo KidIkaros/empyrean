@@ -72,7 +72,7 @@ export function formatHelpText(): string {
   return `radtui — Radiance Control Center & Post-Quantum Tunnel (RX 9060 XT)
 
 Usage:
-  radtui                          Open the 5-Tab Workspace TUI (1-5 Tabs, Ctrl+K Palette, ? Help)
+  radtui                          Open the 6-Tab Workspace TUI (1-6 Tabs, Ctrl+K Palette, ? Help)
 
 Server & Model Lifecycle:
   radtui start [preset]           Start Radiance (interactive picker if preset omitted)
@@ -181,7 +181,7 @@ export function formatGuideText(): string {
    radtui url                          Print OpenAI /v1, Anthropic /v1/messages & Dashboard / URLs
 
 4. Second Workstation OMH Setup (Home LAN / Vallum PQC 0x0007 / Tailscale)
-   a) Open Tab [2] Share & Tunnel (or press Ctrl+K) -> pick Home LAN or Vallum PQC
+   a) Open Tab [2] Access (or press Ctrl+K) -> pick Home LAN or Vallum PQC
    b) For post-quantum tunnel: radtui tunnel serve --daemon  (client: radtui tunnel connect <ip>:9443 --peer <pin>)
    c) Export RADIANCE_API_KEY="your-secret" (never stored in YAML!)
    d) Print exact remote commands & YAML config:

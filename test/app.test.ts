@@ -1,13 +1,14 @@
 import { strict as assert } from "node:assert"
-import { readFileSync } from "node:fs"
-import { join } from "node:path"
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { basename, join } from "node:path"
+import { tmpdir } from "node:os"
 import test from "node:test"
 import { createTestApp } from "tui"
 
 process.env.RADTUI_NO_RADCORE = "1"
 
 import { dispatchCliSubcommand, formatGuideText, formatHelpText } from "../src/cli.ts"
-import { DEFAULT_USER_CONFIG, PATHS } from "../src/config.ts"
+import { DEFAULT_USER_CONFIG, PATHS, readEnvFileValue, resolveRadianceApiKey, telemetryModeTimings } from "../src/config.ts"
 import {
   buildRadConvertCommandPreview,
   buildUnifiedFitCatalog,
@@ -22,6 +23,7 @@ import { createAppContext, createRadTuiApp } from "../src/index.ts"
 import { applyInspectionResult } from "../src/views/download.ts"
 import { filterLogLines } from "../src/views/logs.ts"
 import { getVisiblePresets } from "../src/views/models.ts"
+import { buildSettingsRows, createInitialSettingsState } from "../src/views/settings.ts"
 import {
   buildConvertArgs,
   buildEndpointInfo,
@@ -34,6 +36,7 @@ import {
   filterMatchingRecipes,
   generateSystemdUnit,
   getLocalProbeHost,
+  humanizeModelTitle,
   formatShortVallumPin,
   needsMediumReasoning,
   parseFleetStatus,
@@ -41,7 +44,48 @@ import {
   parseRadianceStats,
   parseTailscaleServeHttpsUrl,
   runDoctorChecks,
+  scanLocalRadFiles,
+  telemetryAuthBackoffMs,
 } from "../src/system.ts"
+
+test("Radiance API key resolution reads shell-style fleet env without exposing secrets", () => {
+  const dir = mkdtempSync(join(tmpdir(), "radtui-auth-env-"))
+  const fleetEnv = join(dir, "fleet.env")
+  const tuiEnv = join(dir, "radtui.env")
+  writeFileSync(fleetEnv, "# comment\nnot-an-assignment\nexport RADIANCE_API_KEY='fleet secret'\n")
+  writeFileSync(tuiEnv, 'RADIANCE_API_KEY="tui secret"\n')
+
+  assert.equal(readEnvFileValue(fleetEnv, "RADIANCE_API_KEY"), "fleet secret")
+  assert.equal(readEnvFileValue(tuiEnv, "RADIANCE_API_KEY"), "tui secret")
+  assert.equal(resolveRadianceApiKey(" configured ", {}, [fleetEnv, tuiEnv]), "configured")
+  assert.equal(resolveRadianceApiKey("", { RADIANCE_API_KEY: " process " }, [fleetEnv, tuiEnv]), "process")
+  assert.equal(resolveRadianceApiKey("", {}, [fleetEnv, tuiEnv]), "fleet secret")
+  assert.equal(resolveRadianceApiKey("", {}, [join(dir, "missing.env")]), "")
+})
+
+test("telemetry auth backoff rises quickly and caps without disabling recovery", () => {
+  assert.equal(telemetryAuthBackoffMs(1), 5000)
+  assert.equal(telemetryAuthBackoffMs(2), 15000)
+  assert.equal(telemetryAuthBackoffMs(3), 30000)
+  assert.equal(telemetryAuthBackoffMs(4), 60000)
+  assert.equal(telemetryAuthBackoffMs(99), 60000)
+})
+
+test("settings rows expose telemetry modes and keep debug probes behind the advanced wall", () => {
+  assert.equal(telemetryModeTimings("passive").watcherIntervalMs, 5000)
+  assert.equal(telemetryModeTimings("normal").watcherIntervalMs, 5000)
+  assert.equal(telemetryModeTimings("debug").watcherIntervalMs, 1200)
+
+  const cfg = structuredClone(DEFAULT_USER_CONFIG)
+  const st = createInitialSettingsState()
+  const closed = buildSettingsRows(cfg, st)
+  assert.ok(closed.some((row) => row.id === "telemetry-mode"))
+  assert.ok(closed.some((row) => row.id === "advanced"))
+  assert.ok(!closed.some((row) => row.id === "debug-probe"))
+  st.advancedOpen = true
+  const open = buildSettingsRows(cfg, st)
+  assert.ok(open.some((row) => row.id === "debug-probe"))
+})
 
 test("discoverPresets parses placement accurately and filterMatchingRecipes narrows recipes cleanly", () => {
   const presets = discoverPresets()
@@ -50,6 +94,35 @@ test("discoverPresets parses placement accurately and filterMatchingRecipes narr
   assert.ok(qwen38)
   assert.equal(qwen38.friendlyName, "Qwen 3.8 27B (DFlash2)") // from fleet metadata display_name, not a hardcoded string
   assert.equal(qwen38.placement, "all_vram")
+  assert.equal(qwen38.sourceType, "preset")
+
+  // Replicated .rad containers are storage copies of one logical model, not separate fleet entries.
+  // The fleet-configured NVMe copy stays primary while the USB backup remains visible as a copy.
+  const qwenFile = "qwen3.8-27b-iq3r-s-v4.rad"
+  assert.equal(presets.filter((p) => basename(p.radPath) === qwenFile).length, 1)
+  const fleetQwen = parseFleetYamlModels(PATHS.fleetYaml).find((e) => e.id === "qwen38" || e.aliases.includes("qwen38"))
+  assert.ok(fleetQwen)
+  assert.equal(qwen38.radPath, fleetQwen.radPath)
+  assert.ok(qwen38.radPath.includes("/.local/share/radiance/fast/"))
+  assert.ok((qwen38.copies?.length ?? 0) >= 2, `expected primary + backup copies, got ${JSON.stringify(qwen38.copies)}`)
+  assert.ok(qwen38.copies?.some((c) => c.primary && c.path === qwen38.radPath))
+  assert.ok(qwen38.copies?.some((c) => !c.primary && c.path.includes("/mnt/")))
+
+  // Symlinked .rad files are first-class scan results: the fast/ directory uses them as
+  // stable access paths, and missing them hides non-fleet containers entirely.
+  const scanTmp = mkdtempSync(join(tmpdir(), "radtui-scan-"))
+  writeFileSync(join(scanTmp, "real.rad"), "rad")
+  symlinkSync(join(scanTmp, "real.rad"), join(scanTmp, "link.rad"))
+  const scanned = scanLocalRadFiles([scanTmp], 1)
+  assert.ok(scanned.includes(join(scanTmp, "real.rad")))
+  assert.ok(scanned.includes(join(scanTmp, "link.rad")))
+
+  assert.equal(humanizeModelTitle("gpt-oss-20b-iq4r-v4"), "GPT OSS 20B")
+  assert.equal(humanizeModelTitle("startlux-2b-iq8r"), "StartLux 2B")
+  assert.equal(humanizeModelTitle("nanbeige-3b-iq8r-df2i8"), "Nanbeige 3B DF2-I8")
+  assert.equal(humanizeModelTitle("gemma4-e4b-w4a8"), "Gemma 4 E4B")
+  assert.equal(humanizeModelTitle("foo-dflash2"), "Foo DFlash2")
+  assert.equal(humanizeModelTitle("qwen4-35b-a3b-iq6r-mtp"), "Qwen 4 35B A3B MTP")
 
   const recipes = discoverRecipes()
   const filtered = filterMatchingRecipes(
@@ -94,7 +167,7 @@ test("buildConvertArgs and buildVallumBridgeCommand use clean non-placeholder pr
   assert.equal(vCmd, "vallum-demo offer --lan")
 })
 
-test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work smoothly at 100x30 and 120x36", () => {
+test("6-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, Settings, and ? help work smoothly at 100x30 and 120x36", () => {
   const ctx = createAppContext()
   ctx.userConfig.bindMode = "lan"
   ctx.network.selectedChoice = "lan"
@@ -103,6 +176,7 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   ctx.telemetry.tailscaleIp = "100.64.0.10"
   ctx.telemetry.tailscaleHost = "domain"
   ctx.telemetry.vramUsedBytes = Math.round(1.36 * 1024 ** 3)
+  ctx.userConfig.telemetryMode = "normal"
   // Seed sample convert sources so Convert wizard steps work deterministically even in sandbox
   if (ctx.convert.sources.length === 0) {
     ctx.convert.sources = [
@@ -137,7 +211,8 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   assert.ok(!screen.includes("[1] Models & Fleet"))
   assert.ok(!screen.includes("Paid-API"))
   assert.ok(!screen.includes("Fleet Mode"))
-  assert.ok(screen.includes("[2] Share & Tunnel"))
+  assert.ok(screen.includes("[2] Access"))
+  assert.ok(screen.includes("[6] Settings"))
   assert.ok(screen.includes("Models ("))
   assert.ok(screen.includes("Qwen 3.8 27B"))
   assert.ok(screen.includes("Live GPU Telemetry"))
@@ -151,7 +226,7 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   app.settle()
   assert.equal(ctx.models.advancedOpen, false)
 
-  // 2. Press '4' -> Hub & Convert (llmfit explorer by default) -> [f]/[s]/[c] -> [m] cycles convert -> hf -> fit
+  // 2. Press '4' -> Library & Convert (llmfit explorer by default) -> [f]/[o]/[c] -> [m] cycles convert -> hf -> fit
   app.press("4")
   app.settle()
   assert.equal(ctx.screen, "hub")
@@ -160,6 +235,8 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   assert.ok(fitScreen.includes("Hardware Fit (llmfit)"), `Expected llmfit badge in:\n${fitScreen}`)
   assert.ok(fitScreen.includes("Score"), `Expected Score column in:\n${fitScreen}`)
   assert.ok(fitScreen.includes("tok/s"), `Expected tok/s column in:\n${fitScreen}`)
+  assert.ok(fitScreen.includes("[o]Sort"), `Expected truthful sort key in:\n${fitScreen}`)
+  assert.ok(!fitScreen.includes("[s]Sort"), `Stale sort key remained in:\n${fitScreen}`)
   app.press("f")
   app.settle()
   assert.equal(ctx.hub.fitFilter, "perfect")
@@ -195,7 +272,7 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   app.settle()
   assert.equal(ctx.hub.mode, "fit")
 
-  // 3. Press '2' -> Share & Tunnel tab (stopped state-aware flow + Vallum PQC)
+  // 3. Press '2' -> Access & Tunnel tab (stopped state-aware flow + Vallum PQC)
   app.press("2")
   app.settle()
   assert.equal(ctx.screen, "network")
@@ -251,7 +328,31 @@ test("5-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, and ? help work sm
   assert.equal(ctx.palette.open, false)
   assert.equal(ctx.screen, "logs")
 
-  // 6. Resize to 120x36 + Help Guide + Quit
+  // 6. Press '6' -> Settings tab: telemetry mode cycles and debug tools stay behind the advanced wall
+  app.press("6")
+  app.settle()
+  assert.equal(ctx.screen, "settings")
+  const settingsScreen = app.screen().join("\n")
+  assert.ok(settingsScreen.includes("Telemetry probes"), `Expected settings rows in:\n${settingsScreen}`)
+  assert.ok(settingsScreen.includes("normal · API every 5s"), `Expected normal telemetry value in:\n${settingsScreen}`)
+  assert.ok(!settingsScreen.includes("Run live API probe"), `Debug probe leaked before advanced wall:\n${settingsScreen}`)
+  app.press("t")
+  app.settle()
+  assert.equal(ctx.userConfig.telemetryMode, "debug")
+  assert.ok(app.screen().join("\n").includes("debug · API every 1.2s"))
+  app.press("t")
+  app.settle()
+  assert.equal(ctx.userConfig.telemetryMode, "passive")
+  assert.ok(app.screen().join("\n").includes("passive · no HTTP probes"))
+  app.press("a")
+  app.settle()
+  assert.equal(ctx.settings.advancedOpen, true)
+  assert.ok(app.screen().join("\n").includes("Run live API probe"))
+  app.press("escape")
+  app.settle()
+  assert.equal(ctx.settings.advancedOpen, false)
+
+  // 7. Resize to 120x36 + Help Guide + Quit
   app.resize(120, 36)
   app.press("?")
   app.settle()
@@ -397,7 +498,9 @@ test("Home shows live /stats, Share shows OpenAI/Anthropic/Dashboard URLs, Docto
   assert.ok(formatHelpText().includes("radtui service"))
   assert.ok(formatGuideText().includes("qwen38"))
 
-  const serveSh = readFileSync(PATHS.serveScript, "utf8")
+  /* content assertion on the REAL script, not PATHS.serveScript: tests override the latter
+   * with a no-op stub so no test can ever control a real server */
+  const serveSh = readFileSync(join(PATHS.radianceRoot, "scripts", "rx9060xt-serve.sh"), "utf8")
   assert.ok(serveSh.includes("api-key-env: RADIANCE_API_KEY"))
 
   const normalStream = computeStreamStats(0, 100, 350, 20)
@@ -1174,7 +1277,7 @@ test("dogfood regressions: modals, stopped chat nav, HF hub hints, fit normaliza
   app.settle()
   assert.equal(ctx.helpOpen, false)
 
-  // Stopped Chat tab does not trap 1-5 navigation
+  // Stopped Chat tab does not trap 1-6 navigation
   app.press("3")
   app.settle()
   assert.equal(ctx.screen, "chat")
@@ -1203,7 +1306,7 @@ test("dogfood regressions: modals, stopped chat nav, HF hub hints, fit normaliza
   app.settle()
   assert.equal(ctx.network.subview, "access")
 
-  // 5. 80x24 narrow terminal check: all 5 compact tabs visible, footer uncorrupted
+  // 5. 80x24 narrow terminal check: all 6 compact tabs visible, footer uncorrupted
   const narrowCtx = createAppContext()
   const narrowApp = createTestApp({
     columns: 80,
@@ -1214,7 +1317,8 @@ test("dogfood regressions: modals, stopped chat nav, HF hub hints, fit normaliza
   const narrowLines = narrowApp.screen()
   const narrowText = narrowLines.join("\n")
   assert.ok(narrowText.includes("[1]Models"))
-  assert.ok(narrowText.includes("[5]Logs"))
+  assert.ok(narrowText.includes("[5]Monitor"))
+  assert.ok(narrowText.includes("[6]Settings"))
   assert.ok(narrowLines[23]!.includes("ctrl+k commands"), `Expected intact footer at 80x24, got: ${narrowLines[23]}`)
 
   // 6. canUseNativeFleetForPreset honors fleet.yaml when ctxOverride === preset.ctx (default 65536)
@@ -1224,4 +1328,219 @@ test("dogfood regressions: modals, stopped chat nav, HF hub hints, fit normaliza
     assert.equal(canUseNativeFleetForPreset(fleetPreset, { ...DEFAULT_USER_CONFIG, ctxOverride: 32768 }), false)
     assert.equal(canUseNativeFleetForPreset(fleetPreset, { ...DEFAULT_USER_CONFIG, ctxOverride: 65536 }, ["--ctx", "65536"]), false)
   }
+})
+
+function readStubLog(): string {
+  try {
+    return readFileSync("/tmp/radtui-stub-serve.log", "utf8")
+  } catch {
+    return ""
+  }
+}
+
+function resetStubLog() {
+  try {
+    writeFileSync("/tmp/radtui-stub-serve.log", "")
+  } catch {
+    /* the log simply does not exist yet */
+  }
+}
+
+test("activating a model never stops an unidentified server (the fleet-killer regression)", async () => {
+  /* 2026-12-17: a server started outside radtui, probed with a missing/unauthorized key,
+   * yields fleet=null — which the switch logic misread as "single-model server" and STOPPED
+   * it on any model click. The guard: no identification (serverTarget/loadedModelId) plus no
+   * working API means refuse, never stop. Asserted against the stub control plane: the test
+   * proves what the serve script was or was not asked to do, without touching a real server. */
+  resetStubLog()
+  const ctx = createAppContext()
+  ctx.telemetry.serverRunning = true
+  ctx.telemetry.serverHost = "127.0.0.1"
+  ctx.telemetry.authRequired = true
+  ctx.telemetry.apiReady = false
+  ctx.telemetry.serverTarget = ""
+  ctx.telemetry.loadedModelId = ""
+  ctx.telemetry.fleet = null
+  const app = createTestApp({
+    columns: 120,
+    rows: 34,
+    ...createRadTuiApp(ctx, { headless: true, mouse: true }),
+  })
+  app.settle()
+
+  const preset = ctx.models.presets.find((p) => p.id === "qwen38") ?? ctx.models.presets[0]
+  assert.ok(preset, "library fixture must contain a preset")
+  ctx.models.selectedId = preset.id
+  app.settle()
+  app.press("s")
+  app.settle()
+
+  const text = app.screen().join("\n")
+  assert.ok(
+    text.includes("Refusing to stop an unidentified server"),
+    `auth-blind activation must refuse rather than stop the server, got:\n${text}`,
+  )
+  assert.equal(
+    readStubLog().includes("stop"),
+    false,
+    `no stop may reach the control plane for an unidentified server, stub log: ${readStubLog()}`,
+  )
+
+  /* control case: an identified single-model server (radtui started it — serverTarget set)
+   * keeps the switch behavior; the guard must not blanket-disable switching. */
+  resetStubLog()
+  ctx.telemetry.serverTarget = "someothermodel"
+  ctx.models.selectedId = preset.id
+  app.settle()
+  app.press("s")
+  /* the switch is asynchronous: stop fires first, the start after it completes */
+  for (let i = 0; i < 40 && !readStubLog().includes("stop"); i++) {
+    await new Promise((r) => setTimeout(r, 100))
+    app.settle()
+  }
+  assert.ok(
+    readStubLog().includes("stop"),
+    `an identified server must remain switchable, stub log: ${readStubLog()}`,
+  )
+})
+
+function appWithTelemetry(mutate: (ctx: ReturnType<typeof createAppContext>) => void) {
+  const ctx = createAppContext()
+  mutate(ctx)
+  const app = createTestApp({
+    columns: 120,
+    rows: 34,
+    ...createRadTuiApp(ctx, { headless: true, mouse: true }),
+  })
+  app.settle()
+  return { ctx, app }
+}
+
+function selectAndStart(ctx: ReturnType<typeof createAppContext>, app: ReturnType<typeof createTestApp>) {
+  const preset = ctx.models.presets.find((p) => p.id === "qwen38") ?? ctx.models.presets[0]
+  ctx.models.selectedId = preset!.id
+  app.settle()
+  app.press("s")
+  app.settle()
+}
+
+test("blind-stop guard: unidentified server with dead API (no auth involved) also refuses", () => {
+  resetStubLog()
+  const { ctx, app } = appWithTelemetry((c) => {
+    c.telemetry.serverRunning = true
+    c.telemetry.authRequired = false
+    c.telemetry.apiReady = false
+    c.telemetry.serverTarget = ""
+    c.telemetry.loadedModelId = ""
+    c.telemetry.fleet = null
+  })
+  selectAndStart(ctx, app)
+  const text = app.screen().join("\n")
+  assert.ok(text.includes("Refusing to stop an unidentified server"), `expected refusal, got:\n${text}`)
+  assert.ok(text.includes("API is not answering"), `the no-auth variant must explain itself differently, got:\n${text}`)
+  assert.equal(readStubLog().includes("stop"), false, "no stop may reach the control plane")
+})
+
+test("blind-stop guard: server identified only by its API answer (loadedModelId) remains switchable", async () => {
+  resetStubLog()
+  const { ctx, app } = appWithTelemetry((c) => {
+    c.telemetry.serverRunning = true
+    c.telemetry.authRequired = true
+    c.telemetry.apiReady = true
+    c.telemetry.serverTarget = ""
+    c.telemetry.loadedModelId = "some-resident-model"
+    c.telemetry.fleet = null
+  })
+  selectAndStart(ctx, app)
+  for (let i = 0; i < 30 && !readStubLog().includes("stop"); i++) {
+    await new Promise((r) => setTimeout(r, 100))
+    app.settle()
+  }
+  assert.ok(
+    readStubLog().includes("stop"),
+    `a server identified through its working API must remain switchable, stub: ${readStubLog()}`,
+  )
+})
+
+test("blind-stop guard: fleet-visible telemetry never enters the single-model switch path", () => {
+  resetStubLog()
+  const { ctx, app } = appWithTelemetry((c) => {
+    c.telemetry.serverRunning = true
+    c.telemetry.apiReady = true
+    c.telemetry.serverTarget = ""
+    c.telemetry.loadedModelId = ""
+    c.telemetry.fleet = {
+      models: [{ id: "qwen3.8-27b-iq3r-s-v4", state: "cold", aliases: ["qwen38"], inFlight: 0 } as never],
+    } as never
+  })
+  /* the model IS in the fleet and cold — activation must issue a fleet load, never a server stop */
+  selectAndStart(ctx, app)
+  assert.equal(
+    readStubLog().includes("stop"),
+    false,
+    `fleet-mode activation must never stop the server, stub: ${readStubLog()}`,
+  )
+})
+
+test("typeahead never hijacks registry letters: s on a list containing an s-row fires start, no selection jump", () => {
+  /* 2026-12-17: the framework Listbox typeahead consumed char keys matching row names —
+   * with StartLux in the library, pressing s jumped the selection to it and the start
+   * action NEVER fired. Single letters belong to the action registry; search is the / filter. */
+  resetStubLog()
+  const { ctx, app } = appWithTelemetry((c) => {
+    c.telemetry.serverRunning = true
+    c.telemetry.authRequired = true
+    c.telemetry.apiReady = false
+    c.telemetry.serverTarget = ""
+    c.telemetry.loadedModelId = ""
+    c.telemetry.fleet = null
+  })
+  const hasSRow = ctx.models.presets.some((p) => p.id.startsWith("s") || p.friendlyName.toLowerCase().startsWith("s"))
+  assert.ok(hasSRow, "the library fixture must contain a row starting with s for this regression to mean anything")
+
+  const before = ctx.models.selectedId
+  selectAndStart(ctx, app)  // presses s with qwen38 (or presets[0]) selected
+  assert.equal(
+    ctx.models.selectedId.startsWith("s") && before !== ctx.models.selectedId ? "jumped" : "stayed",
+    "stayed",
+    `typeahead must not move the selection to an s-row (jumped to ${ctx.models.selectedId})`,
+  )
+  const text = app.screen().join("\n")
+  assert.ok(
+    text.includes("Refusing to stop an unidentified server"),
+    `the s action must reach startModelById — the refusal proves it fired, got:\n${text}`,
+  )
+})
+
+test("AU-003: a running server with broken auth names the real problem instead of offering dead actions", () => {
+  const { ctx, app } = appWithTelemetry((c) => {
+    c.telemetry.serverRunning = true
+    c.telemetry.authRequired = true
+    c.telemetry.apiReady = false
+    c.telemetry.serverTarget = ""
+    c.telemetry.loadedModelId = ""
+    c.telemetry.fleet = null
+  })
+  ctx.models.selectedId = ctx.models.presets[0]!.id
+  app.settle()
+  const text = app.screen().join("\n")
+  assert.ok(text.includes("API key auth fails"), `the auth-broken hint must render, got:\n${text}`)
+  assert.ok(!text.includes("Switch To This Model"), "dead switch actions must not be offered")
+})
+
+test("AU-003 negative control: passive mode never claims the API is broken", () => {
+  const { ctx, app } = appWithTelemetry((c) => {
+    c.userConfig.telemetryMode = "passive"
+    c.telemetry.serverRunning = true
+    c.telemetry.authRequired = false
+    c.telemetry.apiReady = false
+    c.telemetry.serverTarget = "qwen38"
+    c.telemetry.loadedModelId = ""
+    c.telemetry.fleet = null
+  })
+  ctx.models.selectedId = ctx.models.presets[0]!.id
+  app.settle()
+  const text = app.screen().join("\n")
+  assert.ok(!text.includes("API does not answer") && !text.includes("API key auth fails"),
+    `passive mode must not false-positive the broken-API banner, got:\n${text}`)
 })
