@@ -688,6 +688,7 @@ int main(int argc, char** argv) {
             d.fill_chunk = sh[k].fill_chunk;
         }
         const int64_t vocab_rows = kf_vocab_rows(kop);
+        const std::vector<KfDerived> derived = kf_derived_inputs(schema, kop);
 
         /* One set of operands per rank: a collective's ranks contribute their own bytes on their
          * own card, with the instance their own declare made. Each rank draws different bytes, so
@@ -753,6 +754,10 @@ int main(int argc, char** argv) {
                 }
                 kf_draw(kop, k, M, vocab_rows,
                         rad_case_seed(1, op, ri, row->info->domain, (int)k), &r.host[k]);
+                /* An input derived from an earlier one (kf_derive), as rad-kbench checks it. */
+                for (const KfDerived& d : derived)
+                    if (d.k == k && d.from < k && !r.host[d.from].empty())
+                        kf_derive(d, kop, tr.geom, r.host[d.from].data(), r.host[k].data());
                 int64_t alloc_bytes = bytes;
                 /* libr4d's layout-packed w4a8/w8a8 scale plane stores (f16 scale, u16 zero) per group,
                  * doubling the element byte width relative to libref's RAD_F16 scale descriptor. */
