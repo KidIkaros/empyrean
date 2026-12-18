@@ -11,7 +11,9 @@ export interface AccessFacts {
   wildcard: boolean
   lan_addresses: string[]
   reach: "loopback" | "network" | "interface"
-  api_key?: string
+  /* the key itself is never in these facts — the engine stopped serving it when the keyring
+   * landed: the caller's key and the configured key are different material now, and snippets
+   * teach per-client minting instead of one shared plaintext. */
 }
 
 export interface Endpoint { label: string; url: string; note: string }
@@ -75,16 +77,22 @@ export function posture(f: AccessFacts): Posture {
 
 export interface Snippet { label: string; cmd: string }
 
-/* Copy-paste client setup, one set per endpoint the caller names. Keyed deployments embed the
- * key — everyone this page answers already holds it, by the route's own guard. */
+/* Copy-paste client setup, one set per endpoint the caller names. Keyed deployments carry
+ * the key as the environment variable every radiance consumer already resolves — pasteable
+ * as-is where it is set, and teaching the right shape where it is not. The keyring world is
+ * one key per client, minted in the panel above; the plaintext is never embedded here. */
 export function snippets(url: string, f: AccessFacts): Snippet[] {
-  const key = f.keyed && f.api_key ? f.api_key : null
   const api = url + "/v1"
-  const auth = key ? ` -H "Authorization: Bearer ${key}"` : ""
+  const auth = f.keyed ? ` -H "Authorization: Bearer $RADIANCE_API_KEY"` : ""
   return [
     { label: "curl", cmd: `curl ${api}/models${auth}` },
     { label: "OpenAI base URL", cmd: api },
     { label: "Anthropic base URL", cmd: url },
-    ...(key ? [{ label: "API key", cmd: key }] : []),
+    ...(f.keyed
+      ? [
+          { label: "client env", cmd: `echo 'RADIANCE_API_KEY=<the minted key>' >> ~/.config/radiance/fleet.env` },
+          { label: "key minting", cmd: "one key per client — mint in the Keys panel above; the plaintext shows exactly once" },
+        ]
+      : []),
   ]
 }

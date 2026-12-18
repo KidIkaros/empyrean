@@ -4412,8 +4412,10 @@ void Fleet::add_routes() {
     /* How the server can be reached: bind posture, key posture, and the interface addresses
      * only the engine can enumerate — the dashboard's access view renders these into endpoints
      * and client snippets. Static per process (reload refuses a server: change), so a page asks
-     * once. The key itself rides along only because everyone this route answers already holds it:
-     * keyed deployments authenticate the caller, keyless ones have no key to tell. */
+     * once. The key itself is deliberately NOT served: in the keyring world the caller's key
+     * and the configured key are different material, and a route that hands an operator-scope
+     * plaintext to every operator viewer leaks credentials across operators. Clients mint
+     * their own keys at /admin/keys — the dashboard's keys panel is the surface for it. */
     front_.route("GET", "/admin/access", [this, guard](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
         const bool keyed = !op_.api_key.empty();
@@ -4431,7 +4433,6 @@ void Fleet::add_routes() {
             { "lan_addresses", lan_arr },
             { "reach", access_reach(op_.host) },
         };
-        if (keyed) body["api_key"] = op_.api_key;
         return server::HttpResponse::json_body(200, body.dump());
     });
     /* A command run by the scheduler thread, its answer awaited. */

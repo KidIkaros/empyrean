@@ -6,6 +6,7 @@
 import { useState } from "react"
 import { Check, Copy } from "lucide-react"
 import { Panel } from "@/components/bits"
+import { KeysPanel } from "@/components/keys-panel"
 import { endpoints, posture, snippets, type AccessFacts } from "@/lib/access"
 import { useFetched } from "@/lib/fetched"
 import { cn } from "@/lib/utils"
@@ -53,6 +54,8 @@ export function Access() {
           </div>
         </div>
       </Panel>
+
+      <KeysPanel />
 
       <Panel title="Endpoints" description="The URLs that answer, derived from the bind — not guessed.">
         <div className="flex flex-col divide-y">

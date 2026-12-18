@@ -45,7 +45,7 @@ describe("posture", () => {
   })
 
   it("network reach with a key is ok", () => {
-    const p = posture({ ...base, reach: "network", keyed: true, api_key: "rad-x" })
+    const p = posture({ ...base, reach: "network", keyed: true })
     expect(p.tone).toBe("ok")
   })
 
@@ -64,13 +64,16 @@ describe("posture", () => {
 })
 
 describe("snippets", () => {
-  it("embeds the key in curl when keyed, omits it when not", () => {
-    const keyed = snippets("http://127.0.0.1:8098", { ...base, keyed: true, api_key: "rad-secret" })
-    expect(keyed.find((s) => s.label === "curl")!.cmd).toContain("Bearer rad-secret")
-    expect(keyed.some((s) => s.label === "API key")).toBe(true)
+  it("the curl snippet carries the env var when keyed, no auth header when open", () => {
+    const keyed = snippets("http://127.0.0.1:8098", { ...base, keyed: true })
+    expect(keyed.find((s) => s.label === "curl")!.cmd).toContain("Bearer $RADIANCE_API_KEY")
+    expect(keyed.some((s) => s.label === "API key")).toBe(false)  /* plaintext never embedded — keyring world */
+    expect(keyed.some((s) => s.label === "client env")).toBe(true)
+    expect(keyed.some((s) => s.cmd.includes("$RADIANCE_API_KEY"))).toBe(true)  /* the env-var shape is the teaching */
+    expect(keyed.some((s) => s.cmd.includes("rad-secret"))).toBe(false)  /* no material leaks into snippets, ever */
     const open = snippets("http://127.0.0.1:8098", base)
     expect(open.find((s) => s.label === "curl")!.cmd).not.toContain("Bearer")
-    expect(open.some((s) => s.label === "API key")).toBe(false)
+    expect(open.some((s) => s.label === "client env")).toBe(false)  /* keyless deployments have no key shape to teach */
   })
 
   it("the openai url carries /v1, the anthropic one does not", () => {
@@ -82,13 +85,13 @@ describe("snippets", () => {
 
 describe("posture loopback-keyless honesty", () => {
   it("keyed loopback with loopback-keyless never claims callers authenticate", () => {
-    const p = posture({ ...base, keyed: true, api_key: "rad-x", loopback_keyless: true })
+    const p = posture({ ...base, keyed: true, loopback_keyless: true })
     expect(p.detail).not.toMatch(/still authenticate/)
     expect(p.detail).toMatch(/loopback-keyless/)
   })
 
   it("keyed loopback without the exemption keeps the strictest reading", () => {
-    const p = posture({ ...base, keyed: true, api_key: "rad-x", loopback_keyless: false })
+    const p = posture({ ...base, keyed: true, loopback_keyless: false })
     expect(p.detail).toMatch(/still authenticate/)
   })
 })
