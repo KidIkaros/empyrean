@@ -2250,7 +2250,7 @@ export function runRadAutotune(
       } catch (err) {
         /* This failure is load-bearing, not noise: the yaml edit is real, but nothing reached
          * the server. The classic cause is a server started outside the serve script (no
-         * pid/meta tracking — the script answers "Radiance is not running"), and the user
+         * pid/meta tracking — the script answers "Empyrean is not running"), and the user
          * must hear it, because their next click was never going to work either. */
         const e = err as { stdout?: string; stderr?: string; message?: string }
         reloadDetail = [e.stdout, e.stderr, e.message].filter(Boolean).join("\n").trim()
