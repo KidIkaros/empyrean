@@ -1931,6 +1931,15 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
             if (o->engine) { any_engine = true; break; }
     }
     trim_host_caches(/*drop_pinned_pools=*/!any_engine);
+    if (!any_engine) {
+        /* Nothing should be left on the cards now but caches the trims just took back. What a
+         * dead owner still holds is leaked — say so, attributed, once the settle grace passes;
+         * the same figures ride /admin/fleet's orphaned_device_bytes. */
+        const std::map<int, int64_t> orphans = dev_orphan_bytes((int64_t)16 << 20);
+        for (const auto& kv : orphans)
+            RAD_WARN("fleet: owner %d is gone but still holds %s of device memory — leaked by an "
+                     "unfinished teardown", kv.first, humanb(kv.second).c_str());
+    }
     /* A card left completely empty of engines gives back its cached VRAM spares and closes every
      * kept queue so the driver can runtime-suspend (BACO) while idle. Cards with a parked engine
      * keep `queue_keep_` queues for its restore. */
@@ -4228,6 +4237,20 @@ json Fleet::status(bool probe_idle_cards) {
     const std::string& mu = fc_.models.front().cfg.memory_url;
     out["memory"] = json{ { "configured", !mu.empty() } };
     if (!mu.empty()) out["memory"]["url"] = mu;
+    /* The leak ledger: device bytes still held by engines that no longer exist. Zero in health,
+     * so the field appears only when there is something to say — memory a failed teardown left
+     * behind, attributed by owner id (the load logs name the model each owner was). */
+    const std::map<int, int64_t> orphans = dev_orphan_bytes((int64_t)16 << 20);
+    if (!orphans.empty()) {
+        json oo = json::object();
+        int64_t sum = 0;
+        for (const auto& kv : orphans) {
+            oo[std::to_string(kv.first)] = kv.second;
+            sum += kv.second;
+        }
+        out["orphaned_device_bytes"] = sum;
+        out["orphaned_by_owner"] = oo;
+    }
     return out;
 }
 

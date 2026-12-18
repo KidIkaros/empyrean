@@ -227,7 +227,12 @@ Engine::Engine(Config cfg)
           std::vector<std::string> e = diag::env_names(env, "EMPYREAN_");
           v.insert(v.end(), e.begin(), e.end());
           return v;
-      }(environ)) {}
+      }(environ)) {
+    /* The leak ledger's birth record (dev_orphan_bytes): memory this owner still holds once it is
+     * dead is orphaned, freed by nothing — the frees are per-pointer and the object that knew the
+     * pointers is gone. */
+    dev_owner_alive(owner_);
+}
 
 /* Every rank's compute stream, the mover's transfer stream and the KV tiers' copy stream,
  * synchronised. A tier copy reads the KV pool long after the step that issued it, and nothing on
@@ -1128,6 +1133,9 @@ void Engine::drain_p2p_snaps() {
 }
 
 Engine::~Engine() {
+    /* Death record for the leak ledger, at the top: teardown below is legitimate in-flight work,
+     * and the leak shape this reconciles is the destructor never running at all. */
+    dev_owner_dead(owner_);
     export_pump_stop();
     if (p2p_stream_sink_) p2p_stream_sink_->close();
     {

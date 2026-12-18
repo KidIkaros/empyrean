@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <map>
+#include <set>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -544,6 +545,45 @@ int64_t dev_owner_bytes(int owner, int device) {
     std::lock_guard<std::mutex> lk(g_owner_mu);
     auto it = g_owner_bytes.find({ owner, device });
     return it == g_owner_bytes.end() ? 0 : it->second;
+}
+
+/* The birth/death registry: owners an engine claims while it lives. An owner id is never
+ * recycled (g_next_owner counts up), so a dead id with bytes left is unambiguous. Deaths are
+ * time-stamped: a destructor's teardown keeps freeing for a while after it starts (members go
+ * after its body), so an owner dead only moments is still settling, not yet orphaned. */
+namespace {
+std::set<int>                    g_live_owners;
+std::map<int, int64_t>           g_dead_at;   /* rad_mono_ns, owners that left the live set */
+constexpr int64_t kSettleNs = 10ll * 1000 * 1000 * 1000;
+}
+
+void dev_owner_alive(int owner) {
+    if (owner <= 0) return;
+    std::lock_guard<std::mutex> lk(g_owner_mu);
+    g_live_owners.insert(owner);
+    g_dead_at.erase(owner);
+}
+
+void dev_owner_dead(int owner) {
+    if (owner <= 0) return;
+    std::lock_guard<std::mutex> lk(g_owner_mu);
+    g_live_owners.erase(owner);
+    g_dead_at[owner] = rad_mono_ns();
+}
+
+std::map<int, int64_t> dev_orphan_bytes(int64_t threshold) {
+    std::lock_guard<std::mutex> lk(g_owner_mu);
+    const int64_t now = rad_mono_ns();
+    std::map<int, int64_t> total, out;
+    for (const auto& kv : g_owner_bytes)
+        if (kv.first.first > 0 && kv.second > 0) total[kv.first.first] += kv.second;
+    for (const auto& kv : total) {
+        if (g_live_owners.count(kv.first)) continue;
+        const auto d = g_dead_at.find(kv.first);
+        if (d == g_dead_at.end() || now - d->second < kSettleNs) continue;
+        if (kv.second >= threshold) out.insert(kv);
+    }
+    return out;
 }
 
 void VMem::add_extent(int64_t off, int64_t bytes) {

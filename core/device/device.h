@@ -714,6 +714,17 @@ bool  page_free(void* p);
 /* Device bytes `owner` holds on card `device`: its allocations and elastic backing (a load in
  * flight, for the fleet's reservation). */
 int64_t dev_owner_bytes(int owner, int device);
+/* The owner birth/death registry the leak reconciliation diffs against (dispatch.cpp): an engine
+ * calls dev_owner_alive as it is constructed and dev_owner_dead as it is destroyed. Memory a dead
+ * owner still holds is orphaned — freed by nothing, since the frees are per-pointer and the object
+ * that knew the pointers is gone. */
+void dev_owner_alive(int owner);
+void dev_owner_dead(int owner);
+/* Bytes still held on the cards per dead owner, owners with less than `threshold` in total
+ * skipped: the leak ledger. A live owner's bytes are its own business (a load in flight holds
+ * them legitimately); a dead owner's, once a settle grace of a few seconds passes teardown, are
+ * a leak, attributed for the log. */
+std::map<int, int64_t> dev_orphan_bytes(int64_t threshold);
 /* The backend rad_dev_* calls go to. */
 const DeviceBackend* active_backend();
 /* The owner's elastic ranges (dispatch.cpp's registry). */
