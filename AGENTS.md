@@ -59,6 +59,24 @@
 - Writes are atomic (`.tmp`+fsync+rename), 0600, ownership/mode-validated before reading; loads verify checksums and fall back to cold start on any corruption.
 - CRITICAL: `prefix-cache-save` without `prefix-cache-mib` saves nothing (no host tier) — the engine warns at runtime. Doctor checks this pairing in fleet.yaml.
 
+## Keyring production posture (migrated 2026-12-18, commit 21c91b87)
+
+- loopback-keyless is FALSE in production. Every caller presents a ring key:
+  local tooling resolves fleet.env (workstation-tooling, operator scope —
+  telemetry needs admin reads), browsers get the key via the serve script's
+  dashboard handoff, mesh peers present their own minted keys through the tunnel.
+- loopback-keyless is STARTUP-TIME posture: `reload` re-renders the config but
+  does not move the auth wiring. Flipping it needs a restart. Verified live:
+  post-reload keyless still answered 200 until the restart.
+- The ring lives at $RADIANCE_STATE_DIR/keyring.json (here ~/.cache/empyrean/).
+  It is a per-box singleton BY DESIGN — test fixtures must override keyring_path
+  or they pollute production state and silently key each other's servers.
+- Rotation is the recovery path for everything: lost plaintext, uncertain
+  distribution, a key typed into the wrong chat. It is atomic and cheap — the
+  old material dies in the same write the new one is minted.
+- bootstrap's tombstone means the pre-keyring static fleet.env material can never
+  be re-imported — do not resurrect it from backups; mint a replacement instead.
+
 ## Serve script operational notes
 
 - `start` regenerates /tmp/rx9060xt-radiance-active.yaml from fleet.yaml — edits to fleet.yaml never reach a running server until `reload` or restart. `reload` re-renders AND validates (refuses to push a broken config).
