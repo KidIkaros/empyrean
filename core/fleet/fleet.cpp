@@ -39,6 +39,7 @@
 #include <pthread.h>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <thread>
 
 #include <sys/statvfs.h>
@@ -4295,6 +4296,42 @@ json Fleet::status(bool probe_idle_cards) {
     const std::string& mu = fc_.models.front().cfg.memory_url;
     out["memory"] = json{ { "configured", !mu.empty() } };
     if (!mu.empty()) out["memory"]["url"] = mu;
+    /* Mesh session book (-- written by empyrean-mesh, read here): the fleet view answers
+     * whether post-quantum tunnel sessions are happening, so the dashboard can show the
+     * aegis pulse the TUI already has. Privacy posture is deliberate and load-bearing:
+     *   - the attested pin is truncated to its 8-char pinprint — the design language's
+     *     public representation — never the longer stored form;
+     *   - the protocol-level peer hint is NOT forwarded: the pinprint carries everything
+     *     an operator acts on, and minimization means not shipping cryptographic detail
+     *     nobody reads;
+     *   - no IPs, no hostnames, no paths cross this surface.
+     * Absent or unreadable book => the field is absent, same as the orphan ledger:
+     * fields appear when there is something to say. */
+    {
+        std::string book;
+        if (const char* xdg = ::getenv("XDG_CONFIG_HOME"); xdg && *xdg) book = std::string(xdg) + "/empyrean/mesh/tunnel-sessions.json";
+        else if (const char* home = ::getenv("HOME"); home && *home) book = std::string(home) + "/.config/empyrean/mesh/tunnel-sessions.json";
+        if (!book.empty()) {
+            std::ifstream bf(book);
+            if (bf.good()) {
+                std::stringstream ss;
+                ss << bf.rdbuf();
+                json bj = json::parse(ss.str(), nullptr, false);
+                if (!bj.is_discarded() && bj.is_object()) {
+                    json ms = json::object();
+                    if (bj.contains("total")) ms["total"] = bj["total"];
+                    if (bj.contains("active")) ms["active"] = bj["active"];
+                    if (bj.contains("last_established_unix")) ms["last_established_unix"] = bj["last_established_unix"];
+                    if (bj.contains("last_attested_pin") && bj["last_attested_pin"].is_string()) {
+                        std::string pin = bj["last_attested_pin"].get<std::string>();
+                        if (pin.size() > 8) pin.resize(8);
+                        if (!pin.empty()) ms["last_attested_pinprint"] = pin;
+                    }
+                    if (!ms.empty()) out["mesh_sessions"] = std::move(ms);
+                }
+            }
+        }
+    }
     /* The leak ledger: device bytes still held by engines that no longer exist. Zero in health,
      * so the field appears only when there is something to say — memory a failed teardown left
      * behind, attributed by owner id (the load logs name the model each owner was). */

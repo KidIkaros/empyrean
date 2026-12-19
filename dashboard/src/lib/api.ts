@@ -52,6 +52,9 @@ export interface Fleet {
   groups: { name: string; kind: string; members: string[] }[]
   host: { budget_bytes?: number; copies_bytes?: number; held_bytes?: number; disk_tier?: string }
   warm_up: { queued?: number; loading?: string | null; drive_only_bytes?: number }
+  /* Written by empyrean-mesh, surfaced by the engine, absent when no book exists. The pin
+   * is truncated to its 8-char pinprint engine-side; no IPs, hostnames or paths cross. */
+  mesh_sessions?: { total?: number; active?: number; last_established_unix?: number; last_attested_pinprint?: string }
 }
 
 // What the page reads of each route's object. Every field read is declared here (the compiler

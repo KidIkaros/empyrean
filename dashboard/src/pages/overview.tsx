@@ -1,5 +1,6 @@
 // The fleet: what is on each card, what every model is doing, and how that moved over the window.
-import { useMemo } from "react"
+import { useEffect, useMemo, useState } from "react"
+import { motion } from "motion/react"
 import { Chart, Legend, type Line } from "@/components/chart"
 import { Empty, Kpi, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_CODE, stateOf, type Part } from "@/components/bits"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -60,8 +61,11 @@ export function Overview() {
   const [cv, cu] = bytesParts(onCards)
   const [hv, hu] = bytesParts(hostBytes)
 
+  const meshBanner = <MeshSessionsBanner mesh={f.mesh_sessions} />
+
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6">
+      {meshBanner}
       {failed.map((m) => (
         <a key={m.id} href={hrefOf(m.id)} className="flex flex-wrap items-baseline gap-x-2 rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-sm">
           <span className="font-medium">{m.id} did not start</span>
@@ -273,3 +277,49 @@ function StateStrip({ models, data, version, range }: { models: FleetModel[]; da
   )
 }
 export { Legend }
+
+
+/* The aegis pulse, dashboard form: appears only when the fleet reports a session book —
+ * matching the engine's absence semantic — and carries the same freshness window the TUI
+ * uses (8s) so a live handshake reads as a pulse on both surfaces. Aegis is reserved for
+ * exactly this: cryptographic surface, never decoration. */
+function MeshSessionsBanner({ mesh }: { mesh?: Fleet["mesh_sessions"] }) {
+  /* the freshness clock ticks because "8 seconds ago" goes stale without one; 1s cadence
+   * matches the dashboard's poll rhythm and costs nothing at this component size. */
+  const [, tick] = useState(0)
+  useEffect(() => {
+    if (!mesh) return
+    const t = setInterval(() => tick((n) => n + 1), 1000)
+    return () => clearInterval(t)
+  }, [mesh])
+  if (!mesh) return null
+  const now = Date.now() / 1000
+  const fresh = mesh.last_established_unix != null && now - mesh.last_established_unix < 8
+  const ago = mesh.last_established_unix != null ? Math.max(0, Math.round(now - mesh.last_established_unix)) : null
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: -6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.2, ease: "easeOut" }}
+      className="flex flex-wrap items-baseline gap-x-2 rounded-lg border border-aegis/40 bg-aegis/10 px-3 py-2 text-sm"
+    >
+      <motion.span
+        animate={fresh ? { opacity: [1, 0.35, 1] } : { opacity: 1 }}
+        transition={fresh ? { duration: 1.2, repeat: Infinity, ease: "easeInOut" } : {}}
+        className="font-medium text-aegis"
+      >
+        ◆
+      </motion.span>
+      <span className="font-medium">
+        mesh{mesh.active ? ` — ${mesh.active} active session${mesh.active === 1 ? "" : "s"}` : " sessions"}
+      </span>
+      <span className="min-w-0 text-muted-foreground">
+        {mesh.total ?? 0} total
+        {mesh.last_attested_pinprint ? ` · last attested ` : ""}
+        {mesh.last_attested_pinprint ? <span className="text-aegis">◆{mesh.last_attested_pinprint}</span> : null}
+        {ago != null ? ` · ${ago < 90 ? `${ago}s` : `${Math.round(ago / 60)}m`} ago` : ""}
+        {fresh ? " — post-quantum handshake, just now" : ""}
+      </span>
+    </motion.div>
+  )
+}

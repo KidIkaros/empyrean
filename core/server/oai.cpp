@@ -3811,7 +3811,11 @@ static json model_card(const ModelCard& c) {
     m["created"] = c.created;
     m["owned_by"] = "empyrean";
     if (c.max_model_len > 0) m["max_model_len"] = c.max_model_len;
-    if (!c.root.empty()) m["root"] = c.root;
+    /* The OpenAI model-card `root` is lineage metadata upstream — this engine historically
+     * stuffed the .rad filesystem path into it, which leaks the operator's home directory
+     * layout (username included) into every /v1/models reply. Nothing consumes it — the
+     * dashboard, the TUI, hermes and OMH were all audited — and the public-release posture
+     * is that machine-local paths never cross the API. The field is simply absent now. */
     if (!c.parent.empty()) m["parent"] = c.parent;
     if (!c.capabilities.empty()) {
         json caps = json::parse(c.capabilities, nullptr, false);
