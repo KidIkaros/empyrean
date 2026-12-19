@@ -247,6 +247,10 @@ export interface DecodeMeasurement {
   samples: number[]
   ttftMs: number[]
   model: string
+  /* the canonical container identity the server actually served — responses echo
+   * it even when the request named an alias, which is the only honest key for the
+   * board when the caller measured "default" */
+  servedModel: string
 }
 
 export async function measureDecodeSeries(input: {
@@ -270,29 +274,31 @@ export async function measureDecodeSeries(input: {
   })
   const samples: number[] = []
   const ttftMs: number[] = []
+  let servedModel = input.model
   for (let i = 0; i <= runs; i++) {
     try {
       const started = performance.now()
       const res = await fetch(`${input.endpoint}/v1/chat/completions`, { method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs) })
       if (!res.ok) return null
-      const parsed = await res.json() as { usage?: { completion_tokens?: number }; choices?: { message?: { content?: string } }[] }
+      const parsed = await res.json() as { model?: string; usage?: { completion_tokens?: number }; choices?: { message?: { content?: string } }[] }
+      if (parsed.model) servedModel = parsed.model.replace(/\.rad$/, "")
       const elapsed = (performance.now() - started) / 1000
       const tokens = parsed.usage?.completion_tokens ?? 0
       /* the completion_tokens counter is the only measurement truth that survives
        * reasoning models: their visible content can be empty while a full budget of
        * reasoning tokens was genuinely decoded. rejecting empty content misreads a
        * perfect measurement as a failure — proven live against production qwen38. */
-      if (tokens < maxTokens * 0.5) return samples.length >= 2 ? { samples, ttftMs, model: input.model } : null
+      if (tokens < maxTokens * 0.5) return samples.length >= 2 ? { samples, ttftMs, model: input.model, servedModel } : null
       if (i > 0) {
         samples.push(Math.round((tokens / elapsed) * 10) / 10)
         /* ttft stays unmeasured: non-streaming calls cannot observe it, and a
          * back-calculated estimate is circular arithmetic, not measurement. */
       }
     } catch {
-      return samples.length >= 2 ? { samples, ttftMs, model: input.model } : null
+      return samples.length >= 2 ? { samples, ttftMs, model: input.model, servedModel } : null
     }
   }
-  return samples.length >= 2 ? { samples, ttftMs, model: input.model } : null
+  return samples.length >= 2 ? { samples, ttftMs, model: input.model, servedModel } : null
 }
 
 /* ---- prompt dedupe: a key asked about stays asked about ---- */

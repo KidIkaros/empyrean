@@ -8,6 +8,21 @@ export type VallumMode = "tailnet-direct" | "vallum-offer" | "vallum-join" | "va
 export type TelemetryMode = "passive" | "normal" | "debug"
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+/* radiance-bench is workspace-level measurement data, not repo content: it sat
+ * beside the scattered checkouts and sits beside the monorepo now. walk up from
+ * the app root — depth is a layout detail the data should never care about. */
+function resolveBenchDir(): string {
+  let dir = resolve(APP_ROOT)
+  for (let i = 0; i < 5; i++) {
+    const candidate = join(dir, "radiance-bench")
+    if (existsSync(candidate)) return candidate
+    const parent = resolve(dir, "..")
+    if (parent === dir) break
+    dir = parent
+  }
+  return resolve(APP_ROOT, "..", "radiance-bench") // absent everywhere — legacy default, reads as empty
+}
+
 /* the engine is the tui's sibling in every supported layout: engine/ in the
  * consolidated empyrean monorepo, radiance/ in the legacy scattered checkouts.
  * prefer the monorepo name when both exist; neither existing is the same
@@ -139,8 +154,8 @@ export const PATHS = {
   deployDir: join(RADIANCE_ROOT, "deploy", "rx9060xt"),
   fleetYaml: join(RADIANCE_ROOT, "deploy", "rx9060xt", "fleet.yaml"),
   recipesDir: join(RADIANCE_ROOT, "data", "recipes"),
-  benchDir: resolve(APP_ROOT, "..", "radiance-bench"),
-  benchSummary: process.env.RADIANCE_BENCH_SUMMARY || resolve(APP_ROOT, "..", "radiance-bench", "omh-quality-summary.json"),
+  benchDir: resolveBenchDir(),
+  benchSummary: process.env.RADIANCE_BENCH_SUMMARY || join(resolveBenchDir(), "omh-quality-summary.json"),
   radianceLog: process.env.RADTUI_RADIANCE_LOG || "/tmp/rx9060xt-radiance.log",
   pidFile: process.env.RADTUI_PID_FILE || "/tmp/rx9060xt-radiance.pid",
   metaFile: process.env.RADTUI_META_FILE || "/tmp/rx9060xt-radiance.meta",

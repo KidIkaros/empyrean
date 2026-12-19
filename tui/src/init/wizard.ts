@@ -672,8 +672,9 @@ async function chapterCeremony(ctx: WizardRun): Promise<ChapterResult> {
 async function leaderboardMoment(ctx: WizardRun, fleetModel: string): Promise<void> {
   const { state, yes } = ctx
   const endpoint = "http://127.0.0.1:8098"
-  const model = fleetModel.replace(/\.rad$/, "")
-  if (!model) return
+  /* yes-mode never picks a model — measure the fleet default and let the response
+   * name what actually served. the board keys on canonical identity, never alias. */
+  const model = fleetModel.replace(/\.rad$/, "") || "default"
   const spin = spinner({ message: "measuring what your gpu actually does — fixed prompt, greedy, four runs" })
   const measured = await measureDecodeSeries({ endpoint, model })
   if (!measured) {
@@ -686,9 +687,10 @@ async function leaderboardMoment(ctx: WizardRun, fleetModel: string): Promise<vo
     console.log(stone("  gpu arch unknown (no rocminfo) — the board comparison cannot key this machine"))
     return
   }
+  const canonical = measured.servedModel
   const reports = await fetchBoard()
   const board = bestPerKey(reports)
-  const verdict = surpassCheck(board, { arch, model, decodeMedian: medianOf(measured.samples) })
+  const verdict = surpassCheck(board, { arch, model: canonical, decodeMedian: medianOf(measured.samples) })
   if (verdict.kind === "surpass") {
     console.log()
     console.log(`  ${ember(glyphs.active)} ${bold("this beats the community best")} — ${verdict.measured.toFixed(1)} vs ${verdict.standing.toFixed(1)} tok/s on ${arch} (+${verdict.deltaPct.toFixed(0)}%)`)
@@ -719,11 +721,11 @@ async function leaderboardMoment(ctx: WizardRun, fleetModel: string): Promise<vo
   }
   /* the serving truth, not a guess: the fleet entry the wizard's own tuning wrote.
    * the kv dtype is part of what a config MEANS — a wrong one corrupts the board. */
-  const serving = parseFleetYamlModels(PATHS.fleetYaml).find((e) => (e.id ?? "").replace(/\.rad$/, "") === model || basename(e.radPath ?? "") === `${model}.rad`)
+  const serving = parseFleetYamlModels(PATHS.fleetYaml).find((e) => (e.id ?? "").replace(/\.rad$/, "") === canonical || basename(e.radPath ?? "") === `${canonical}.rad`)
   const handle = resolveHandle()
   const { report, privacyProblems } = buildSubmission({
     arch,
-    model,
+    model: canonical,
     gpuModel: state.facts.gpuModel ?? "AMD GPU",
     vramTotalGiB: state.facts.vramGiB ?? undefined,
     ctx: serving?.ctx ?? 65536,
