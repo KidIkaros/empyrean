@@ -563,3 +563,21 @@ file can go stale with the real fleet still running — `stop` then reports stal
 and does nothing, and `start` refuses on VRAM. Verify with pgrep -fa bin/empyrean
 and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
 30-60s (prefix-cache persistence flushes on exit).
+
+## Priority IS eviction rank — production incident 2026-12-19 (do not re-derive)
+
+- fleet.cpp room-planning admits eviction of resident `r` only when
+  `r.priority <= incoming.priority` — priority is not a hint, it is the pecking
+  order. Equal priority evicts each other (mutual thrash possible).
+- THE INCIDENT: qwen38 at priority 10 + years of stale harness sessions bound to
+  it = every stray background message lawfully evicted the operator's actively
+  chosen model. disciplined was evicted 4 lines after a 71.7s cold load; in the
+  thrash boot ZERO requests ever completed (clients time out during cold loads).
+  On a 32 GB box the two flagships are mutually exclusive (host-pin floor), so
+  eviction is terminal, not momentary — the evicted model cannot even reload.
+- The fix is configuration, not code: the crown model carries priority 10, the
+  second flagship 5. Post-fix verification: stale qwen38 demand against resident
+  disciplined fails honestly in milliseconds. When the crown changes hands the
+  priorities must be re-crowned in the same edit — it is part of the ceremony.
+- warm-up is a START-only self-loader that ignores what anyone actually wants —
+  operator posture is `warm-up: false`; nothing may load unasked.
