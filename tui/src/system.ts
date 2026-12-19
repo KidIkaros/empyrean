@@ -1212,6 +1212,15 @@ export function canonicalFleetShortId(entry: FleetYamlEntry): string {
   return meaningful[0] ?? entry.aliases[0] ?? entry.id
 }
 
+/** The naming law for a fleet model: the operator-authored display_name from fleet.yaml
+ * metadata, else the canonical entry id — NEVER a title invented from the container
+ * filename. A fleet model's name is curated truth or its control-plane identity; anything
+ * in between is a third name for the same model, which is the confusion the law exists to
+ * end. (Non-fleet scan artifacts carry no curated name — only they may be humanized.) */
+export function fleetDisplayName(entry: FleetYamlEntry): string {
+  return entry.displayName || entry.id
+}
+
 /** Noise tokens in container filenames that say nothing about the model's identity. */
 const FILENAME_NOISE_TOKENS = new Set([
   "iq3r", "iq4r", "iq6r", "iq8r", "i4r", "i6r", "i8", "s", "v2", "v3", "v4", "v5",
@@ -1539,7 +1548,7 @@ export function discoverPresets(): PresetItem[] {
     const id = claimId(
       fleetMatch ? canonicalFleetShortId(fleetMatch) : base.replace(/-highctx$/, ""),
     )
-    const friendlyName = fleetMatch?.displayName || humanizeModelTitle(base)
+    const friendlyName = fleetMatch ? fleetDisplayName(fleetMatch) : humanizeModelTitle(base)
     const ctx = fleetMatch?.ctx ?? input.yamlCtx ?? 65536
     const kv = fleetMatch?.kv ?? input.yamlKv ?? "i8"
     /* the fleet parser defaults placement to "auto" when the key is absent, so an

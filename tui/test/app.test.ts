@@ -34,6 +34,7 @@ import {
   discoverPresets,
   discoverRecipes,
   filterMatchingRecipes,
+  fleetDisplayName,
   generateSystemdUnit,
   getLocalProbeHost,
   humanizeModelTitle,
@@ -145,6 +146,26 @@ test("discoverPresets parses placement accurately and filterMatchingRecipes narr
   )
   assert.ok(filtered.length <= 10, `expected concise recipe list, got ${filtered.length}`)
   assert.equal(filtered[0]?.name, "gemma4-e4b-bf16-w4a8.recipe")
+})
+
+test("the naming law: fleet models render display_name or canonical id, never an invented title", () => {
+  /* The confusion this pins: one model used to appear as a humanized filename invention in
+   * the TUI, its canonical id in the dashboard, and its canonical id in hermes configs.
+   * The law for fleet models — operator-authored metadata display_name, else the canonical
+   * entry id. Nothing else may appear. */
+  const entries = parseFleetYamlModels(PATHS.fleetYaml)
+  for (const p of discoverPresets().filter((x) => x.inFleet)) {
+    const entry = entries.find((e) => e.id === p.fleetId)
+    assert.ok(entry, `fleet preset ${p.id} must resolve to a fleet.yaml entry`)
+    assert.equal(
+      p.friendlyName,
+      entry.displayName || entry.id,
+      `${p.id}: friendlyName must be the curated display_name or the canonical id, got ${p.friendlyName}`,
+    )
+  }
+  /* the fallback leg, pinned directly: a fleet entry without display_name IS its canonical id */
+  assert.equal(fleetDisplayName({ displayName: "", id: "inkling-2-mini-iq4r-v4" } as never), "inkling-2-mini-iq4r-v4")
+  assert.equal(fleetDisplayName({ displayName: "Qwen 3.8 27B (DFlash2)", id: "q" } as never), "Qwen 3.8 27B (DFlash2)")
 })
 
 test("buildConvertArgs and buildVallumBridgeCommand use clean non-placeholder prompts", () => {

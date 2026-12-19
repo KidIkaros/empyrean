@@ -419,6 +419,10 @@ export function renderModelsView(
         props: {
           items: preset
             ? [
+                /* the naming law's anchor row: whatever the display name up in the title,
+                 * the control-plane identity of this model is always visible beside it —
+                 * the same string hermes configs and `empyrean fleet choose` name */
+                { key: preset.inFleet ? "Fleet ID" : "Container", value: preset.modelId },
                 { key: "GPU Fit", value: preset.vramNote },
                 ...(describeStorageCopies(preset)
                   ? [{ key: "Storage Copies", value: describeStorageCopies(preset)! }]
