@@ -585,6 +585,45 @@ struct FleetReloadTestAccess {
     }
 };
 
+struct FleetStatusMetadataTestAccess {
+    /* The operator projection (/admin/fleet, built by Fleet::status) must carry the entry's
+     * operator-authored metadata the way /v1/models cards already do: the dashboard is a pure
+     * projection of this endpoint, and the naming law (display name primary, canonical id
+     * beside it) cannot render from facts the endpoint withholds. */
+    static void status_carries_the_operators_metadata() {
+        FleetConfig cfg;
+        REQUIRE_EQ(parse("server: {host: 127.0.0.1, port: 0}\nmodels:\n"
+                         "  q: {model: /m/q.rad, metadata: {display_name: Qwen 27B, role: primary}}\n"
+                         "  plain: {model: /m/plain.rad}\n",
+                         "status-metadata.yaml", &cfg),
+                   RAD_OK);
+        cfg.keyring_path = radtest::unique_keyring_path();
+        Fleet fleet(cfg);
+        for (const auto& e : cfg.models)
+            fleet.front_.add(e.name, e.aliases, cfg.load_timeout_ms, false, {}, false,
+                             e.cfg.max_ctx, false, {}, {}, e.metadata);
+        const json st = fleet.status(false);
+        REQUIRE(st.contains("models"));
+        const json& models = st["models"];
+        REQUIRE_EQ(models.size(), size_t(2));
+        const auto by_id = [&](const char* id) -> const json* {
+            for (const json& m : models)
+                if (m.value("id", "") == id) return &m;
+            return nullptr;
+        };
+        const json* q = by_id("q");
+        REQUIRE(q != nullptr);
+        REQUIRE(q->contains("metadata"));
+        CHECK_EQ((*q)["metadata"]["display_name"].get<std::string>(), "Qwen 27B");
+        CHECK_EQ((*q)["metadata"]["role"].get<std::string>(), "primary");
+        /* No metadata configured, no key — a consumer must never have to distinguish
+         * empty-object noise from absence. */
+        const json* plain = by_id("plain");
+        REQUIRE(plain != nullptr);
+        CHECK(!plain->contains("metadata"));
+    }
+};
+
 struct FleetSwapHoldTestAccess {
     struct Fixture {
         std::unique_ptr<Fleet> fleet;
@@ -1215,6 +1254,9 @@ TEST(refused_unload_preserves_fleet_ownership_and_reload_configuration) {
 }
 TEST(reload_restates_metadata) {
     rad::fleet::FleetReloadTestAccess::reload_restates_metadata();
+}
+TEST(status_carries_the_operators_metadata) {
+    rad::fleet::FleetStatusMetadataTestAccess::status_carries_the_operators_metadata();
 }
 TEST(later_host_wait_gives_way_to_earlier) {
     rad::fleet::FleetWaitOrderTestAccess::later_host_wait_gives_way();

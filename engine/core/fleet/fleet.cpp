@@ -407,6 +407,7 @@ private:
     friend struct FleetLoadRetryTestAccess;
     friend struct FleetMemoryTestAccess;
     friend struct FleetReloadTestAccess;
+    friend struct FleetStatusMetadataTestAccess;
     friend struct FleetSwapHoldTestAccess;
     friend struct FleetWaitOrderTestAccess;
     friend struct FleetKeysTestAccess;
@@ -4114,6 +4115,13 @@ json Fleet::placement(const std::string& name) {
     const ModelEntry& e = m->entry;
     j["file"] = std::filesystem::path(e.cfg.model).filename().string();
     if (!e.aliases.empty()) j["aliases"] = e.aliases;
+    /* The operator's own notes, exactly as /v1/models cards carry them: the dashboard is a pure
+     * projection of this endpoint, and the naming law (display name primary, canonical id beside
+     * it) cannot render from facts the endpoint withholds. Absent entirely when the entry
+     * configures none — an empty object would make consumers distinguish noise from nothing. */
+    if (!e.metadata.empty())
+        if (json md = json::parse(e.metadata, nullptr, false); md.is_object() && !md.empty())
+            j["metadata"] = std::move(md);
     if (const int op = m->op.load(); op > 0 && op <= kYield) j["doing"] = kOps[op];
     if (m->waiting.load()) j["waiting_for"] = "accelerator";
     else if (m->waiting_host.load()) j["waiting_for"] = "host memory";
