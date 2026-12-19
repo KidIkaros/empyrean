@@ -38,6 +38,9 @@ export interface FleetModel {
   load_progress?: { phase?: string; read_bytes?: number; total_bytes?: number }
   park?: { ram?: string; restore?: string; vram?: string }
   capabilities?: Record<string, unknown>
+  /** Operator-authored notes from fleet.yaml's metadata: key — display_name is the one the
+   * naming law renders. Absent entirely when the entry configures none. */
+  metadata?: { display_name?: unknown } & Record<string, unknown>
   parent?: string; adapter?: boolean
 }
 export interface FleetCard {

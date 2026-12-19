@@ -2,12 +2,13 @@
 import { useEffect, useMemo, useState } from "react"
 import { motion } from "motion/react"
 import { Chart, Legend, type Line } from "@/components/chart"
-import { Empty, Kpi, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_CODE, stateOf, type Part } from "@/components/bits"
+import { Empty, Kpi, ModelName, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_CODE, stateOf, type Part } from "@/components/bits"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { ModelActions } from "@/components/model-actions"
 import type { Fleet, FleetModel } from "@/lib/api"
 import { activeSessionLabel, formatAgo, meshFreshness } from "@/lib/mesh"
+import { displayNameOf, hasOwnName } from "@/lib/names"
 import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
 import { loadElapsed } from "@/lib/notices"
 import { fleet as fleetScope, useScope, type Series } from "@/lib/store"
@@ -69,14 +70,14 @@ export function Overview() {
       {meshBanner}
       {failed.map((m) => (
         <a key={m.id} href={hrefOf(m.id)} className="flex flex-wrap items-baseline gap-x-2 rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-sm">
-          <span className="font-medium">{m.id} did not start</span>
+          <span className="font-medium"><ModelName model={m} /> did not start</span>
           <span className="min-w-0 text-muted-foreground">{m.error ?? "no reason was given"}</span>
         </a>
       ))}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <Kpi label="VRAM in use" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models resident · ${fBytes(vram)} total`} />
         <Kpi label="Active requests" value={fNum(flight)} detail={waiting ? `${waiting} waiting` : "being served now"} />
-        <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
+        <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => displayNameOf(m)).join(", ") : "none"} />
         <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
         <Kpi label="Restores" hint="Times a model came back from its parked memory copy instead of cold-loading from disk" value={fNum(returns)} detail={returns > 0 ? "memory copies, not cold disk loads" : cold.length ? `none yet · ${cold.length} models cold` : "memory copies, not cold disk loads"} />
         <Kpi label="Power draw" value={power > 0 ? fNum(power) : "–"} unit={power > 0 ? "W" : undefined} detail={`across ${f.cards.length} accelerator${f.cards.length === 1 ? "" : "s"}`} />
@@ -114,9 +115,13 @@ export function Overview() {
                 <TableCell className="pl-4">
                   <a href={hrefOf(m.id)} className="flex items-center gap-2 font-medium" onClick={(e) => e.stopPropagation()}>
                     <i className="size-2 rounded-full" style={{ background: hueOf.get(m.id) }} />
-                    {m.id}
+                    {displayNameOf(m)}
                   </a>
-                  <div className="mt-0.5 max-w-72 truncate pl-4 text-xs text-muted-foreground">{m.error ?? m.file}</div>
+                  {/* the naming law's second line: the canonical id whenever a display name took
+                      the primary line, then what the row always said — its error or its file */}
+                  <div className="mt-0.5 max-w-72 truncate pl-4 text-xs text-muted-foreground">
+                    {[hasOwnName(m) ? m.id : null, m.error ?? m.file].filter(Boolean).join(" · ")}
+                  </div>
                 </TableCell>
                 <TableCell><StateBadge state={m.state} doing={m.doing} progress={m.load_progress} elapsed={m.state === "loading" ? loadElapsed(m.id) : null} /></TableCell>
                 {hasGroups && (
@@ -165,7 +170,7 @@ export function Overview() {
 
 function CardPanel({ fleet: f, card, hueOf, data, version, range, className }: { fleet: Fleet; card: number; hueOf: Map<string, string>; data: Series; version: number; range: number; className?: string }) {
   const c = f.cards.find((x) => x.card === card)!
-  const parts: Part[] = f.models.map((m) => ({ key: m.id, label: m.id, value: onCard(m, card), color: hueOf.get(m.id)!, text: fBytes(onCard(m, card)) }))
+  const parts: Part[] = f.models.map((m) => ({ key: m.id, label: displayNameOf(m), value: onCard(m, card), color: hueOf.get(m.id)!, text: fBytes(onCard(m, card)) }))
   const used = (c.vram_bytes ?? 0) - (c.free_bytes ?? 0)
   const named = parts.reduce((a, p) => a + p.value, 0)
   // What no model's ledger names: the open hardware queues, by the server's count, and the
@@ -174,7 +179,7 @@ function CardPanel({ fleet: f, card, hueOf, data, version, range, className }: {
   const rest = used - named - queues
   if (queues > 0) parts.push({ key: "~queues", label: `Queues (${c.queues ?? 0} open)`, value: queues, color: "var(--idle)", text: fBytes(queues) })
   if (rest > 64 << 20) parts.push({ key: "~other", label: "Model buffers and driver", value: rest, color: "var(--muted-foreground)", text: fBytes(rest) })
-  const lines: Line[] = f.models.map((m, i) => ({ key: `c${card}:${m.id}`, label: m.id, color: i + 1 }))
+  const lines: Line[] = f.models.map((m, i) => ({ key: `c${card}:${m.id}`, label: displayNameOf(m), color: i + 1 }))
   return (
     <Panel title={<span className="flex min-w-0 items-baseline gap-2"><span className="whitespace-nowrap">Accelerator {card}</span><span className="truncate text-xs font-normal text-muted-foreground">{c.name}</span></span>}
       action={<span className="num text-xs text-muted-foreground">{fBytes(c.free_bytes)} free of {fBytes(c.vram_bytes)}</span>} className={className}>
@@ -237,7 +242,7 @@ function StateStrip({ models, data, version, range }: { models: FleetModel[]; da
         if (last && last.s === s && a - last.b < 2.5) last.b = b
         else runs.push({ a, b, s })
       }
-      return { id: m.id, runs }
+      return { id: m.id, name: displayNameOf(m), runs }
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [models.map((m) => m.id).join("|"), data, version, range])
@@ -249,7 +254,7 @@ function StateStrip({ models, data, version, range }: { models: FleetModel[]; da
       <div className="grid grid-cols-[minmax(6rem,10rem)_1fr] items-center gap-x-3 gap-y-1.5">
         {rows.map((r) => (
           <div key={r.id} className="contents">
-            <a href={hrefOf(r.id)} className="truncate text-sm">{r.id}</a>
+            <a href={hrefOf(r.id)} className="truncate text-sm" title={r.id}>{r.name}</a>
             <div className="relative h-5 overflow-hidden rounded bg-muted/50">
               {r.runs.map((x, i) => (
                 <Tooltip key={i}>

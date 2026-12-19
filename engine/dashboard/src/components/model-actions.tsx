@@ -20,6 +20,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { actionLog, pendingActionFor, runFleetAction, useActionVersion, type FleetAction } from "@/lib/actions"
 import type { FleetModel } from "@/lib/api"
 import { fBytes, fDur } from "@/lib/format"
+import { displayNameOf, hasOwnName } from "@/lib/names"
 
 /** What the buttons of one model are right now, and the confirmation the destructive ones pass
  * through. Rendered compactly; onClick propagation stops here so a row click still navigates. */
@@ -79,12 +80,13 @@ export function ModelActions({ model }: { model: FleetModel }) {
       <Dialog open={confirming !== null} onOpenChange={(open) => { if (!open) setConfirming(null) }}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{confirming === "park" ? `Park ${model.id}?` : `Unload ${model.id}?`}</DialogTitle>
+            <DialogTitle>{confirming === "park" ? `Park ${displayNameOf(model)}?` : `Unload ${displayNameOf(model)}?`}</DialogTitle>
             <DialogDescription>
               {confirming === "park" ? "Parking ends this model's service while keeping it warm." : "Unloading fully stops this model."}
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-2 text-sm text-muted-foreground">
+            {hasOwnName(model) && <span className="num text-xs">{model.id}</span>}
             {confirming === "park" ? (
               <span>
                 Parking moves the model's memory to host RAM and frees its VRAM, keeping its state warm for a fast restore.

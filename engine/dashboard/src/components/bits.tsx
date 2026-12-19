@@ -3,6 +3,7 @@ import type { ReactNode } from "react"
 import { Card, CardContent, CardHeader, CardTitle, CardAction, CardDescription } from "@/components/ui/card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
+import { displayNameOf, type NamedModel } from "../lib/names"
 import { loadingFraction, loadingText, type LoadProgressLike } from "../lib/progress"
 
 export function Kpi({ label, value, unit, detail, hint, className }: { label: string; value: ReactNode; unit?: string; detail?: ReactNode; hint?: string; className?: string }) {
@@ -125,4 +126,19 @@ export function Bars({ values, max, color = "var(--series-1)", height = 120, tip
 
 export function Empty({ children, className }: { children: ReactNode; className?: string }) {
   return <div className={cn("grid min-h-28 place-items-center rounded-lg border border-dashed px-4 py-8 text-center text-sm text-muted-foreground", className)}>{children}</div>
+}
+
+/* The naming law as a component: display name primary, the canonical id beside it in muted
+ * mono. Every surface that names one model renders this, so the arrangement can never drift
+ * between pages. When no operator-authored display name exists the id stands alone — repeating
+ * it would say nothing twice. */
+export function ModelName({ model, className }: { model: NamedModel; className?: string }) {
+  const d = displayNameOf(model)
+  if (d === model.id) return <span className={cn("min-w-0 truncate", className)}>{model.id}</span>
+  return (
+    <span className={cn("inline-flex min-w-0 items-baseline gap-2", className)}>
+      <span className="min-w-0 truncate">{d}</span>
+      <span className="num min-w-0 truncate text-xs font-normal text-muted-foreground">{model.id}</span>
+    </span>
+  )
 }

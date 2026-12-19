@@ -4,6 +4,7 @@ import { ModelActions } from "@/components/model-actions"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { FleetModel } from "@/lib/api"
 import { fBytes, fDur } from "@/lib/format"
+import { displayNameOf, hasOwnName } from "@/lib/names"
 import { loadElapsed } from "@/lib/notices"
 import { modelScope, useScope } from "@/lib/store"
 import { hrefOf, type Tab } from "@/lib/ui"
@@ -63,7 +64,8 @@ export function ModelPage({ id, tab, model, readonly = false }: { id: string; ta
     <div className="flex flex-col gap-4 p-4 md:p-6">
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          <h1 className="text-xl font-semibold tracking-tight">{id}</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{model ? displayNameOf(model) : id}</h1>
+          {model && hasOwnName(model) && <span className="num text-sm text-muted-foreground">{model.id}</span>}
           <StateBadge state={model?.state} doing={model?.doing} progress={model?.load_progress} elapsed={model?.state === "loading" ? loadElapsed(model.id) : null} />
           {model && !readonly && <ModelActions model={model} />}
           <span className="text-sm text-muted-foreground">
