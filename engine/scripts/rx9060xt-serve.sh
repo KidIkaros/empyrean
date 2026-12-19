@@ -204,15 +204,25 @@ cmd_stop() {
     kill -9 "$pid" 2>/dev/null || true
   else
     kill -TERM "$pid" 2>/dev/null || true
-    for _ in $(seq 1 90); do
+    for _ in $(seq 1 200); do
       if ! is_alive "$pid"; then
         break
       fi
       sleep 0.5
     done
     if is_alive "$pid"; then
-      echo "Process $pid did not exit after 45s; sending SIGKILL..."
+      echo "Process $pid did not exit after 100s; sending SIGKILL..."
       kill -9 "$pid" 2>/dev/null || true
+      for _ in $(seq 1 60); do
+        if ! is_alive "$pid"; then
+          break
+        fi
+        sleep 0.5
+      done
+      if is_alive "$pid"; then
+        echo "Process $pid is still in kernel wait 30s after SIGKILL; leaving the pid files so status does not lie." >&2
+        exit 1
+      fi
     fi
   fi
   rm -f "$PID_FILE" "$META_FILE"
@@ -371,6 +381,19 @@ cmd_check() {
 }
 
 cmd_start() {
+  # Concurrent starts share one pid/meta pair; without serialization, a losing generation's
+  # error path can delete the winner's ownership files while its engine lives on unsupervised
+  # (the 2026-12-19 systemd/TUI race). Hold one start lock for the whole bring-up. FD 200 is
+  # explicitly closed in the long-lived engine child below so the lock dies with this script,
+  # not with the server generation it launches.
+  local lock_file="${PID_FILE}.start.lock"
+  exec 200>"$lock_file"
+  if ! flock -n 200; then
+    echo "Error: another empyrean start is still in flight; refusing to race it." >&2
+    echo "       Wait for it to finish, or inspect '$0 status' and '$0 logs' first." >&2
+    exit 1
+  fi
+
   if [[ $# -lt 1 ]]; then
     echo "Error: specify a preset (fleet|gemma4|qwen38|qwen4|qwen4-df2), YAML file, or .rad path." >&2
     exit 1
@@ -482,7 +505,7 @@ cmd_start() {
   # 1) A zombie/untracked radiance holding VRAM is the classic cause of
   #    "start OOMs even though nothing is running".
   local stray_pids
-  stray_pids="$(pgrep -f 'radiance .*--config' 2>/dev/null || true)"
+  stray_pids="$(pgrep -f '(radiance|empyrean) .*--config' 2>/dev/null || true)"
   if [[ -n "$stray_pids" ]]; then
     echo "WARNING: untracked empyrean process(es) already running: $(echo $stray_pids | tr '\n' ' ')" >&2
     echo "         They hold GPU memory the new server will not get. Stop them first:" >&2
@@ -557,10 +580,10 @@ cmd_start() {
   if [[ -n "$api_key" ]]; then
     api_key_set=1
     echo "Starting radiance ($target) on ${display_desc} (api-key-env: RADIANCE_API_KEY)..."
-    RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
+    RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null 200>&- >"$LOG_FILE" 2>&1 &
   else
     echo "Starting empyrean ($target) on ${display_desc}..."
-    env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null >"$LOG_FILE" 2>&1 &
+    env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null 200>&- >"$LOG_FILE" 2>&1 &
   fi
   local pid=$!
   echo "$pid" >"$PID_FILE"
@@ -585,7 +608,12 @@ cmd_start() {
     if ! kill -0 "$pid" 2>/dev/null; then
       echo "Error: empyrean exited unexpectedly. Last log lines:" >&2
       tail -n 30 "$LOG_FILE" >&2 || true
-      rm -f "$PID_FILE" "$META_FILE"
+      # Ownership files are generation-scoped: only remove them while they still name THIS
+      # pid. A concurrent winner (or an operator recovery) must never lose its pid/meta to
+      # this generation's failure path.
+      if [[ "$(read_pid)" == "$pid" ]]; then
+        rm -f "$PID_FILE" "$META_FILE"
+      fi
       exit 1
     fi
     if curl -fsS --max-time 2 "${auth_args[@]}" "http://${probe_host}:${port}/v1/models" 2>/dev/null | grep -q '"id"'; then
