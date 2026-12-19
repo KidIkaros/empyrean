@@ -152,7 +152,7 @@ export const PATHS = {
   radAutotuneBin: process.env.RADTUI_AUTOTUNE_BIN || join(RADIANCE_ROOT, "build", "bin", "rad-autotune"),
   radianceHome: process.env.RADIANCE_HOME || join(RADIANCE_ROOT, "build", "radiance_home"),
   deployDir: join(RADIANCE_ROOT, "deploy", "rx9060xt"),
-  fleetYaml: join(RADIANCE_ROOT, "deploy", "rx9060xt", "fleet.yaml"),
+  fleetYaml: process.env.RADTUI_FLEET_YAML || join(RADIANCE_ROOT, "deploy", "rx9060xt", "fleet.yaml"),
   recipesDir: join(RADIANCE_ROOT, "data", "recipes"),
   benchDir: resolveBenchDir(),
   benchSummary: process.env.RADIANCE_BENCH_SUMMARY || join(resolveBenchDir(), "omh-quality-summary.json"),

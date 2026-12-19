@@ -800,9 +800,11 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   assert.ok(fleetYaml.length >= 4)
   assert.ok(fleetYaml.some((e) => e.id === "qwen3.8-27b-iq3r-s-v4"))
   /* operator posture 2026-12-20: aliases are deprecated system-wide — you run what you
-   * choose, and every model's only name is its canonical one. This test reads the real
-   * production fleet.yaml, so it is the standing guard of that deprecation. */
-  assert.equal(fleetYaml.filter((e) => e.aliases.length > 0).length, 0, "aliases are deprecated: fleet.yaml must carry none")
+   * choose, and every model's only name is its canonical one. This assertion reads the
+   * PRODUCTION fleet.yaml explicitly (never the fixture): it is the standing guard of
+   * that deprecation, and it is deliberately an integration test. */
+  const productionYaml = parseFleetYamlModels(join(PATHS.radianceRoot, "deploy", "rx9060xt", "fleet.yaml"))
+  assert.equal(productionYaml.filter((e) => e.aliases.length > 0).length, 0, "aliases are deprecated: production fleet.yaml must carry none")
 
   const ctx = createAppContext()
   ctx.telemetry.serverRunning = true

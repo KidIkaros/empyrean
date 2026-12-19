@@ -1,0 +1,53 @@
+# Test fixture — canonical-era fleet shape for hermetic discovery/logic tests.
+# Mirrors the production fleet's structure (canonical ids, display_name metadata,
+# real library paths) WITHOUT aliases, which are deprecated system-wide. The paths
+# are the real library: file-existence and copy facts stay honestly integration-grade,
+# but registry content (ids, priorities, metadata) is deterministic here — a production
+# fleet.yaml edit must never break the unit suite again (the 2026-12-20 isolation gap).
+# The deprecation invariant test is the ONE exception: it reads production explicitly.
+fleet:
+  ttl: 20m
+
+models:
+  qwen3.8-27b-iq3r-s-v4:
+    model: /home/mo/.local/share/empyrean/fast/qwen3.8-27b-iq3r-s-v4.rad
+    priority: 5
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i4r
+    vision-tower-placement: ram
+    checkpoint-slots: 16
+    metadata:
+      display_name: Qwen 3.8 27B (DFlash2)
+      role: coding
+
+  gemma4-e4b-w4a8:
+    model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-w4a8.rad
+    priority: 5
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i8
+    metadata:
+      display_name: Gemma 4 E4B (Fast + Vision)
+      role: fast
+
+  gemma4-e4b-uncensored-w4a8:
+    model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-uncensored-w4a8.rad
+    priority: 5
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i8
+    metadata:
+      display_name: Gemma 4 E4B Uncensored
+      role: fast
+
+  qwen4-35b-a3b-disciplined-i4r:
+    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-disciplined-i4r.rad
+    priority: 10
+    pin: true
+    max-model-len: 131072
+    max-num-seqs: 1
+    kv-cache-dtype: i8
+    metadata:
+      display_name: Qwen 4 35B A3B (Disciplined)
+      role: primary
