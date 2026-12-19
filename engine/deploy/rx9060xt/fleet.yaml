@@ -20,7 +20,7 @@ scheduler:
   drain-timeout: 30s
   swap-hold: 60s
   max-in-flight: 16
-  warm-up: true
+  warm-up: false   # operator posture 2026-12-19: nothing loads unasked — inference cold-loads on demand; warm-up used to fill VRAM with qwen38 at every server start
 
 defaults:
   preload: false
@@ -61,7 +61,7 @@ models:
     prefix-cache-mib: 3226
     prefix-cache-save: ${RADIANCE_STATE_DIR}/qwen38-prefix.cache
     aliases: ["default", "coding", "qwen38"]
-    priority: 10
+    priority: 5   # demoted 2026-12-19: second flagship — must never evict the crown (priority is eviction rank: only <= incoming can be evicted)
 
   minicpm5-2b-uncensored-iq8r:
     model: /home/mo/.local/share/empyrean/fast/minicpm5-2b-uncensored-iq8r.rad
@@ -206,7 +206,7 @@ models:
   qwen4-35b-a3b-disciplined-i4r:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-disciplined-i4r.rad
     aliases: ["qwen4-disciplined"]
-    priority: 5
+    priority: 10   # the crown 2026-12-19: eviction-rank king — stale background traffic cannot evict what the operator actually uses
     max-model-len: 65536
     max-num-seqs: 1
     kv-cache-dtype: i8
