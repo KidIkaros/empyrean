@@ -3,7 +3,7 @@
  * against tmpdir fixtures; nothing here may touch a real server or real config. */
 
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -118,4 +118,16 @@ test("state file is written 0600 — it records what the machine runs", () => {
   saveState({ version: 1, completed: {}, facts: {} }, path)
   const mode = statSync(path).mode & 0o777
   assert.equal(mode, 0o600)
+})
+
+test("scanForModels follows huggingface snapshot symlinks — the blob-layout truth", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wizard-hf-"))
+  const blobDir = join(dir, "models--org--thing", "blobs")
+  const snapDir = join(dir, "models--org--thing", "snapshots", "abc123")
+  mkdirSync(blobDir, { recursive: true })
+  mkdirSync(snapDir, { recursive: true })
+  writeFileSync(join(blobDir, "deadbeef"), Buffer.alloc(200 * 1024 * 1024, 1))
+  symlinkSync(join(blobDir, "deadbeef"), join(snapDir, "thing-7b.gguf"))
+  const found = scanForModels([dir], undefined, 4)
+  assert.ok(found.some((m) => m.form === "gguf" && m.path.endsWith("thing-7b.gguf")), "symlinked snapshot names surface as models")
 })

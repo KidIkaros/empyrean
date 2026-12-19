@@ -191,16 +191,30 @@ function walkModels(dir: string, depth: number, maxDepth: number, out: Discovere
   for (const ent of entries) {
     if (ent.name.startsWith(".")) continue
     const full = join(dir, ent.name)
-    if (ent.isDirectory()) {
+    /* huggingface caches store weights as hash-named blobs and expose them through
+     * snapshot SYMLINKS — a Dirent test reads the link itself and rejects exactly the
+     * entries that matter. statSync follows, so resolve every entry once and branch
+     * on what it resolves to. */
+    let resolved: ReturnType<typeof statSync> | null = null
+    try {
+      resolved = statSync(full)
+    } catch {
+      continue
+    }
+    if (resolved.isDirectory()) {
       // a directory holding safetensors IS a checkpoint
       walkModels(full, depth + 1, maxDepth, out)
-    } else if (ent.isFile()) {
+    } else if (resolved.isFile()) {
       const low = ent.name.toLowerCase()
       try {
         const size = statSync(full).size
         if (low.endsWith(".rad")) {
           out.push({ path: full, form: "rad", sizeBytes: size, sizeHintB: sizeHintFromName(ent.name), convertible: false })
         } else if (low.endsWith(".gguf") && size > 100 * 1024 * 1024) {
+          /* conversion-truth (measured 2026-12-18): architecture plugins mostly claim only
+           * UNQUANTISED input — an already-quantised gguf converts only where the arch
+           * ships an ftype-specific plugin, which is the exception. the wizard surfaces
+           * these as maybe-convertible and lets the converter itself give the verdict. */
           out.push({ path: full, form: "gguf", sizeBytes: size, sizeHintB: sizeHintFromName(ent.name), convertible: true })
         } else if (low.endsWith(".safetensors") && size > 100 * 1024 * 1024) {
           // part of a sharded checkpoint — record the directory once, not every shard
@@ -214,12 +228,26 @@ function walkModels(dir: string, depth: number, maxDepth: number, out: Discovere
   }
 }
 
+/* removable-media libraries are a real pattern in this community — multi-terabyte model
+ * collections live on usb drives under /mnt and /media. they get one shallow level of
+ * scanning: deep walks on spinning rust are a bad welcome gift, and well-kept libraries
+ * are shallow anyway. */
+const MEDIA_ROOTS = ["/mnt", "/media"]
+
 export function scanForModels(extraRoots: string[] = [], home = homedir(), maxDepth = 4): DiscoveredModel[] {
   const roots = [...DEFAULT_MODEL_ROOTS, ...extraRoots].map((r) => r.replace(/^~/, home))
   const out: DiscoveredModel[] = []
   for (const root of roots) {
     if (!existsSync(root)) continue
     walkModels(root, 0, maxDepth, out)
+  }
+  for (const media of MEDIA_ROOTS) {
+    if (!existsSync(media)) continue
+    try {
+      for (const mount of readdirSync(media)) {
+        walkModels(join(media, mount), 0, 2, out) // shallow only — see MEDIA_ROOTS
+      }
+    } catch { /* unreadable mount table — nothing lost */ }
   }
   // dedupe by path
   const seen = new Set<string>()

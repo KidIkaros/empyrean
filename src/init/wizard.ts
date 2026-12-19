@@ -205,6 +205,10 @@ async function chapterModels(state: WizardState, yes = false): Promise<ChapterRe
     for (const m of convertible.slice(0, 8)) {
       console.log(`    ${ember(glyphs.connecting)} ${m.path.split("/").pop()?.slice(0, 44)} ${stone(`· ${m.form} · ${gib(m.sizeBytes)} GiB`)}`)
     }
+    if (convertible.some((m) => m.form === "gguf")) {
+      console.log(stone("  gguf truth: most convert only where the architecture ships an ftype plugin —"))
+      console.log(stone("  safetensors checkpoints are the reliable conversion input."))
+    }
   }
   if (!convertible.length) {
     return { ok: true, chosen: [] }
@@ -248,7 +252,16 @@ async function chapterConvert(chosen: DiscoveredModel[], repoRoot: string): Prom
       continue
     }
     console.log(ember(`  packing ${m.path.split("/").pop()} → ${base}.rad`))
-    const rc = await runLive(convertBin, [m.path, "-o", out])
+    /* the converter resolves its kernel/architecture plugins through RADIANCE_HOME —
+     * /usr/local/share/radiance is the packaging default and does not exist on source
+     * checkouts, which is every install today. the build tree's radiance_home is the truth. */
+    const radHome = join(repoRoot, "build", "radiance_home")
+    const env = { ...process.env, RADIANCE_HOME: radHome }
+    const rc = await new Promise<number>((resolve) => {
+      const child = spawn(convertBin, [m.path, "-o", out], { stdio: "inherit", env })
+      child.on("close", (code) => resolve(code ?? 1))
+      child.on("error", () => resolve(1))
+    })
     if (rc === 0 && existsSync(out)) {
       console.log(`  ${verdant(glyphs.pass)} ${base}.rad`)
       converted++
