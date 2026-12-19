@@ -1,0 +1,5 @@
+name: empyrean-provider
+kind: model-provider
+version: 1.0.0
+description: Empyrean local mesh fleet — keyless loopback, one endpoint on every machine
+author: mo
