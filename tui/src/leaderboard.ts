@@ -280,6 +280,32 @@ export function isDegenerateCompletion(content: string): boolean {
   return false
 }
 
+/* alias resolution: the engine echoes whatever id the request named, so a
+ * measurement of "default" must never key the board as "default". the models
+ * listing is the authority — aliases carry parent, chains terminate at the
+ * canonical container identity. unreachable listing degrades to the unresolved
+ * id, which is honest: an unverifiable key is better than a wrong one. */
+export async function resolveCanonicalModel(endpoint: string, model: string, apiKey?: string, timeoutMs = 8000): Promise<string> {
+  try {
+    const headers: Record<string, string> = {}
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`
+    const res = await fetch(`${endpoint}/v1/models`, { headers, signal: AbortSignal.timeout(timeoutMs) })
+    if (!res.ok) return model
+    const listing = (await res.json()) as { data?: Array<{ id?: string; parent?: string }> }
+    const byId = new Map<string, string | undefined>()
+    for (const e of listing.data ?? []) if (e.id) byId.set(e.id, e.parent)
+    let cur = model
+    const seen = new Set<string>()
+    while (byId.get(cur) && !seen.has(cur)) {
+      seen.add(cur)
+      cur = byId.get(cur) as string
+    }
+    return cur.replace(/\.rad$/, "")
+  } catch {
+    return model
+  }
+}
+
 export async function measureDecodeSeries(input: {
   endpoint: string
   model: string
@@ -316,7 +342,7 @@ export async function measureDecodeSeries(input: {
        * reasoning models: their visible content can be empty while a full budget of
        * reasoning tokens was genuinely decoded. rejecting empty content misreads a
        * perfect measurement as a failure — proven live against production qwen38. */
-      if (tokens < maxTokens * 0.5) return samples.length >= 2 ? finish(samples, ttftMs, input.model, servedModel, contents) : null
+      if (tokens < maxTokens * 0.5) return samples.length >= 2 ? finish(input, samples, ttftMs, servedModel, contents) : null
       const visible = parsed.choices?.[0]?.message?.content ?? ""
       if (i > 0 && visible.trim()) contents.push(visible)
       if (i > 0) {
@@ -325,15 +351,19 @@ export async function measureDecodeSeries(input: {
          * back-calculated estimate is circular arithmetic, not measurement. */
       }
     } catch {
-      return samples.length >= 2 ? finish(samples, ttftMs, input.model, servedModel, contents) : null
+      return samples.length >= 2 ? finish(input, samples, ttftMs, servedModel, contents) : null
     }
   }
-  return samples.length >= 2 ? finish(samples, ttftMs, input.model, servedModel, contents) : null
+  return samples.length >= 2 ? finish(input, samples, ttftMs, servedModel, contents) : null
 }
 
-function finish(samples: number[], ttftMs: number[], model: string, servedModel: string, contents: string[]): DecodeMeasurement {
+async function finish(
+  input: { endpoint: string; model: string; apiKey?: string },
+  samples: number[], ttftMs: number[], servedModel: string, contents: string[],
+): Promise<DecodeMeasurement> {
   return {
-    samples, ttftMs, model, servedModel,
+    samples, ttftMs, model: input.model,
+    servedModel: await resolveCanonicalModel(input.endpoint, servedModel, input.apiKey),
     degenerate: contents.some(isDegenerateCompletion),
     screenedRuns: contents.length,
   }
