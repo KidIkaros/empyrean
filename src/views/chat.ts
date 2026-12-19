@@ -21,6 +21,7 @@ import {
   renderGenUiSpec,
 } from "../genui/renderer.ts"
 import { formatGiB, getLocalProbeHost, resolveBindHost, streamChatCompletion, type TelemetrySnapshot } from "../system.ts"
+import { emptyFlame, tokens } from "../theme.ts"
 import { renderSemanticButton } from "../ui.ts"
 
 export interface ChatMessage {
@@ -254,13 +255,33 @@ export function renderChatView(
 
   if (transcriptRect) {
     if (st.messages.length === 0) {
-      text(
-        frame,
-        transcriptRect.x + 2,
-        transcriptRect.y + 1,
-        "Type a message below and press Enter to talk with your model.",
-        frame.theme.muted,
-      )
+      /* the empty-state flame — the consultation's emotional-design note made concrete:
+       * a chat nobody has spoken into yet is not a blank rectangle, it is a hearth
+       * waiting to be lit. art lives in theme.ts, ember here because warmth, not
+       * because anything is active — aegis stays reserved for cryptographic surface. */
+      const flameX = transcriptRect.x + Math.max(2, Math.floor(transcriptRect.columns / 2) - 12)
+      const flameY = transcriptRect.y + 1
+      const flameRows = transcriptRect.rows - 4
+      if (flameRows >= emptyFlame.length + 2) {
+        emptyFlame.forEach((line, i) => {
+          text(frame, flameX, flameY + i, line, { fg: tokens.ember } as never)
+        })
+        text(
+          frame,
+          flameX - 8,
+          flameY + emptyFlame.length + 1,
+          "the hearth is lit — say something",
+          frame.theme.muted,
+        )
+      } else {
+        text(
+          frame,
+          transcriptRect.x + 2,
+          transcriptRect.y + 1,
+          "Type a message below and press Enter to talk with your model.",
+          frame.theme.muted,
+        )
+      }
     } else {
       const lines: Line[] = []
       const wrapW = Math.max(12, transcriptRect.columns - 3)
