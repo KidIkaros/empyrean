@@ -199,8 +199,8 @@ models:
 
   qwen4-35b-a3b-disciplined-i4r:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-disciplined-i4r.rad
-    priority: 10   # the crown 2026-12-19: eviction-rank king — stale background traffic cannot evict what the operator actually uses
-    pin: true   # operator contract 2026-12-19: the chosen model is immune to eviction AND ttl — only explicit unpin/unload removes it; nothing may interrupt what the operator runs
+    priority: 10   # eviction-rank king while running — stale background traffic cannot evict what the operator actually uses
+    # no pin (operator decision 2026-12-19): no permanent default — runtime choose owns pins and residency
     max-model-len: 131072
     max-num-seqs: 1
     kv-cache-dtype: i8
@@ -210,7 +210,7 @@ models:
     ngram-placement: disk
     expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
     expert-pin-top: 0.34
-    checkpoint-slots: 4
+    checkpoint-slots: auto   # 2026-12-20: fixed 4 caused store_full eviction of the session ladder (mem_test's agent-load invariant); auto sizes the policy floor against real host room
     prefix-cache-mib: 512   # 2026-12-19 operator-approved: the harness system prefix is ~32k tokens (~440 MiB KV at i8) — one tier copy serves every new session; saves 100s cold prefill per session
     prefix-cache-save: ${RADIANCE_STATE_DIR}/disciplined-prefix.cache
     checkpoint-dtype: bf16
