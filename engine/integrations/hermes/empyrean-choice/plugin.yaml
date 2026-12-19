@@ -1,0 +1,7 @@
+name: empyrean-choice
+kind: standalone
+version: "1.0.0"
+description: "Empyrean choice-follower — your active conversation is your choice: interactive main-turn requests fire the fleet's atomic choose action, so picking a model in the picker just works. Background and auxiliary traffic never chooses."
+author: mo
+provides_hooks:
+  - pre_api_request
