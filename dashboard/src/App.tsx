@@ -22,6 +22,7 @@ import { Overview } from "@/pages/overview"
 import { Settings } from "@/pages/settings"
 import { Logs } from "@/pages/logs"
 import { Access } from "@/pages/access"
+import { motion } from "motion/react"
 
 export default function App() {
   const scope = useScope(fleet)
@@ -114,6 +115,14 @@ export default function App() {
             </div>
           </header>
           <div className="min-w-0">
+            {/* page crossings fade and rise once — 200ms ease-out, the design system's
+                one motion law; keyed by the route so each surface arrives as itself */}
+            <motion.div
+              key={route.settings ? "settings" : route.logs ? "logs" : route.access ? "access" : shown ?? "overview"}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.2, ease: "easeOut" }}
+            >
             {route.settings ? <Settings />
               : route.logs ? <Logs />
               : route.access ? <Access />
@@ -125,6 +134,7 @@ export default function App() {
                   </div>
                 )
               : <Overview />}
+            </motion.div>
           </div>
         </SidebarInset>
       </SidebarProvider>
