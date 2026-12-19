@@ -60,12 +60,10 @@ models:
     # cache never accelerates repeat loads; fast storage is the only fix.
     prefix-cache-mib: 3226
     prefix-cache-save: ${RADIANCE_STATE_DIR}/qwen38-prefix.cache
-    aliases: ["default", "coding", "qwen38"]
     priority: 5   # demoted 2026-12-19: second flagship — must never evict the crown (priority is eviction rank: only <= incoming can be evicted)
 
   minicpm5-2b-uncensored-iq8r:
     model: /home/mo/.local/share/empyrean/fast/minicpm5-2b-uncensored-iq8r.rad
-    aliases: ["minicpm", "tiny-uncensored"]
     priority: 3
     max-model-len: 65536
     max-num-seqs: 2
@@ -76,7 +74,6 @@ models:
 
   lfm3-1.7b-uncensored-iq8r:
     model: /home/mo/.local/share/empyrean/fast/lfm3-1.7b-uncensored-iq8r.rad
-    aliases: ["lfm3", "lfm-uncensored"]
     priority: 3
     kv-cache-dtype: i8  # hillclimb-measured
     max-model-len: 65536  # hillclimb-measured
@@ -93,7 +90,6 @@ models:
     # is the full 44 layers of it — the loop trades compute for weight bytes, never KV bytes.
     # usb-resident: no nvme room. enable_thinking:false is mandatory or it burns 500+ tok/answer.
     model: /mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-rad/nanbeige-3b-iq8r.rad
-    aliases: ["nanbeige", "executor"]
     priority: 4
     kv-cache-dtype: i8
     max-model-len: 16384
@@ -107,7 +103,6 @@ models:
 
   lfm3-coder-iq8r:
     model: /home/mo/.local/share/empyrean/fast/lfm3-coder-iq8r.rad
-    aliases: ["lfm3-coder", "coder-tiny"]
     priority: 3
     kv-cache-dtype: i8  # anatomy identical to the uncensored conversion — same recipe
     max-model-len: 65536
@@ -119,7 +114,6 @@ models:
 
   gemma4-e4b-uncensored-w4a8:
     model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-uncensored-w4a8.rad
-    aliases: ["gemma4-uncensored"]
     priority: 4
     max-model-len: 65536
     max-num-seqs: 2
@@ -132,7 +126,6 @@ models:
 
   gemma4-e4b-w4a8:
     model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-w4a8.rad
-    aliases: ["fast", "vision", "gemma4"]
     priority: 5
     max-model-len: 65536
     max-num-seqs: 2
@@ -146,7 +139,6 @@ models:
   # this box's host-floor once the kernel lands; disciplined-i4r serves because its recipe used plain i4.
   qwen4-35b-a3b-iq6r-df2:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-df2.rad
-    aliases: ["qwen4-df2", "moe"]
     priority: 5
     max-model-len: 65536
     max-num-seqs: 1
@@ -166,7 +158,6 @@ models:
 
   qwen4-35b-a3b-iq6r:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-mtp-ple8.rad
-    aliases: ["qwen4"]
     priority: 5
     max-model-len: 65536
     max-num-seqs: 1
@@ -184,7 +175,6 @@ models:
 
   qwen4-35b-a3b-uncensored-iq4r-v4:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-uncensored-iq4r-v4.rad
-    aliases: ["qwen4-uncensored"]
     priority: 5
     max-model-len: 65536
     max-num-seqs: 1
@@ -205,7 +195,6 @@ models:
 
   qwen4-35b-a3b-disciplined-i4r:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-disciplined-i4r.rad
-    aliases: ["qwen4-disciplined"]
     priority: 10   # the crown 2026-12-19: eviction-rank king — stale background traffic cannot evict what the operator actually uses
     max-model-len: 131072
     max-num-seqs: 1
@@ -260,7 +249,6 @@ models:
 
   ming3-tts-bf16:
     model: /home/mo/.local/share/empyrean/fast/ming3-tts-bf16.rad
-    aliases: ["tts", "ming3"]
     priority: 2
     max-model-len: 8192
     max-num-seqs: 1
@@ -287,7 +275,6 @@ models:
       arch: inkling2
       autotune-kv-tokens: 32768
       autotune-kv-mib: 830
-    aliases: ["inkling-ablit", "inkling-uncensored"]
     placement: expert_tiered
     weights-disk-tier: true
     host-pool-mib: 10752

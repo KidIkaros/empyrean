@@ -77,6 +77,19 @@
 - bootstrap's tombstone means the pre-keyring static fleet.env material can never
   be re-imported — do not resurrect it from backups; mint a replacement instead.
 
+## Aliases deprecated — operator decision 2026-12-19, do not reintroduce
+
+The fleet publishes canonical model ids ONLY. The role-alias layer (default,
+coding, fast, vision, moe, executor, tts...) was removed by operator decision:
+"I want to run what I choose to run." The layer existed for a small-executor/
+large-planner split that measurements killed — the flagship outruns the small
+models, so indirection bought nothing and cost everything: invisible demand
+redirection (the 2026-12-19 hijack incident), picker noise (40 entries for 16
+models), and clients unable to know what actually served. A request naming a
+removed alias now fails honestly in milliseconds with the real catalog listed.
+Hermes configs on both machines use the canonical qwen4-35b-a3b-disciplined-i4r.
+The empyrean hermes plugin keeps its parent-entry filter as defense in depth.
+
 ## Host-pin margin — the flagship's loadability is a coin flip (measured 2026-12-19)
 
 disciplined's host pin sits at the edge of what the box can ever free:
