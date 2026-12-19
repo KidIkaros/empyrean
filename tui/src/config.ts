@@ -8,7 +8,14 @@ export type VallumMode = "tailnet-direct" | "vallum-offer" | "vallum-join" | "va
 export type TelemetryMode = "passive" | "normal" | "debug"
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
-const RADIANCE_ROOT = process.env.RADIANCE_ROOT || resolve(APP_ROOT, "..", "radiance")
+/* the engine is the tui's sibling in every supported layout: engine/ in the
+ * consolidated empyrean monorepo, radiance/ in the legacy scattered checkouts.
+ * prefer the monorepo name when both exist; neither existing is the same
+ * absence the legacy behavior produced. */
+const RADIANCE_ROOT = process.env.RADIANCE_ROOT
+  || (existsSync(resolve(APP_ROOT, "..", "engine"))
+    ? resolve(APP_ROOT, "..", "engine")
+    : resolve(APP_ROOT, "..", "radiance"))
 
 export function discoverModelRoots(): string[] {
   const roots: string[] = []

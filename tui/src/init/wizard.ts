@@ -10,6 +10,7 @@ import { spawn } from "node:child_process"
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { confirm, multiselect, select, spinner, text } from "tui/prompt"
 import { emptyFlame, fg, flameDivider, glyphs, tokens } from "../theme.ts"
 import { probeGpu, probeHarnesses, probeToolchain, probeDiskGiB, scanForModels, tryExec, type DiscoveredModel, type GpuFact, type HarnessFact, type ToolchainFact } from "./probe.ts"
@@ -404,9 +405,12 @@ async function chapterHarnesses(ctx: WizardRun): Promise<ChapterResult> {
   return { ok: true }
 }
 
-function meshBinary(repoRoot: string): string {
-  const built = join(repoRoot.replace(/radiance$/, "radiance-tui"), "radcore", "target", "release", "empyrean-mesh")
-  return existsSync(built) ? built : "empyrean-mesh"
+function meshBinary(): string {
+  /* the mesh ships with the operator surface itself — resolve against the wizard's
+   * own tree rather than reverse-engineering a sibling checkout's name, which broke
+   * the moment the monorepo stopped calling either directory by its scattered-era name. */
+  const ownTree = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "radcore", "target", "release", "empyrean-mesh")
+  return existsSync(ownTree) ? ownTree : "empyrean-mesh"
 }
 
 /* ---------- chapter: identity ---------- */
@@ -414,7 +418,7 @@ function meshBinary(repoRoot: string): string {
 async function chapterIdentity(ctx: WizardRun): Promise<ChapterResult> {
   const { repoRoot } = ctx
   chapterHead("identity", aegis(glyphs.pin) + " identity — the mesh cryptographic self")
-  const meshBin = meshBinary(repoRoot)
+  const meshBin = meshBinary()
   const meshHome = join(homedir(), ".config", "empyrean", "mesh")
   const identityPath = join(meshHome, "vallum-identity.json")
   if (existsSync(identityPath)) {
@@ -450,7 +454,7 @@ async function chapterIdentity(ctx: WizardRun): Promise<ChapterResult> {
 async function chapterMesh(ctx: WizardRun): Promise<ChapterResult> {
   const { repoRoot, yes } = ctx
   chapterHead("mesh", aegis(glyphs.connecting) + " mesh — a second machine reaches this fleet")
-  const meshBin = meshBinary(repoRoot)
+  const meshBin = meshBinary()
   const st = meshState()
   if (st.peerCount > 0 && st.serveUnitExists) {
     console.log(`  ${verdant(glyphs.pass)} already meshed — ${st.peerCount} authorized peer(s), service present`)
