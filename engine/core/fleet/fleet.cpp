@@ -634,6 +634,15 @@ private:
     /* Something waits for `m`: a request queued or in flight, an admin load still connected, or
      * its pin. Takes mu_. */
     bool   demanded(const Model& m);
+    /* The operator's choice use case, scheduler-thread only: pin the choice and unpin every
+     * other model in one atomic flip, collect the other residents into *retiring for the
+     * caller to retire gracefully, and demand the choice's load. Eviction machinery is not
+     * touched — the pin defends the choice once loaded, and the graceful retirements free
+     * the room it needs. Honest residual, documented: background demand that lands during
+     * the retirement window can re-queue a departing model; the choice being pinned means
+     * the worst outcome is its own honest load refusal, never its eviction. */
+    std::string choose(const std::string& name, std::vector<std::string>* retiring);
+    void   demand_locked(const std::string& name);
     /* On the loop thread: asks the load or restore of `name` in flight to stop (Model::cancel)
      * and, when nothing demands it, drops its load not started yet. With `unwanted`, nothing at
      * all when something demands it. True when one in flight was asked. */
@@ -932,10 +941,15 @@ std::vector<std::string> Fleet::alias_claimants(const std::string& name) {
     return out;
 }
 
-void Fleet::demand(const std::string& name) {
-    std::lock_guard<std::mutex> lk(mu_);
+void Fleet::demand_locked(const std::string& name) {
+    /* mu_ is already held — the pin flip and the demand of a choose are one atomic act. */
     if (std::find(demands_.begin(), demands_.end(), name) == demands_.end()) demands_.push_back(name);
     cv_.notify_all();
+}
+
+void Fleet::demand(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    demand_locked(name);
 }
 
 void Fleet::post(std::function<void(bool)> f) {
@@ -2676,6 +2690,24 @@ void Fleet::fail(Model& m, const std::string& why, const char* code) {
     }
     RAD_ERR("model %s: not loaded: %s", m.entry.name.c_str(), why.c_str());
     front_.fail(m.entry.name, why, code, 15000);
+}
+
+std::string Fleet::choose(const std::string& name, std::vector<std::string>* retiring) {
+    std::lock_guard<std::mutex> lk(mu_);
+    Model* m = find(name);
+    if (!m) return "no model '" + name + "' is configured";
+    m->entry.pin = true;
+    m->pinned.store(true, std::memory_order_release);
+    for (auto& o : models_) {
+        if (o.get() == m) continue;
+        if (o->entry.pin) {
+            o->entry.pin = false;
+            o->pinned.store(false, std::memory_order_release);
+        }
+        if (o->engine && retiring) retiring->push_back(o->entry.name);
+    }
+    demand_locked(name);
+    return std::string();
 }
 
 bool Fleet::demanded(const Model& m) {
@@ -4844,6 +4876,48 @@ void Fleet::add_routes() {
             if (r.second == "pinned") return bad(q, 409, "model '" + name + "' is pinned; unpin it first");
             if (!r.second.empty()) return bad(q, 409, "model '" + name + "': " + r.second);
             return ok({ { "id", name }, { "state", unl ? "cold" : "parked" } });
+        }
+        if (action == "choose") {
+            /* The use case behind every "I want this one" gesture — picker selection, TUI row
+             * activation, dashboard click: one endpoint, one ordering, no surface reimplements
+             * it. Phase 1 flips pins atomically on the scheduler thread; phase 2 retires the
+             * other residents gracefully so their prefix caches save; the choice's load was
+             * already demanded in phase 1 and proceeds as room appears. */
+            auto retiring = std::make_shared<std::vector<std::string>>();
+            const auto r1 = run_cmd([this, name, retiring] {
+                return choose(name, retiring.get());
+            }, 60000);
+            if (!r1.first) return bad(q, 409, "scheduler busy; the choice was not taken");
+            if (!r1.second.empty()) return bad(q, 404, r1.second);
+            std::vector<std::string> stuck;
+            for (const std::string& other : *retiring) {
+                const auto r2 = run_cmd([this, other] {
+                    Model* m = find(other);
+                    if (!m || !m->engine) return std::string();
+                    /* A load in flight cancels into its own unload — nothing more to do. */
+                    if (cancel_load(other, /*unwanted=*/false)) return std::string();
+                    for (int i = 0; i < 100 && m->op.load() != kIdle; ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    int expect = kIdle;
+                    if (!m->op.compare_exchange_strong(expect, kUnload)) return std::string("busy");
+                    std::string res;
+                    if (!unload(*m, fc_.drain_timeout_ms, "retired by the operator's choice"))
+                        res = "device fence prevents unload; memory remains owned";
+                    m->op.store(kIdle);
+                    return res;
+                }, view().drain_timeout_ms + 120000);
+                if (!r2.first || !r2.second.empty()) stuck.push_back(other);
+            }
+            json out = { { "id", name }, { "chosen", true }, { "pinned", true } };
+            if (!retiring->empty()) out["retiring"] = *retiring;
+            if (!stuck.empty()) out["still_retiring"] = stuck;
+            const Model* cm = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                cm = find(name);
+            }
+            out["state"] = (cm && cm->engine) ? "resident" : "loading";
+            return server::HttpResponse::json_body(202, out.dump());
         }
         if (action == "pin" || action == "unpin") {
             const bool pin = action == "pin";

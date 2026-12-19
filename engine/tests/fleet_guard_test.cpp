@@ -223,6 +223,37 @@ struct FleetLoadCancelTestAccess {
         return fleet;
     }
 
+    /* The operator's choice is one atomic flip: the choice pins, everything else unpins,
+     * other residents report for graceful retirement, and the choice is demanded. Unknown
+     * names refuse honestly. */
+    static void choose_pins_choice_unpins_others_and_demands() {
+        FleetConfig config;
+        CHECK_EQ(parse("models:\n  q:\n    model: /m/q.rad\n  z:\n    model: /m/z.rad\n",
+                       "choose.yaml", &config), RAD_OK);
+        auto fleet = std::make_unique<Fleet>(config);
+        fleet->front_.add("q", {}, config.load_timeout_ms, false);
+        fleet->front_.add("z", {}, config.load_timeout_ms, false);
+        Fleet::Model* q = fleet->find("q");
+        Fleet::Model* z = fleet->find("z");
+        REQUIRE(q != nullptr);
+        REQUIRE(z != nullptr);
+        q->entry.pin = true;
+        q->pinned.store(true, std::memory_order_release);
+        std::vector<std::string> retiring;
+        CHECK(fleet->choose("z", &retiring).empty());
+        CHECK(z->pinned.load());
+        CHECK(z->entry.pin);
+        CHECK(!q->pinned.load());
+        CHECK(!q->entry.pin);
+        CHECK(fleet->demanded(*z));
+        /* Neither fixture model has an engine, so nothing reports for retirement. */
+        CHECK(retiring.empty());
+        CHECK(!fleet->choose("no-such-model", &retiring).empty());
+        /* Choosing the already-chosen is idempotent and harmless. */
+        CHECK(fleet->choose("z", &retiring).empty());
+        CHECK(z->pinned.load());
+    }
+
     /* A load asked to stop leaves the model cold without failing it, and the ask ends with the
      * op; a wait for room returns at once. */
     static void cancelled_load_stays_cold() {
@@ -1143,6 +1174,9 @@ TEST(cancelled_load_stays_cold) {
 }
 TEST(unwanted_cancel_spares_demanded_load) {
     rad::fleet::FleetLoadCancelTestAccess::unwanted_cancel_spares_demanded_load();
+}
+TEST(choose_pins_choice_unpins_others_and_demands) {
+    rad::fleet::FleetLoadCancelTestAccess::choose_pins_choice_unpins_others_and_demands();
 }
 TEST(late_cancel_is_seen_as_the_op_ends) {
     rad::fleet::FleetLoadCancelTestAccess::late_cancel_is_seen_as_the_op_ends();
