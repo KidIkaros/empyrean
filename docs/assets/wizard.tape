@@ -8,7 +8,7 @@ Set Width 1200
 Set Height 720
 Set PlaybackSpeed 3.5
 Set Padding 12
-Type "cd ~/.gemini/antigravity/scratch/empyrean/tui"
+Type "cd ~/projects/empyrean/tui"
 Enter
 Sleep 1s
 Type "HOME=/tmp/wizrec node src/index.ts init --yes"
