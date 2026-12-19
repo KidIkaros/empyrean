@@ -7,6 +7,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { ModelActions } from "@/components/model-actions"
 import type { Fleet, FleetModel } from "@/lib/api"
+import { activeSessionLabel, formatAgo, meshFreshness } from "@/lib/mesh"
 import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
 import { loadElapsed } from "@/lib/notices"
 import { fleet as fleetScope, useScope, type Series } from "@/lib/store"
@@ -293,9 +294,7 @@ function MeshSessionsBanner({ mesh }: { mesh?: Fleet["mesh_sessions"] }) {
     return () => clearInterval(t)
   }, [mesh])
   if (!mesh) return null
-  const now = Date.now() / 1000
-  const fresh = mesh.last_established_unix != null && now - mesh.last_established_unix < 8
-  const ago = mesh.last_established_unix != null ? Math.max(0, Math.round(now - mesh.last_established_unix)) : null
+  const { fresh, agoSeconds } = meshFreshness(mesh.last_established_unix, Date.now() / 1000)
   return (
     <motion.div
       initial={{ opacity: 0, y: -6 }}
@@ -311,13 +310,13 @@ function MeshSessionsBanner({ mesh }: { mesh?: Fleet["mesh_sessions"] }) {
         ◆
       </motion.span>
       <span className="font-medium">
-        mesh{mesh.active ? ` — ${mesh.active} active session${mesh.active === 1 ? "" : "s"}` : " sessions"}
+        mesh{mesh.active ? ` — ${activeSessionLabel(mesh.active)}` : " sessions"}
       </span>
       <span className="min-w-0 text-muted-foreground">
         {mesh.total ?? 0} total
         {mesh.last_attested_pinprint ? ` · last attested ` : ""}
         {mesh.last_attested_pinprint ? <span className="text-aegis">◆{mesh.last_attested_pinprint}</span> : null}
-        {ago != null ? ` · ${ago < 90 ? `${ago}s` : `${Math.round(ago / 60)}m`} ago` : ""}
+        {agoSeconds != null ? ` · ${formatAgo(agoSeconds)} ago` : ""}
         {fresh ? " — post-quantum handshake, just now" : ""}
       </span>
     </motion.div>
