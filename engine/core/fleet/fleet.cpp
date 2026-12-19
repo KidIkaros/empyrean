@@ -477,6 +477,10 @@ private:
         bool                               load_again = false;
         /* Its start's host memory can never be had (never_fits): why, for its failure. */
         std::string                        no_room;
+        /* no_room's kind: a pinned keeper makes the verdict deterministic-until-the-operator-acts
+         * — nothing frees on its own, so the front's wait-and-hope for transient memory pressure
+         * is pure friction. The failure is coded pinned_conflict, which waits out nothing. */
+        bool                               no_room_by_pin = false;
         /* Its load or restore is to stop at its next safe point (cancel_load, stop_here): a
          * Cancel; cleared, under mu_, as the op ends (finish_cancel). */
         std::atomic<int>                   cancel{ 0 };
@@ -630,7 +634,7 @@ private:
     bool   loading_beside(const Model& m);
     bool   alone_on_host(const Model& m);
     bool   host_wait_ahead(const Model& m);
-    std::string never_fits(const Model& m, int64_t need);
+    std::string never_fits(const Model& m, int64_t need, bool* pin_caused = nullptr);
     /* Something waits for `m`: a request queued or in flight, an admin load still connected, or
      * its pin. Takes mu_. */
     bool   demanded(const Model& m);
@@ -2207,7 +2211,7 @@ bool Fleet::host_wait_ahead(const Model& m) {
 /* Why a load of `m` that pins `need` in all can never start, or empty: the host's figure with all
  * this process pins given back, but what the models it may not take from (pinned, or of higher
  * priority, as in make_host_room) pin or have counted on, less the floor, is short of it. */
-std::string Fleet::never_fits(const Model& m, int64_t need) {
+std::string Fleet::never_fits(const Model& m, int64_t need, bool* pin_caused) {
     std::lock_guard<std::recursive_mutex> room(room_mu_);
     std::lock_guard<std::mutex> lk(mu_);
     int64_t kept = 0;
@@ -2232,6 +2236,7 @@ std::string Fleet::never_fits(const Model& m, int64_t need) {
     const int64_t most =
         host_available() + host_held() - host_reserve_.load() - kept - host_floor_;
     if (need <= most) return {};
+    if (pin_caused) *pin_caused = !pinned_keeper.empty();
     std::string why = "it pins " + humanb(need) + " of host memory and at most " +
                       humanb(std::max<int64_t>(most, 0)) +
                       " could ever be made free above the host's floor (" + humanb(host_floor_) +
@@ -2273,11 +2278,12 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
         }
     }
     /* Never there: it fails at once, evicting nothing, and no later load gives way to it. */
-    m.no_room = never_fits(m, need + (own > 0 ? 0 : m.pools_held.load()));
+    m.no_room = never_fits(m, need + (own > 0 ? 0 : m.pools_held.load()), &m.no_room_by_pin);
     if (!m.no_room.empty()) {
         RAD_INFO("model %s: %s", m.entry.name.c_str(), m.no_room.c_str());
         return false;
     }
+    m.no_room_by_pin = false;
     /* Before its grant a load holds a guess of VRAM, which what pins this memory may be waiting
      * for (a parked model coming back): they would wait for each other. The guess goes while it
      * waits; the grant makes room for the exact claim. */
@@ -3140,14 +3146,16 @@ void Fleet::load_op(Model& m) {
              * Beside a load waiting for host memory it does not start either: two that cannot
              * both fit would wait for each other until both time out. One that could not have the
              * room with every model it may take from unloaded fails at once, evicting nothing. */
-            if (std::string w = never_fits(m, pools); !w.empty()) {
+            bool by_pin = false;
+            if (std::string w = never_fits(m, pools, &by_pin); !w.empty()) {
                 room.unlock();
                 /* insufficient_memory, not unsupported: the model IS supported — the host is
                  * short NOW, and memory conditions change. The code governs the front's retry
                  * semantics: unsupported read as a permanent 500, where 503 + Retry-After is
-                 * the honest shape of a refusal the operator can act on (free memory, or
-                 * choose the model deliberately so the pin moves). */
-                fail(m, w, "insufficient_memory");
+                 * the honest shape of a refusal the operator can act on. A pin-caused verdict
+                 * goes further: nothing frees until the operator acts, so it is coded
+                 * pinned_conflict — outside the front's wait-and-hope — and refuses fast. */
+                fail(m, w, by_pin ? "pinned_conflict" : "insufficient_memory");
                 return;
             }
             int64_t free_host = 0;
@@ -3282,12 +3290,16 @@ void Fleet::load_op(Model& m) {
     auto watch = std::make_unique<StallWatch>("startup", 120000);
     m.room_retry.store(false);
     m.no_room.clear();
+    m.no_room_by_pin = false;
     const int s = e->start();
     if (s < 0) {
         watch.reset();
-        /* Host memory it can never have (never_fits): a model this host cannot run, never started
-         * again. */
-        const int st = m.no_room.empty() ? s : RAD_E_UNSUPPORTED;
+        /* Host memory it can never have right now (never_fits): insufficient memory, NOT
+         * unsupported — the verdict is a function of current conditions and the pin state,
+         * both of which the operator can change (free memory, or choose the model so the pin
+         * moves). unsupported read as permanent to the front's retry logic: a bare 500, where
+         * 503 + Retry-After is the honest shape of a refusal that has a remedy. */
+        const int st = m.no_room.empty() ? s : RAD_E_NOMEM;
         /* Out of memory while other loads were starting beside it: the room it was granted was
          * someone's in flight, so it starts again rather than fail what is queued for it. */
         const bool beside = st == RAD_E_NOMEM && loads_in_flight_.load() > 1;
@@ -3328,10 +3340,13 @@ void Fleet::load_op(Model& m) {
             if (!stop_here(m) && !g_stop.load()) m.load_again = true;
             return;
         }
-        fail(m,
-             m.no_room.empty() ? std::string("startup failed with ") + rad_strerror(st) + " (see the log)"
-                               : std::exchange(m.no_room, {}),
-             load_code(st));
+        {
+            const bool by_pin = !m.no_room.empty() && m.no_room_by_pin;
+            fail(m,
+                 m.no_room.empty() ? std::string("startup failed with ") + rad_strerror(st) + " (see the log)"
+                                   : std::exchange(m.no_room, {}),
+                 by_pin ? "pinned_conflict" : load_code(st));
+        }
         return;
     }
     m.room_retries = 0;

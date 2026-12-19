@@ -527,6 +527,21 @@ struct FleetWaitOrderTestAccess {
         CHECK(verdict.find("'a'") != std::string::npos);
         CHECK(verdict.find("pinned") != std::string::npos);
         CHECK(verdict.find("choose") != std::string::npos);
+
+        /* A pin-caused verdict is deterministic-until-the-operator-acts: nothing frees on
+         * its own, so the wait-and-hope the front gives transient memory pressure is pure
+         * friction here. The verdict carries its kind so the failure is coded for a fast,
+         * honest refusal instead. */
+        bool by_pin = false;
+        (void)fleet.never_fits(*b, 1, &by_pin);
+        CHECK(by_pin);
+        /* And the inverse: memory pressure without a pin in play is genuinely transient —
+         * apps close, work finishes — and keeps the wait. */
+        a->pinned.store(false);
+        a->entry.priority = 10;
+        by_pin = true;
+        (void)fleet.never_fits(*b, 1, &by_pin);
+        CHECK(!by_pin);
     }
 };
 
