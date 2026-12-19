@@ -14,9 +14,9 @@ serde_json = "1"
 sha3 = "0.10"
 socket2 = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["full"] }
-# local path deps while the vallum-protocol presence work is unpushed; the upstream
-# shape is git = "https://github.com/KidIkaros/vallum-protocol.git", branch = "main" —
-# restore it once the push happens. both repos are the operator's own.
-vallum-protocol = { path = "../../vallum-protocol/crates/vallum-protocol" }
-vallum-tokio = { path = "../../vallum-protocol/crates/vallum-tokio", features = ["origin-crypto", "hqc", "os-rng"] }
-vallum-reach = { path = "../../vallum-protocol/crates/vallum-reach" }
+# git deps on the operator's own protocol repo — path deps were a pre-push expedient
+# and would break every build but this checkout's. vallum-protocol is public; the pin
+# is branch main per the repos being one operator's moving together.
+vallum-protocol = { git = "https://github.com/KidIkaros/vallum-protocol.git", branch = "main" }
+vallum-tokio = { git = "https://github.com/KidIkaros/vallum-protocol.git", branch = "main", features = ["origin-crypto", "hqc", "os-rng"] }
+vallum-reach = { git = "https://github.com/KidIkaros/vallum-protocol.git", branch = "main" }

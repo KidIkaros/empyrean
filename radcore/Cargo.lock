@@ -2286,6 +2286,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 [[package]]
 name = "vallum-carrier"
 version = "0.7.1"
+source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#6b6eaad04a7ee2c09e30e849913f96e4f7cf2328"
 dependencies = [
  "vallum-core",
  "vallum-crypto",
@@ -2294,6 +2295,7 @@ dependencies = [
 [[package]]
 name = "vallum-core"
 version = "0.7.1"
+source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#6b6eaad04a7ee2c09e30e849913f96e4f7cf2328"
 dependencies = [
  "vallum-crypto",
 ]
@@ -2301,10 +2303,12 @@ dependencies = [
 [[package]]
 name = "vallum-crypto"
 version = "0.7.1"
+source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#6b6eaad04a7ee2c09e30e849913f96e4f7cf2328"
 
 [[package]]
 name = "vallum-crypto-sdk"
 version = "0.7.1"
+source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#6b6eaad04a7ee2c09e30e849913f96e4f7cf2328"
 dependencies = [
  "origin-crypto-sdk",
  "vallum-crypto",
@@ -2313,6 +2317,7 @@ dependencies = [
 [[package]]
 name = "vallum-protocol"
 version = "0.7.1"
+source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#6b6eaad04a7ee2c09e30e849913f96e4f7cf2328"
 dependencies = [
  "getrandom 0.4.4",
  "vallum-carrier",
@@ -2326,6 +2331,7 @@ dependencies = [
 [[package]]
 name = "vallum-reach"
 version = "0.7.1"
+source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#6b6eaad04a7ee2c09e30e849913f96e4f7cf2328"
 dependencies = [
  "blake3",
  "vallum-crypto",
@@ -2334,6 +2340,7 @@ dependencies = [
 [[package]]
 name = "vallum-tokio"
 version = "0.7.1"
+source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#6b6eaad04a7ee2c09e30e849913f96e4f7cf2328"
 dependencies = [
  "tokio",
  "vallum-protocol",
@@ -2342,6 +2349,7 @@ dependencies = [
 [[package]]
 name = "vallum-tunnel"
 version = "0.7.1"
+source = "git+https://github.com/KidIkaros/vallum-protocol.git?branch=main#6b6eaad04a7ee2c09e30e849913f96e4f7cf2328"
 dependencies = [
  "ipnet",
  "vallum-core",
