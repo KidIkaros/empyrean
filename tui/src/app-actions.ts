@@ -12,6 +12,7 @@ import { findRadcoreBin, runRadcorePreflight } from "./radcore.ts"
 import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, mergeEndpointRows, discoverPresets, getDisplayHost, manageFleetModel, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel,
   mergeTelemetrySnapshot,
 } from "./system.ts"
+import { startSupervisedFleet } from "./fleet-control.ts"
 import { getEffectiveQuantFlags } from "./views/convert.ts"
 import { loadDynamicFeed, rebuildDownloadPlan, startHfDownload } from "./views/download.ts"
 import { getHubFitRows } from "./views/hub.ts"
@@ -202,10 +203,11 @@ export function createAppActions(
       ? `Starting Empyrean & warming ${friendly} on ${displayHost}:${ctx.userConfig.port}...`
       : `Starting ${friendly} on ${displayHost}:${ctx.userConfig.port} (~35–95s)...`
     notify(`Starting ${friendly}...`)
-    startRadianceServer(
-      effectiveTarget,
-      ctx.userConfig,
-      ctx.telemetry,
+    const startServer = autoWarmFleetId
+      ? startSupervisedFleet
+      : (onOutput: (line: string) => void, onDone: (code: number) => void) =>
+          startRadianceServer(effectiveTarget, ctx.userConfig, ctx.telemetry, onOutput, onDone)
+    startServer(
       (line) => {
         ctx.models.busyMessage = cleanProgress(line)
         hooks?.redraw?.()

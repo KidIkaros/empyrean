@@ -9,3 +9,4 @@ radcore/target/
 *.safetensors
 .DS_Store
 coverage/
+.metrics/

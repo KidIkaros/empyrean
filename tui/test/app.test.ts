@@ -706,7 +706,7 @@ test("parseRadianceStats detects stalls/evictions, generateSystemdUnit renders c
   assert.ok(unit.includes(`ExecStop=/usr/bin/env node --no-warnings ${join(PATHS.appRoot, "src", "index.ts")} stop`))
   assert.ok(unit.includes(`EnvironmentFile=-${PATHS.envFile}`))
   assert.ok(unit.includes("TimeoutStartSec=180"))
-  assert.ok(unit.includes("TimeoutStopSec=45"))
+  assert.ok(unit.includes("TimeoutStopSec=150"))
 
   const fleet = parseFleetStatus({
     version: "2.0.0",
@@ -1366,8 +1366,10 @@ test("activating a model never stops an unidentified server (the fleet-killer re
    * proves what the serve script was or was not asked to do, without touching a real server. */
   resetStubLog()
   const ctx = createAppContext()
+  ctx.userConfig.port = 1
   ctx.telemetry.serverRunning = true
   ctx.telemetry.serverHost = "127.0.0.1"
+  ctx.telemetry.serverPort = 1
   ctx.telemetry.authRequired = true
   ctx.telemetry.apiReady = false
   ctx.telemetry.serverTarget = ""
@@ -1418,6 +1420,11 @@ test("activating a model never stops an unidentified server (the fleet-killer re
 
 function appWithTelemetry(mutate: (ctx: ReturnType<typeof createAppContext>) => void) {
   const ctx = createAppContext()
+  /* Activation tests exercise control-plane branching, never a real fleet API: port 1 fails
+   * closed even when a test leaves serverRunning true. Individual mutations may override it
+   * only when they run their own loopback stub server. */
+  ctx.telemetry.serverPort = 1
+  ctx.userConfig.port = 1
   mutate(ctx)
   const app = createTestApp({
     columns: 120,
@@ -1435,6 +1442,49 @@ function selectAndStart(ctx: ReturnType<typeof createAppContext>, app: ReturnTyp
   app.press("s")
   app.settle()
 }
+
+test("fleet-native activation with no server starts the systemd fleet, never the serve script", async () => {
+  /* 2026-12-19 production incident: this path used rx9060xt-serve.sh directly, raced the
+   * service's own restart generation, deleted the shared pid/meta files, and left a live but
+   * unmanaged loopback-only engine. The assertion is control-plane truth: systemctl receives
+   * the start, and no serve-start invocation reaches the stub log. Port 1 makes the follow-on
+   * choose probe fail closed instead of touching any real fleet. */
+  const dir = mkdtempSync(join(tmpdir(), "radtui-fleet-start-"))
+  const log = join(dir, "control-plane.log")
+  const previousLog = process.env.RADTUI_STUB_LOG
+  process.env.RADTUI_STUB_LOG = log
+  try {
+    const { ctx, app } = appWithTelemetry((c) => {
+      c.userConfig.port = 1
+      c.telemetry.serverRunning = false
+      c.telemetry.serverPort = 0
+      c.telemetry.fleet = null
+    })
+    selectAndStart(ctx, app)
+    let text = ""
+    for (let i = 0; i < 30; i++) {
+      try {
+        text = readFileSync(log, "utf8")
+      } catch {
+        text = ""
+      }
+      if (text.includes("--user start empyrean-fleet.service")) break
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.ok(
+      text.includes("--user start empyrean-fleet.service"),
+      `expected systemctl start of the supervised fleet, got control-plane log: ${text || "(empty)"}`,
+    )
+    assert.equal(
+      /^serve start/m.test(text),
+      false,
+      `fleet-native activation must never spawn the unsupervised serve script, got: ${text}`,
+    )
+  } finally {
+    if (previousLog === undefined) delete process.env.RADTUI_STUB_LOG
+    else process.env.RADTUI_STUB_LOG = previousLog
+  }
+})
 
 test("blind-stop guard: unidentified server with dead API (no auth involved) also refuses", () => {
   resetStubLog()

@@ -79,7 +79,7 @@ Usage:
   empyrean                              Open the workspace TUI (tabs 1-6, Ctrl+K palette, ? help)
 
 Everyday lifecycle — the fleet is systemd-owned and self-healing:
-  empyrean start                        Bring the fleet up (the pinned resident warm-loads in about a minute)
+  empyrean start                        Bring the fleet up cold — models load when chosen or first requested
   empyrean stop                         Graceful stop — prefix cache saved, VRAM released in seconds
   empyrean restart                      The one you wanted: cache-saving stop + supervised start
   empyrean status [--json]              Running state, residents, VRAM, live stats, tunnel, URLs
@@ -106,7 +106,7 @@ Mesh — the post-quantum bridge to your other machines:
   empyrean tunnel serve|connect|stop    Manual tunnel control (normally systemd-run)
 
 Models in the making:
-  empyrean fit [--json]                 Hardware-fit scoring for HF repos and local drives
+  empyrean fit [--json] [--raw]         Hardware-fit scoring for HF repos and local drives
   empyrean search <query>               Search Hugging Face ([RAD] vs [AUTO-CONVERT])
   empyrean download <org/repo>          Download and convert to .rad
   empyrean autotune <model.rad>         Generate optimal config, update fleet.yaml, hot-reload
@@ -199,8 +199,8 @@ async function fleetUnitState(): Promise<string> {
 }
 
 /** The lifecycle trio — one implementation, honest expectations. What the operator needs to
- * hear: not systemctl jargon but what happens next (the pinned resident warm-loads in about
- * a minute) and where the truth lives (empyrean status). */
+ * hear: not systemctl jargon but what happens next (no permanent default — the fleet comes up
+ * cold, and the first choose/request pays the model load) and where the truth lives (status). */
 async function fleetLifecycle(verb: "start" | "stop" | "restart", port: number): Promise<number> {
   console.log(`${verb === "restart" ? "Restarting" : verb === "start" ? "Starting" : "Stopping"} ${PATHS.fleetUnit}…`)
   const rc = await systemctlFleet(verb === "start" ? ["start"] : verb === "stop" ? ["stop"] : ["restart"])
@@ -216,7 +216,7 @@ async function fleetLifecycle(verb: "start" | "stop" | "restart", port: number):
     return 0
   }
   /* start/restart: wait briefly for the health endpoint, then set honest expectations —
-   * the load takes a minute or more, and the operator should know that's normal, not hung. */
+   * the first model load is minute-scale, and the operator should know that's normal, not hung. */
   let healthy = false
   /* health answers within a few seconds of process start on this engine — the warm LOAD is
    * the minute-scale part, and the message below already sets that expectation. */
@@ -230,7 +230,7 @@ async function fleetLifecycle(verb: "start" | "stop" | "restart", port: number):
   if (!healthy) {
     console.log("… server process is up but health hasn't answered yet — the engine is still initializing.")
   } else {
-    console.log("✔ server up — the pinned resident now warm-loads (about a minute, cache-restored).")
+    console.log("✔ server up cold — choose a model or send traffic; the first load is minute-scale.")
   }
   console.log("  Truth lives at: empyrean status    deep view: journalctl --user -u " + PATHS.fleetUnit + " -f")
   return 0

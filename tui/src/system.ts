@@ -3766,7 +3766,7 @@ EnvironmentFile=-${PATHS.envFile}
 ExecStart=/usr/bin/env node --no-warnings ${radtuiEntry} start ${execFlags}
 ExecStop=/usr/bin/env node --no-warnings ${radtuiEntry} stop
 TimeoutStartSec=180
-TimeoutStopSec=45
+TimeoutStopSec=150
 Restart=on-failure
 RestartSec=5
 
