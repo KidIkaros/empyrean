@@ -9,12 +9,25 @@
 import { spawn } from "node:child_process"
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { confirm, multiselect, select, spinner, text } from "tui/prompt"
 import { emptyFlame, fg, flameDivider, glyphs, tokens } from "../theme.ts"
 import { probeGpu, probeHarnesses, probeToolchain, probeDiskGiB, scanForModels, tryExec, type DiscoveredModel, type GpuFact, type HarnessFact, type ToolchainFact } from "./probe.ts"
+import { parseFleetYamlModels } from "../system.ts"
+import { PATHS } from "../config.ts"
 import { harnessWriters, endpointCard, type FleetEndpoint } from "./harnesses.ts"
+import {
+  bestPerKey,
+  buildSubmission,
+  fetchBoard,
+  measureDecodeSeries,
+  probeGfxArch,
+  recordPrompted,
+  shouldPrompt,
+  surpassCheck,
+  type LeaderboardState,
+} from "../leaderboard.ts"
 import { CHAPTER_ORDER, loadState, markComplete, remainingChapters, saveState, type ChapterId, type WizardState } from "./state.ts"
 import { isValidEndpoint, meshState, parseVallumLine, renderConnectUnit, renderServeUnit } from "./mesh.ts"
 
@@ -647,7 +660,155 @@ async function chapterCeremony(ctx: WizardRun): Promise<ChapterResult> {
   console.log(stone("  those are your GPU's words, in your house, under your keys."))
   console.log(`  ${ember(bold("empyrean is built for the hardware they ignored."))}`)
   console.log()
+  await leaderboardMoment(ctx, state.facts.fleetModel ?? "")
   return { ok: true }
+}
+
+/* the leaderboard moment: measure what this machine actually does, compare it
+ * against the community board, and — when it wins or fills a gap — offer to
+ * contribute. everything degrades silently: this is a bonus, never a blocker.
+ * upload is ALWAYS intentional — yes-mode notes and moves on, exactly like
+ * conversion: no network act of publication happens on a default. */
+async function leaderboardMoment(ctx: WizardRun, fleetModel: string): Promise<void> {
+  const { state, yes } = ctx
+  const endpoint = "http://127.0.0.1:8098"
+  const model = fleetModel.replace(/\.rad$/, "")
+  if (!model) return
+  const spin = spinner({ message: "measuring what your gpu actually does — fixed prompt, greedy, four runs" })
+  const measured = await measureDecodeSeries({ endpoint, model })
+  if (!measured) {
+    spin.stop("measurement inconclusive — the board moment passes")
+    return
+  }
+  spin.stop(`measured ${medianOf(measured.samples).toFixed(1)} tok/s median over ${measured.samples.length} runs`)
+  const arch = probeGfxArch()
+  if (!arch) {
+    console.log(stone("  gpu arch unknown (no rocminfo) — the board comparison cannot key this machine"))
+    return
+  }
+  const reports = await fetchBoard()
+  const board = bestPerKey(reports)
+  const verdict = surpassCheck(board, { arch, model, decodeMedian: medianOf(measured.samples) })
+  if (verdict.kind === "surpass") {
+    console.log()
+    console.log(`  ${ember(glyphs.active)} ${bold("this beats the community best")} — ${verdict.measured.toFixed(1)} vs ${verdict.standing.toFixed(1)} tok/s on ${arch} (+${verdict.deltaPct.toFixed(0)}%)`)
+  } else if (verdict.kind === "new-key") {
+    console.log()
+    console.log(`  ${ember(glyphs.active)} ${bold("no measurement exists for this arch × model")} — yours would be the first`)
+  } else {
+    console.log(stone(`  the community best for this arch × model stands at ${verdict.kind === "below" ? verdict.standing.toFixed(1) : "?"} tok/s — yours is in good company`))
+    return
+  }
+  const lbState = loadLeaderboardState()
+  if (!shouldPrompt(lbState, verdict)) {
+    console.log(stone("  (contribution already offered for this key — not asking twice)"))
+    return
+  }
+  saveLeaderboardState(recordPrompted(lbState, verdict))
+  if (yes) {
+    console.log(stone("  --yes mode: noted, not uploaded. contribution is always an intentional act."))
+    return
+  }
+  const contribute = await confirm({
+    message: "contribute this measurement to the public leaderboard? (review the exact json first)",
+    defaultValue: true,
+  })
+  if (contribute !== true) {
+    console.log(stone("  kept local. the board is there when you want it."))
+    return
+  }
+  /* the serving truth, not a guess: the fleet entry the wizard's own tuning wrote.
+   * the kv dtype is part of what a config MEANS — a wrong one corrupts the board. */
+  const serving = parseFleetYamlModels(PATHS.fleetYaml).find((e) => (e.id ?? "").replace(/\.rad$/, "") === model || basename(e.radPath ?? "") === `${model}.rad`)
+  const handle = resolveHandle()
+  const { report, privacyProblems } = buildSubmission({
+    arch,
+    model,
+    gpuModel: state.facts.gpuModel ?? "AMD GPU",
+    vramTotalGiB: state.facts.vramGiB ?? undefined,
+    ctx: serving?.ctx ?? 65536,
+    kvDtype: (serving?.kv ?? "i4r") as never,
+    decode: measured.samples,
+    handle,
+    harnessLabel: "empyrean-tui wizard ceremony — fixed-prompt greedy series",
+  })
+  if (privacyProblems.length) {
+    console.log(crimson(`  privacy scan refused the submission: ${privacyProblems[0]} — report the bug, this should never happen`))
+    return
+  }
+  console.log()
+  console.log(stone("  exactly this json, nothing else:"))
+  console.log(stone(JSON.stringify(report, null, 2).split("\n").slice(0, 30).join("\n")))
+  console.log()
+  const action = await select({
+    message: "how to contribute it",
+    items: [
+      { value: "issue", label: "open a github issue with this report (uses gh cli)" },
+      { value: "save", label: "save the file locally — contribute it yourself later" },
+      { value: "skip", label: "actually, not now" },
+    ],
+  })
+  if (action === "issue") {
+    const ok = submitViaGhIssue(report)
+    console.log(ok
+      ? ember("  issue opened — a maintainer transcribes it into the board. thank you.")
+      : stone("  gh cli failed — the file is still saveable; re-run or save manually."))
+  } else if (action === "save") {
+    const dir = join(homedir(), ".config", "empyrean", "leaderboard")
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, `${report.id}.json`)
+    writeFileSync(file, JSON.stringify(report, null, 2) + "\n")
+    console.log(ember(`  saved ${file}`))
+    console.log(stone("  contribute it at github.com/KidIkaros/empyrean-leaderboard when ready"))
+  } else {
+    console.log(stone("  kept local."))
+  }
+}
+
+function medianOf(xs: number[]): number {
+  const s = [...xs].sort((a, b) => a - b)
+  const n = s.length
+  return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2
+}
+
+function leaderboardStatePath(): string {
+  return join(homedir(), ".config", "empyrean", "leaderboard-state.json")
+}
+
+function loadLeaderboardState(): LeaderboardState {
+  try {
+    const parsed = JSON.parse(readFileSync(leaderboardStatePath(), "utf8")) as LeaderboardState
+    if (Array.isArray(parsed.promptedKeys)) return parsed
+  } catch { /* absent or corrupt is an empty state — never a wizard failure */ }
+  return { promptedKeys: [] }
+}
+
+function saveLeaderboardState(state: LeaderboardState): void {
+  try {
+    writeFileSync(leaderboardStatePath(), JSON.stringify(state, null, 2) + "\n", { mode: 0o600 })
+  } catch { /* state persistence is best-effort — the prompt cadence degrades to ask-again */ }
+}
+
+function resolveHandle(): string {
+  try {
+    const out = tryExec("gh", ["api", "user", "--jq", ".login"], 8000)
+    const login = out?.trim()
+    if (login && /^[a-zA-Z0-9-]+$/.test(login)) return login
+  } catch { /* fall through */ }
+  return "anonymous"
+}
+
+function submitViaGhIssue(report: unknown): boolean {
+  const title = `report: ${(report as { key: { gpu_arch: string; model: string } }).key.gpu_arch} × ${(report as { key: { model: string } }).key.model}`
+  const bodyFile = join(homedir(), ".config", "empyrean", "leaderboard", `issue-${(report as { id: string }).id}.md`)
+  try {
+    mkdirSync(dirname(bodyFile), { recursive: true })
+    writeFileSync(bodyFile, `measurement report — please transcribe into reports/\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\`\n`)
+    const out = tryExec("gh", ["issue", "create", "--repo", "KidIkaros/empyrean-leaderboard", "--title", title, "--body-file", bodyFile], 20000)
+    return Boolean(out && out.includes("github.com"))
+  } catch {
+    return false
+  }
 }
 
 /* ---------- the orchestrator ---------- */
