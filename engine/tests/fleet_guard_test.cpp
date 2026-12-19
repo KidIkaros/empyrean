@@ -519,6 +519,14 @@ struct FleetWaitOrderTestAccess {
         a->pinned.store(true);
         a->pools_held.store(too_much);
         CHECK(!fleet.never_fits(*b, 1).empty());
+
+        /* The verdict is operator-facing truth: it names the pinned keeper and what it holds,
+         * and carries the remedy — a memory refusal whose cause is the operator's own choice
+         * must say so, or it reads as the fleet breaking rather than the pin holding. */
+        const std::string verdict = fleet.never_fits(*b, 1);
+        CHECK(verdict.find("'a'") != std::string::npos);
+        CHECK(verdict.find("pinned") != std::string::npos);
+        CHECK(verdict.find("choose") != std::string::npos);
     }
 };
 

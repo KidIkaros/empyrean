@@ -2211,16 +2211,44 @@ std::string Fleet::never_fits(const Model& m, int64_t need) {
     std::lock_guard<std::recursive_mutex> room(room_mu_);
     std::lock_guard<std::mutex> lk(mu_);
     int64_t kept = 0;
-    for (auto& o : models_)
-        if (o.get() != &m &&
-            (o->pinned.load(std::memory_order_acquire) || o->entry.priority > m.entry.priority))
-            kept += std::max(o->engine ? o->engine->host_pinned_bytes() : 0, o->pools_held.load());
+    std::string pinned_keeper, priority_keeper;
+    int64_t pinned_holds = 0, priority_holds = 0;
+    for (auto& o : models_) {
+        if (o.get() == &m) continue;
+        const bool immune =
+            o->pinned.load(std::memory_order_acquire) || o->entry.priority > m.entry.priority;
+        if (!immune) continue;
+        const int64_t holds = std::max(o->engine ? o->engine->host_pinned_bytes() : 0,
+                                       o->pools_held.load());
+        kept += holds;
+        if (o->pinned.load(std::memory_order_acquire)) {
+            if (pinned_keeper.empty()) pinned_keeper = o->entry.name;
+            pinned_holds += holds;
+        } else {
+            if (priority_keeper.empty()) priority_keeper = o->entry.name;
+            priority_holds += holds;
+        }
+    }
     const int64_t most =
         host_available() + host_held() - host_reserve_.load() - kept - host_floor_;
     if (need <= most) return {};
-    return "it pins " + humanb(need) + " of host memory and at most " +
-           humanb(std::max<int64_t>(most, 0)) + " could ever be made free above the host's floor (" +
-           humanb(host_floor_) + ", memory.host-floor-mib)";
+    std::string why = "it pins " + humanb(need) + " of host memory and at most " +
+                      humanb(std::max<int64_t>(most, 0)) +
+                      " could ever be made free above the host's floor (" + humanb(host_floor_) +
+                      ", memory.host-floor-mib)";
+    /* The operator-facing truth: a refusal caused by the pin is the choice holding, not the fleet
+     * breaking — name the keeper and the remedy. Pinned outranks priority in the telling because
+     * only the pin is the operator's own act; priority keepers are fleet policy and yield to a
+     * deliberate choose. */
+    if (!pinned_keeper.empty())
+        why += "; '" + pinned_keeper + "' is the chosen resident (pinned, counting " +
+               humanb(pinned_holds) + ") — to run '" + m.entry.name +
+               "', choose it deliberately and the pinned model retires gracefully"
+               " (POST /admin/models/" + m.entry.name + "/choose, or activate it in the TUI)";
+    else if (!priority_keeper.empty())
+        why += "; higher-priority '" + priority_keeper + "' counts " + humanb(priority_holds) +
+               " — free host memory, or choose '" + m.entry.name + "' deliberately";
+    return why;
 }
 
 /* Room to pin `need` during a load. As in the load's first wait, beside another load in flight
@@ -3114,7 +3142,12 @@ void Fleet::load_op(Model& m) {
              * room with every model it may take from unloaded fails at once, evicting nothing. */
             if (std::string w = never_fits(m, pools); !w.empty()) {
                 room.unlock();
-                fail(m, w, "unsupported");
+                /* insufficient_memory, not unsupported: the model IS supported — the host is
+                 * short NOW, and memory conditions change. The code governs the front's retry
+                 * semantics: unsupported read as a permanent 500, where 503 + Retry-After is
+                 * the honest shape of a refusal the operator can act on (free memory, or
+                 * choose the model deliberately so the pin moves). */
+                fail(m, w, "insufficient_memory");
                 return;
             }
             int64_t free_host = 0;
