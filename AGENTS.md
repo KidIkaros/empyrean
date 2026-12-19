@@ -265,3 +265,28 @@
   repo's internal scripts/binaries, the `.rad` format name, `RADIANCE_*` env vars (the engine
   dual-reads), telemetry JSON keys, the HuggingFace org name. Internal identifiers are invisible;
   external contracts are load-bearing.
+
+## Onboarding wizard + design system (added 2026-12-18)
+
+- `empyrean-tui init [--resume] [--yes]` — the onboarding wizard in src/init/. Chapters:
+  preflight / engine / models / convert / tune / fleet / harnesses / identity / ceremony.
+  Idempotent and resumable; state in ~/.config/empyrean/init-state.json (0600).
+  `--yes` is the non-interactive scriptable path — it also wires ALL detected harnesses
+  without asking, so it is consent-by-flag. RADTUI_INIT_STATE overrides the state path in tests.
+- The ceremony chapter is load-bearing design, not decoration: onboarding ends in OUTPUT
+  (first inference against the live fleet), never in installation. Do not reorganize it away.
+- src/theme.ts is the design-token single source of truth: ember is the brand accent,
+  aegis is CONTRACTUALLY RESERVED for cryptographic/security surface (pins, handshakes,
+  tunnel state) — never use it decoratively. crimson is deliberately hue-shifted away from
+  ember so failure never reads as brand. The dashboard tokens live in dashboard/src/index.css
+  (--ember/--aegis/--stone, tailwind --color-* exposed); the old primary blue became aegis.
+- GPU probe truth: one AMD card is several PCI functions; only the real GPU carries
+  mem_info_vram_total — skip functions without it. pci.ids lags new silicon: rocm-smi
+  --showproductname is the naming authority when present.
+- fleet.yaml adoption rule: the wizard never writes a competing config — a deploy-dir
+  fleet.yaml is adopted as-is; fresh machines get ~/.config/empyrean/fleet.yaml.
+- Harness config writers are pure functions in src/init/harnesses.ts — hermes/aider are
+  line-aware text surgery (commented yaml, never round-tripped), opencode is json merge.
+  Backups (.pre-empyrean-bak) are automatic on every write.
+- pty-driving the tui/prompt raw-mode multiselect from script/expect layers does not work
+  reliably — verify wizard flows with --yes in a sandboxed HOME (os.homedir() follows $HOME).

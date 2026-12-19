@@ -147,6 +147,9 @@ Monitoring & Systemd Service:
     --port N                      Listen port (default: 8098)
 
 Diagnostics & Guides:
+  empyrean-tui init [--resume] [--yes]  Onboarding wizard — hardware scan, engine, models,
+                                  convert/tune to your GPU, harness wiring, mesh identity,
+                                  first-inference ceremony
   empyrean-tui doctor [--json]     Check empyrean-mesh, drives, VRAM/ports, Tailscale/UFW, Vallum PQC, OMH
   empyrean-tui --doctor                 Same as 'empyrean-tui doctor'
   empyrean-tui guide                    Print plain-English daily cheat sheet
