@@ -90,7 +90,7 @@ test("settings rows expose telemetry modes and keep debug probes behind the adva
 test("discoverPresets parses placement accurately and filterMatchingRecipes narrows recipes cleanly", () => {
   const presets = discoverPresets()
   assert.ok(presets.length >= 4)
-  const qwen38 = presets.find((p) => p.id === "qwen38")
+  const qwen38 = presets.find((p) => p.id === "qwen3.8-27b-iq3r-s-v4")
   assert.ok(qwen38)
   assert.equal(qwen38.friendlyName, "Qwen 3.8 27B (DFlash2)") // from fleet metadata display_name, not a hardcoded string
   assert.equal(qwen38.placement, "all_vram")
@@ -100,7 +100,7 @@ test("discoverPresets parses placement accurately and filterMatchingRecipes narr
   // The fleet-configured NVMe copy stays primary while the USB backup remains visible as a copy.
   const qwenFile = "qwen3.8-27b-iq3r-s-v4.rad"
   assert.equal(presets.filter((p) => basename(p.radPath) === qwenFile).length, 1)
-  const fleetQwen = parseFleetYamlModels(PATHS.fleetYaml).find((e) => e.id === "qwen38" || e.aliases.includes("qwen38"))
+  const fleetQwen = parseFleetYamlModels(PATHS.fleetYaml).find((e) => e.id === "qwen3.8-27b-iq3r-s-v4")
   assert.ok(fleetQwen)
   assert.equal(qwen38.radPath, fleetQwen.radPath)
   // canonical is empyrean post-rebrand-migration; the radiance spelling is the
@@ -798,7 +798,11 @@ test("parseRadianceStats detects stalls/evictions, generateSystemdUnit renders c
 test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed rendering, and CLI parity work cleanly", () => {
   const fleetYaml = parseFleetYamlModels(PATHS.fleetYaml)
   assert.ok(fleetYaml.length >= 4)
-  assert.ok(fleetYaml.some((e) => e.id === "qwen3.8-27b-iq3r-s-v4" && e.aliases.includes("qwen38")))
+  assert.ok(fleetYaml.some((e) => e.id === "qwen3.8-27b-iq3r-s-v4"))
+  /* operator posture 2026-12-20: aliases are deprecated system-wide — you run what you
+   * choose, and every model's only name is its canonical one. This test reads the real
+   * production fleet.yaml, so it is the standing guard of that deprecation. */
+  assert.equal(fleetYaml.filter((e) => e.aliases.length > 0).length, 0, "aliases are deprecated: fleet.yaml must carry none")
 
   const ctx = createAppContext()
   ctx.telemetry.serverRunning = true
@@ -819,8 +823,8 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   assert.equal(visibleAll.some((p) => p.id === "fleet"), false)
   ctx.models.filterQuery = "gemma4"
   const filtered = getVisiblePresets(ctx.models)
-  assert.ok(filtered.some((p) => p.id === "gemma4"))
-  assert.equal(filtered.some((p) => p.id === "qwen38"), false)
+  assert.ok(filtered.some((p) => p.id === "gemma4-e4b-w4a8"))
+  assert.equal(filtered.some((p) => p.id === "qwen3.8-27b-iq3r-s-v4"), false)
   ctx.models.filterQuery = ""
 
   const app = createTestApp({
@@ -1373,7 +1377,7 @@ test("activating a model never stops an unidentified server (the fleet-killer re
   })
   app.settle()
 
-  const preset = ctx.models.presets.find((p) => p.id === "qwen38") ?? ctx.models.presets[0]
+  const preset = ctx.models.presets.find((p) => p.id === "qwen3.8-27b-iq3r-s-v4") ?? ctx.models.presets[0]
   assert.ok(preset, "library fixture must contain a preset")
   ctx.models.selectedId = preset.id
   app.settle()
@@ -1422,7 +1426,7 @@ function appWithTelemetry(mutate: (ctx: ReturnType<typeof createAppContext>) => 
 }
 
 function selectAndStart(ctx: ReturnType<typeof createAppContext>, app: ReturnType<typeof createTestApp>) {
-  const preset = ctx.models.presets.find((p) => p.id === "qwen38") ?? ctx.models.presets[0]
+  const preset = ctx.models.presets.find((p) => p.id === "qwen3.8-27b-iq3r-s-v4") ?? ctx.models.presets[0]
   ctx.models.selectedId = preset!.id
   app.settle()
   app.press("s")
@@ -1509,7 +1513,7 @@ test("initial selection lands on the resident model, not the first row", async (
   })
   app.settle()
   app.settle()
-  const gemmaPreset = ctx.models.presets.find((p) => p.id === "gemma4")
+  const gemmaPreset = ctx.models.presets.find((p) => p.id === "gemma4-e4b-w4a8")
   assert.ok(gemmaPreset, "gemma4 preset must exist in the fixture library")
   assert.equal(
     ctx.models.selectedId,

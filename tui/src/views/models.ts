@@ -180,9 +180,10 @@ export function renderModelsView(
     const sup = supportOf.get(p.id)
     if (sup && !sup.supported) return `✕ ${rawName} [UNSUPPORTED]`
     const state = fm.state.toLowerCase()
-    if (state === "resident" || state === "open") return `● ${rawName} [LIVE]`
-    if (state === "loading") return `◐ ${rawName} [LOADING]`
-    return `○ ${rawName} [STANDBY]`
+    const chosen = fm.pinned ? "·CHOSEN" : ""
+    if (state === "resident" || state === "open") return `● ${rawName} [LIVE${chosen}]`
+    if (state === "loading") return `◐ ${rawName} [LOADING${chosen}]`
+    return `○ ${rawName} [STANDBY${chosen}]`
   }
 
   const listItems = visible.map((p) => ({

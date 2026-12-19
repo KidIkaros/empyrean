@@ -220,7 +220,7 @@ export function createAppActions(
             serverHost: resolveBindHost(ctx.userConfig.bindMode, ctx.telemetry),
             serverPort: ctx.userConfig.port,
           }
-          void manageFleetModel(ctx.userConfig, warmTel, autoWarmFleetId, "load").then((res) => {
+          void manageFleetModel(ctx.userConfig, warmTel, autoWarmFleetId, "choose").then((res) => {
             ctx.models.busyMessage = res.ok ? "" : `Warm failed: ${res.message}`
             if (res.ok) {
               if (ctx.models.returnToNetworkAfterStart) {
@@ -292,7 +292,7 @@ export function createAppActions(
       if (v.found) {
         ctx.models.busyMessage = `Warming ${friendly} into VRAM...`
         hooks?.redraw?.()
-        const res = await manageFleetModel(ctx.userConfig, ctx.telemetry, v.entryId, "load")
+        const res = await manageFleetModel(ctx.userConfig, ctx.telemetry, v.entryId, "choose")
         ctx.models.busyMessage = ""
         void triggerTelemetryRefresh()
         notify(res.ok ? `${friendly} is live!` : `Could not warm ${friendly}: ${res.message}`)
@@ -353,12 +353,12 @@ export function createAppActions(
           notify(`${friendly} is still loading into VRAM...`)
           return
         }
-        ctx.models.busyMessage = `Warming ${friendly} into VRAM...`
-        notify(`Warming ${friendly} into VRAM...`)
-        void manageFleetModel(ctx.userConfig, ctx.telemetry, fm.id, "load").then((res) => {
-          ctx.models.busyMessage = res.ok ? "" : `Warm failed: ${res.message}`
+        ctx.models.busyMessage = `Choosing ${friendly} — cold load ~1 min...`
+        notify(`Choosing ${friendly} — yours alone once resident, nothing evicts it`)
+        void manageFleetModel(ctx.userConfig, ctx.telemetry, fm.id, "choose").then((res) => {
+          ctx.models.busyMessage = res.ok ? "" : `Choose failed: ${res.message}`
           void triggerTelemetryRefresh()
-          notify(res.ok ? `${friendly} is live!` : `Could not warm ${friendly}: ${res.message}`)
+          notify(res.ok ? `${friendly} is live — pinned as your choice` : `Could not choose ${friendly}: ${res.message}`)
         })
         return
       }

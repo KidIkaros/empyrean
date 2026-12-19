@@ -19,6 +19,7 @@ function snap(models: Array<[string, string]>, uptimeS = 100): FleetSnapshot {
       waiting: 0,
       aliases: [],
       placement: "",
+      pinned: false,
     })),
   }
 }

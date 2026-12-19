@@ -130,6 +130,7 @@ export interface FleetModelInfo {
   aliases: string[]
   placement: string
   loadPhase?: string
+  pinned: boolean
 }
 
 export interface FleetSnapshot {
@@ -460,6 +461,7 @@ export function parseFleetStatus(raw: unknown): FleetSnapshot | null {
       aliases: Array.isArray(m.aliases) ? m.aliases.filter((a): a is string => typeof a === "string") : [],
       placement: typeof m.placement === "string" ? m.placement : "",
       loadPhase: typeof lp?.phase === "string" ? lp.phase : undefined,
+      pinned: m.pinned === true,
     })
   }
   return {
@@ -2954,14 +2956,14 @@ export async function manageFleetModel(
   cfg: RadTuiUserConfig,
   tel: TelemetrySnapshot,
   modelId: string,
-  action: "load" | "unload" | "park",
+  action: "load" | "unload" | "park" | "choose",
 ): Promise<{ ok: boolean; status: number; message: string }> {
   const port = tel.serverRunning && tel.serverPort > 0 ? tel.serverPort : cfg.port
   const probeHost = getLocalProbeHost(tel.serverHost)
   const headers: Record<string, string> = {}
   const apiKey = resolveRadianceApiKey(cfg.apiKey)
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`
-  const timeoutMs = action === "load" ? 310_000 : 45_000
+  const timeoutMs = action === "load" || action === "choose" ? 310_000 : 45_000
   try {
     const resp = await fetch(
       `http://${probeHost}:${port}/admin/models/${encodeURIComponent(modelId)}/${action}`,
