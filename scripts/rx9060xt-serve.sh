@@ -13,6 +13,14 @@ fi
 RADIANCE_HOME="${EMPYREAN_HOME:-${RADIANCE_HOME:-$REPO_ROOT/build/radiance_home}}"
 DEPLOY_DIR="$REPO_ROOT/deploy/rx9060xt"
 
+# fleet.yaml resolution: the XDG canonical home wins when present — fresh wizard-driven
+# installs write ~/.config/empyrean/fleet.yaml and never touch the repo; deployments that
+# predate the wizard keep their in-repo file because no XDG copy exists to shadow it.
+fleet_yaml_path() {
+  local xdg="$HOME/.config/empyrean/fleet.yaml"
+  if [[ -f "$xdg" ]]; then printf '%s' "$xdg"; else printf '%s' "$DEPLOY_DIR/fleet.yaml"; fi
+}
+
 # Operator secrets (API key for non-loopback binds) — 0600 file, never committed.
 # empyrean config home first, radiance as the pre-rebrand fallback.
 for secrets in "$HOME/.config/empyrean/fleet.env" "$HOME/.config/radiance/fleet.env"; do
@@ -347,7 +355,7 @@ cmd_check() {
   local target="${1:-qwen38}"
   local base_yaml=""
   case "$target" in
-    fleet|all|multi) base_yaml="$DEPLOY_DIR/fleet.yaml" ;;
+    fleet|all|multi) base_yaml="$(fleet_yaml_path)" ;;
     gemma4|gemma4-e4b) base_yaml="$DEPLOY_DIR/gemma4-e4b-highctx.yaml" ;;
     qwen38|qwen3.8|qwen3.8-27b) base_yaml="$DEPLOY_DIR/qwen3.8-27b-highctx.yaml" ;;
     qwen4|qwen4-35b|qwen4-iq6r) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml" ;;
@@ -406,7 +414,7 @@ cmd_start() {
   local base_yaml=""
   local rad_path=""
   case "$target" in
-    fleet|all|multi) base_yaml="$DEPLOY_DIR/fleet.yaml" ;;
+    fleet|all|multi) base_yaml="$(fleet_yaml_path)" ;;
     gemma4|gemma4-e4b) base_yaml="$DEPLOY_DIR/gemma4-e4b-highctx.yaml" ;;
     qwen38|qwen3.8|qwen3.8-27b) base_yaml="$DEPLOY_DIR/qwen3.8-27b-highctx.yaml" ;;
     qwen4|qwen4-35b|qwen4-iq6r) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml" ;;
@@ -611,7 +619,7 @@ cmd_reload() {
   fi
   local base_yaml=""
   case "$target" in
-    fleet|all|multi) base_yaml="$DEPLOY_DIR/fleet.yaml" ;;
+    fleet|all|multi) base_yaml="$(fleet_yaml_path)" ;;
     gemma4|gemma4-e4b) base_yaml="$DEPLOY_DIR/gemma4-e4b-highctx.yaml" ;;
     qwen38|qwen3.8|qwen3.8-27b) base_yaml="$DEPLOY_DIR/qwen3.8-27b-highctx.yaml" ;;
     qwen4|qwen4-35b|qwen4-iq6r) base_yaml="$DEPLOY_DIR/qwen4-35b-iq6r-highctx.yaml" ;;
