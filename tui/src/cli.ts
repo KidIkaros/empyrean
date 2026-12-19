@@ -73,141 +73,95 @@ function colorize(enable: boolean, code: string, s: string): string {
 }
 
 export function formatHelpText(): string {
-  return `empyrean-tui — Empyrean Control Center & Post-Quantum Tunnel (RX 9060 XT)
+  return `empyrean — the fleet's control surface (RX 9060 XT)
 
 Usage:
-  empyrean-tui                          Open the 6-Tab Workspace TUI (1-6 Tabs, Ctrl+K Palette, ? Help)
+  empyrean                              Open the workspace TUI (tabs 1-6, Ctrl+K palette, ? help)
 
-Server & Model Lifecycle:
-  empyrean-tui start [preset]           Start Empyrean (interactive picker if preset omitted)
-    --tailnet                     Bind directly to Tailscale IP (100.x.y.z) for tailnet clients
-    --lan                         Bind 0.0.0.0 (reachable on LAN IP + Tailscale IP + localhost)
-    --localhost                   Bind 127.0.0.1 only (private to this machine)
-    --host ADDR                   Bind IP override (default from bindMode: localhost/tailnet/lan)
-    --port N                      Port override (default 8098)
-    --ctx N                       Context window override (default 65536)
-    --kv i8|i4r|bf16              KV cache quantization override
-    --api-key KEY                 Require Bearer password (passed via RADIANCE_API_KEY env)
-  empyrean-tui stop [--force]           Cleanly stop Empyrean and free GPU VRAM
-  empyrean-tui status [--json]          Show running state, VRAM, live /stats, Tailscale, Tunnel & URLs
-  empyrean-tui test                     Run live /health, /v1/models, /stats, and 1-shot reply test
+Everyday lifecycle — the fleet is systemd-owned and self-healing:
+  empyrean start                        Bring the fleet up (the pinned resident warm-loads in about a minute)
+  empyrean stop                         Graceful stop — prefix cache saved, VRAM released in seconds
+  empyrean restart                      The one you wanted: cache-saving stop + supervised start
+  empyrean status [--json]              Running state, residents, VRAM, live stats, tunnel, URLs
+  empyrean doctor [--json]              Diagnose engine, drives, ports, keyring, mesh, memory posture
+  empyrean test                         Live health/models/stats + one-shot inference proof
 
-OMH (oh-my-hermes) Synergy:
-  empyrean-tui omh [preset] [opts]      Start model (if needed), launch local OMH/Hermes, clean stop on exit
-    --keep-alive                  Leave Empyrean running after OMH exits
-    --profile PATH                Use specific HERMES_HOME (default ~/.hermes/profiles/omh-tui)
-    -- <hermes-args>              Pass extra flags directly to 'hermes chat' (e.g. -- -Q -q "hi")
-  empyrean-tui hermes ...               Alias for 'empyrean-tui omh'
-  empyrean-tui omh-snippet              Print YAML snippets for local & second-workstation OMH config.yaml
+Your models — canonical names only; what you choose is what runs:
+  empyrean fleet status                 Residents, states, queues — the chosen one shows CHOSEN
+  empyrean fleet choose <model-id>      The atomic switch: your choice pins, the rest retire gracefully.
+                                        The first inference joins the warm load — nothing else to manage.
+  empyrean fleet reload                 Hot-reload fleet.yaml without dropping clients
+  empyrean fleet warm|park|unload <id>  Manual residency control (choose covers the normal case)
+  empyrean models                       Scan drives for .rad containers and convertible weights
 
-Endpoints, Vallum PQC Tunnel & Agent Tools:
-  empyrean-tui url                      Print OpenAI /v1, Anthropic /v1/messages, Dashboard /, and OMH cmds
-  empyrean-tui tunnel status [--json|--full-pin|--pin-only]
-                                  Show native empyrean-mesh Vallum 0x0007 identity pin, peers & tunnel status
-  empyrean-tui tunnel allow <pin>       Authorize a remote workstation's vallum1:0007:... identity pin
-  empyrean-tui tunnel serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon]
-                                  Start post-quantum encrypted reverse proxy (decaf448+sntrup761+HQC)
-  empyrean-tui tunnel connect <host:port> --peer <pin> [--listen 127.0.0.1:8098]
-                                  Connect a workstation to a remote Empyrean server via Vallum 0x0007
-  empyrean-tui tunnel stop              Stop background Vallum PQC tunnel daemon
-  empyrean-tui https enable|disable|status [--https-port 8443]
-                                  Expose local :8098 over Tailscale TLS without changing port 443
-  empyrean-tui proxy start|stop|status  Manage named local URL (http://radiance.localhost:1355 via portless)
-  empyrean-tui mcp                      Run stdio MCP server (tui/agent) for driving a live empyrean-tui UI
+Harness & endpoints:
+  empyrean url                          OpenAI /v1, Anthropic, dashboard, and harness wiring info
+  empyrean omh [opts]                   Launch the hermes harness against the fleet
+  empyrean omh-snippet                  YAML snippets for harness config on both machines
 
-Multi-Model Auto-Switch & Native Tuning:
-  empyrean-tui fleet [status]           Inspect loaded/standby models, aliases, and live queues
-  empyrean-tui fleet warm|unload|park <model>
-                                  Pre-warm or unload a model immediately (free VRAM without exit)
-  empyrean-tui fleet reload             Hot-reload fleet.yaml via POST /admin/reload without dropping clients
-  empyrean-tui models [--json]          Scan local PC & SSDs for .rad containers + convertible HF/GGUF models
-  empyrean-tui autotune <model.rad> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx] [--json]
-                                  Run native rad-autotune on a .rad (and register for auto-switch)
+Mesh — the post-quantum bridge to your other machines:
+  empyrean mesh                         Pair this machine, guided
+  empyrean tunnel status                Identity pin, peers, tunnel health
+  empyrean tunnel allow <pin>           Authorize a workstation's identity pin
+  empyrean tunnel serve|connect|stop    Manual tunnel control (normally systemd-run)
 
-Hugging Face Download, Hardware Fit & Conversion:
-  empyrean-tui fit [--perfect|--runnable|--all] [--source all|rad|local|installed] [--sort score|tps|mem|params] [--search Q] [--ctx 65536] [--raw] [--json]
-                                  llmfit-style hardware scoring (Auto-Tuned vs --raw) for 35+ Empyrean HF repos + local drives
-  empyrean-tui search <query> [--limit N]  Search Hugging Face repos ([RAD] vs [AUTO-CONVERT])
-  empyrean-tui download <org/repo>      Download via hf CLI; auto-converts non-.rad weights to .rad
-    --file FILE                   Pick a specific .gguf or .rad file inside the repo
-    --recipe NAME                 Override recipe file (default: auto-matched or pack-as-is)
-    --ctx N                       Target context length for conversion (default 65536)
-    --no-convert                  Download raw weights without converting to .rad
-    --dest DIR                    Custom download folder (default USB SSD hf-downloads/)
-    --dry-run                     Inspect repo format, size & conversion plan without downloading
-    --force                       Download even if matching .rad already exists locally
+Models in the making:
+  empyrean fit [--json]                 Hardware-fit scoring for HF repos and local drives
+  empyrean search <query>               Search Hugging Face ([RAD] vs [AUTO-CONVERT])
+  empyrean download <org/repo>          Download and convert to .rad
+  empyrean autotune <model.rad>         Generate optimal config, update fleet.yaml, hot-reload
+  empyrean convert ...                  Conversion pipeline access
 
-Monitoring & Systemd Service:
-  empyrean-tui watch [--once] [--interval 2] [--lines 8]
-                                  Stream live GPU VRAM, /stats queue/stalls, and log tail
-  empyrean-tui service <action>         install|start|stop|status|uninstall radtui-radiance.service
-    --fleet                       Enable native multi-model scheduler daemon under systemd
-    --preset ID                   Preset to run under systemd (default: qwen38)
-    --tailnet | --lan | --localhost
-    --port N                      Listen port (default: 8098)
+Diagnostics deep-cuts:
+  empyrean watch [--once]               Live VRAM, queue stalls, log tail
+  empyrean init [--resume]              Onboarding wizard
+  empyrean guide                        Plain-English daily cheat sheet
+  empyrean --version                    Version
 
-Diagnostics & Guides:
-  empyrean-tui init [--resume] [--yes]  Onboarding wizard — hardware scan, engine, models,
-                                  convert/tune to your GPU, harness wiring, mesh identity,
-                                  first-inference ceremony
-  empyrean-tui mesh                     Pair this machine into the mesh — host or join, guided
-  empyrean-tui doctor [--json]     Check empyrean-mesh, drives, VRAM/ports, Tailscale/UFW, Vallum PQC, OMH
-  empyrean-tui --doctor                 Same as 'empyrean-tui doctor'
-  empyrean-tui guide                    Print plain-English daily cheat sheet
-  empyrean-tui --check                  Print compact JSON environment summary
-  empyrean-tui --version                Print the installed empyrean-tui version
-  empyrean-tui --help                   Show this help`
+The truths worth knowing:
+  • The fleet self-heals: if the server dies, systemd restarts it (bounded: 3 tries per 10min).
+  • The pinned resident is immune to eviction and idle-unload — only your choose moves it.
+  • A refusal that names the chosen resident is the fleet working as designed, not breaking:
+    choose the model you want and the pin retires gracefully.
+  • journalctl --user -u empyrean-fleet -f is the live deep view.`
 }
 
 export function formatGuideText(): string {
   return `====================================================================
-  Empyrean & OMH Quick Cheat Sheet (RX 9060 XT · 16 GiB VRAM)
+  Empyrean daily cheat sheet — the canonical era (RX 9060 XT)
 ====================================================================
 
-1. Best Daily Models (Native Auto-Switch & Idle VRAM Unload Included)
-   • qwen38    Qwen 3.8 27B + DFlash2  [★ Best for OMH & coding]
-               Fits 100% in VRAM at 64K ctx · 62-82 tok/s · passes OMH 3/3
-               Always pass '--reasoning medium' (empyrean-tui omh adds it automatically!)
-   • gemma4    Gemma 4 E4B W4A8        [⚡ Fastest / lightest · Text + Vision]
-               ~64 tok/s at 64K ctx · 10.5 GB container · ~5s cold prefill
-   • qwen4-df2 Qwen 4 35B MoE DFlash2  [Large MoE, hybrid GPU + RAM]
-   • qwen4     Qwen 4 35B MoE MTP      [Large MoE, hybrid GPU + RAM]
+1. The fleet is infrastructure now
+   empyrean start | stop | restart     Lifecycle — systemd-owned, self-healing
+   empyrean status                     Residents, VRAM, queues, tunnel — the truth at a glance
+   empyrean doctor                     When something smells wrong, start here
+   journalctl --user -u empyrean-fleet -f   The live deep view
 
-2. Everyday OMH & Multi-Model Flow
-   empyrean-tui start qwen38                 Starts daemon & warms Qwen 3.8 (auto-swaps/unloads idle VRAM)
-   empyrean-tui fleet status | reload        Inspect resident/standby models or hot-reload fleet.yaml
-   empyrean-tui https enable                 Expose HTTPS URL via Tailscale (:8443 -> :8098)
-   empyrean-tui omh qwen38                   Start Qwen 3.8 27B -> open OMH -> auto-stop on exit
-   empyrean-tui omh qwen38 --keep-alive      Keep Empyrean loaded after OMH exits
-   empyrean-tui stop                         Stop Empyrean manually and free GPU VRAM
+2. Your models — canonical names, you run what you choose
+   empyrean fleet status               The chosen resident shows CHOSEN
+   empyrean fleet choose <model-id>    The atomic switch — pin moves, rest retire gracefully.
+                                       First inference joins the warm load; nothing to manage.
+   In the harness you just pick the model and talk — the choice follows automatically.
 
-3. Server Management & Live Check
-   empyrean-tui start                        Pick a model interactively and start in background
-   empyrean-tui status                       Check running model, GPU VRAM, and live tok/s + KV cache
-   empyrean-tui watch [--once]               Live monitor: VRAM, /stats queue/stalls & log tail
-   empyrean-tui test                         Verify /health, /v1/models, and measure TTFT + tok/s
-   empyrean-tui url                          Print OpenAI /v1, Anthropic /v1/messages & Dashboard / URLs
+3. The truths that save you confusion
+   • The pinned resident never evicts, never idle-unloads — only your choose moves it.
+   • A refusal naming the chosen resident is the fleet WORKING, not breaking:
+     choose the model you want, or free host memory.
+   • qwen4-35b-a3b-disciplined-i4r is the flagship — 128k context, prefix-cached,
+     faster than the small models it once shared the box with.
+   • Aliases are deprecated — every model's only name is its canonical one.
 
-4. Second Workstation OMH Setup (Home LAN / Vallum PQC 0x0007 / Tailscale)
-   a) Open Tab [2] Access (or press Ctrl+K) -> pick Home LAN or Vallum PQC
-   b) For post-quantum tunnel: empyrean-tui tunnel serve --daemon  (client: empyrean-tui tunnel connect <ip>:9443 --peer <pin>)
-   c) Export RADIANCE_API_KEY="your-secret" (never stored in YAML!)
-   d) Print exact remote commands & YAML config:
-      empyrean-tui url
-      empyrean-tui omh-snippet
+4. Making models
+   empyrean search <query> | download <org/repo> | autotune <model.rad>
+                                  Find, pull, convert, tune — the pipeline wires itself into the fleet
 
-5. Named Local URL (portless), Service & Health Check
-   empyrean-tui proxy start                  Expose http://radiance.localhost:1355/v1 (no port hunting)
-   empyrean-tui service install              Install optional user systemd unit (radtui-radiance.service)
-   empyrean-tui doctor                       Diagnose drives, competing ports (8097/8099), UFW, OMH
-
-6. Download, Hardware Fit & Native Auto-Tuning (llmfit + PC/SSD Scan)
-   empyrean-tui fit                          Score 35+ official Empyrean HF repos + local models for your RX 9060 XT
-   empyrean-tui models                       Scan PC & mounted SSDs for all .rad & convertible models
-   empyrean-tui autotune <model.rad> --apply Generate optimal YAML, update fleet.yaml & hot-reload
-   empyrean-tui search "qwen4"               Search Hugging Face dynamically ([RAD] vs [AUTO-CONVERT])
-   empyrean-tui download org/model           Pull via hf CLI -> auto-converts -> autotunes cleanly`
+5. Harness & remote machines
+   empyrean url                        Endpoint wiring info
+   empyrean tunnel status              Mesh health and identity
+   skygyard reaches the fleet through its own loopback tunnel — same commands, same truth.
+`
 }
+
 
 function runScriptCommand(cmd: string, args: string[], envOverrides?: Record<string, string | undefined>): Promise<number> {
   return new Promise((resolve) => {
@@ -218,6 +172,68 @@ function runScriptCommand(cmd: string, args: string[], envOverrides?: Record<str
     child.on("close", (code) => resolve(code ?? 1))
     child.on("error", () => resolve(1))
   })
+}
+
+/** The fleet is systemd-owned (empyrean-fleet.service, 2026-12-20): the CLI's lifecycle verbs
+ * are the operator's thin surface over that ownership, never a parallel control plane. The
+ * systemctl binary is env-overridable for the test stub plane — same fleet-killer discipline
+ * as the serve script seam. */
+function systemctlFleet(args: string[]): Promise<number> {
+  return runScriptCommand(PATHS.systemctlBin, ["--user", ...args, PATHS.fleetUnit])
+}
+
+function captureCommand(cmd: string, args: string[]): Promise<{ code: number; out: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] })
+    let out = ""
+    child.stdout?.on("data", (b: Buffer) => { out += b.toString("utf8") })
+    child.stderr?.on("data", (b: Buffer) => { out += b.toString("utf8") })
+    child.on("close", (code) => resolve({ code: code ?? 1, out }))
+    child.on("error", () => resolve({ code: 1, out }))
+  })
+}
+
+async function fleetUnitState(): Promise<string> {
+  const r = await captureCommand(PATHS.systemctlBin, ["--user", "is-active", PATHS.fleetUnit])
+  return r.out.trim() || "unknown"
+}
+
+/** The lifecycle trio — one implementation, honest expectations. What the operator needs to
+ * hear: not systemctl jargon but what happens next (the pinned resident warm-loads in about
+ * a minute) and where the truth lives (empyrean status). */
+async function fleetLifecycle(verb: "start" | "stop" | "restart", port: number): Promise<number> {
+  console.log(`${verb === "restart" ? "Restarting" : verb === "start" ? "Starting" : "Stopping"} ${PATHS.fleetUnit}…`)
+  const rc = await systemctlFleet(verb === "start" ? ["start"] : verb === "stop" ? ["stop"] : ["restart"])
+  if (rc !== 0) {
+    console.error(`✖ systemctl ${verb} failed — the unit's own words:`)
+    const st = await captureCommand(PATHS.systemctlBin, ["--user", "status", PATHS.fleetUnit, "--no-pager", "-l"])
+    console.error(st.out.split("\n").slice(0, 12).join("\n"))
+    return rc
+  }
+  if (verb === "stop") {
+    console.log("✔ fleet stopped — VRAM releases within seconds; the prefix cache was saved on the way down.")
+    console.log("  Bring it back with: empyrean start")
+    return 0
+  }
+  /* start/restart: wait briefly for the health endpoint, then set honest expectations —
+   * the load takes a minute or more, and the operator should know that's normal, not hung. */
+  let healthy = false
+  /* health answers within a few seconds of process start on this engine — the warm LOAD is
+   * the minute-scale part, and the message below already sets that expectation. */
+  for (let i = 0; i < 8; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) })
+      if (r.ok) { healthy = true; break }
+    } catch { /* not yet */ }
+    await new Promise((r2) => setTimeout(r2, 1000))
+  }
+  if (!healthy) {
+    console.log("… server process is up but health hasn't answered yet — the engine is still initializing.")
+  } else {
+    console.log("✔ server up — the pinned resident now warm-loads (about a minute, cache-restored).")
+  }
+  console.log("  Truth lives at: empyrean status    deep view: journalctl --user -u " + PATHS.fleetUnit + " -f")
+  return 0
 }
 
 function captureStartScript(
@@ -455,6 +471,17 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
     }
   }
 
+  /* The systemd era: bare `start` and `start fleet` mean the supervised fleet — the operator's
+   * infrastructure, self-healing, not a script process that dies with its terminal. Explicit
+   * single-model/preset targets keep the legacy script path below (dev-mode operation). */
+  if (!target || target === "fleet") {
+    if (extraFlags.length || bindModeOverride) {
+      console.log("note: bind/port/ctx flags are script-era — the supervised fleet reads fleet.yaml.")
+      console.log("      edit deploy/rx9060xt/fleet.yaml then: empyrean fleet reload")
+    }
+    return fleetLifecycle("start", cfg.port)
+  }
+
   const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   if (bindModeOverride === "tailnet" && !tel.tailscaleIp) {
     console.error("Cannot bind --tailnet: Tailscale is offline or has no IP. Run 'tailscale up' or use '--lan'.")
@@ -572,9 +599,18 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
   return 0
 }
 
-export async function cmdStop(args: string[]): Promise<number> {
-  const force = args.includes("--force")
-  return runScriptCommand("bash", [PATHS.serveScript, "stop", ...(force ? ["--force"] : [])])
+export async function cmdStop(args: string[], port = 8098): Promise<number> {
+  if (args.includes("--script")) {
+    /* Escape hatch for an unsupervised stray generation — a server started outside systemd
+     * (dev work, pre-adoption generations). The supervised fleet never needs it. */
+    const force = args.includes("--force")
+    return runScriptCommand("bash", [PATHS.serveScript, "stop", ...(force ? ["--force"] : [])])
+  }
+  return fleetLifecycle("stop", port)
+}
+
+export async function cmdRestart(port: number): Promise<number> {
+  return fleetLifecycle("restart", port)
 }
 
 export async function cmdOmh(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
@@ -1060,7 +1096,7 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
   const sub = args[0] && !args[0].startsWith("-") ? args[0] : "status"
   const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   if (!tel.healthOk && !tel.serverRunning) {
-    console.error(`Empyrean does not appear to be running on port ${cfg.port}. Start Empyrean with: empyrean-tui start qwen38`)
+    console.error(`Empyrean does not appear to be running on port ${cfg.port}. Bring the fleet up with: empyrean start`)
     return 1
   }
 
@@ -1071,6 +1107,26 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
       return 0
     }
     console.error(`✖ Reload failed (HTTP ${res.status}): ${res.message}`)
+    return 1
+  }
+
+  if (sub === "choose") {
+    const targetArg = args[1]
+    if (!targetArg) {
+      console.error("Usage: empyrean fleet choose <model-id>")
+      console.error("  The fleet's atomic switch: your choice pins, everything else retires gracefully.")
+      return 1
+    }
+    const matched = tel.fleet?.models.find((m) => m.id === targetArg || m.aliases.includes(targetArg))
+    const modelId = matched?.id ?? targetArg
+    console.log(`Choosing ${modelId} — pinning it, retiring the rest gracefully…`)
+    const res = await manageFleetModel(cfg, tel, modelId, "choose")
+    if (res.ok) {
+      console.log(`✔ ${res.message}`)
+      console.log("  the first inference joins the warm load — a minute or so from cold, nothing to manage.")
+      return 0
+    }
+    console.error(`✖ choose failed (HTTP ${res.status}): ${res.message}`)
     return 1
   }
 
@@ -1104,8 +1160,9 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
     for (const m of tel.fleet.models) {
       const aliasStr = m.aliases.length > 0 ? ` · aliases: ${m.aliases.join(", ")}` : ""
       const phaseStr = m.loadPhase ? ` · phase: ${m.loadPhase}` : ""
+      const pinStr = (m as { pinned?: boolean }).pinned ? " · CHOSEN" : ""
       console.log(
-        `  ${m.id.padEnd(26)} state=${m.state.padEnd(8)} in_flight=${m.inFlight} waiting=${m.waiting}${phaseStr}${aliasStr}`,
+        `  ${m.id.padEnd(26)} state=${m.state.padEnd(8)} in_flight=${m.inFlight} waiting=${m.waiting}${phaseStr}${pinStr}${aliasStr}`,
       )
     }
     return 0
@@ -1503,7 +1560,11 @@ export async function dispatchCliSubcommand(
     return { handled: true, exitCode: code }
   }
   if (cmd === "stop") {
-    const code = await cmdStop(args.slice(1))
+    const code = await cmdStop(args.slice(1), cfg.port)
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "restart") {
+    const code = await cmdRestart(cfg.port)
     return { handled: true, exitCode: code }
   }
   if (cmd === "omh" || cmd === "hermes") {

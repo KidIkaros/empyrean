@@ -497,11 +497,12 @@ test("Home shows live /stats, Share shows OpenAI/Anthropic/Dashboard URLs, Docto
     assert.ok(["pass", "warn", "fail"].includes(c.status))
   }
 
-  assert.ok(formatHelpText().includes("empyrean-tui doctor"))
-  assert.ok(formatHelpText().includes("empyrean-tui omh"))
-  assert.ok(formatHelpText().includes("empyrean-tui watch"))
-  assert.ok(formatHelpText().includes("empyrean-tui service"))
-  assert.ok(formatGuideText().includes("qwen38"))
+  assert.ok(formatHelpText().includes("empyrean doctor"))
+  assert.ok(formatHelpText().includes("empyrean omh"))
+  assert.ok(formatHelpText().includes("empyrean watch"))
+  assert.ok(formatHelpText().includes("empyrean restart"))
+  assert.ok(formatGuideText().includes("qwen4-35b-a3b-disciplined-i4r"))
+  assert.ok(formatGuideText().includes("choose"))
 
   /* content assertion on the REAL script, not PATHS.serveScript: tests override the latter
    * with a no-op stub so no test can ever control a real server */
@@ -746,7 +747,7 @@ test("parseRadianceStats detects stalls/evictions, generateSystemdUnit renders c
   assert.equal(tlsInfo.httpsTailnetBaseUrl, "https://box.example.ts.net:8443/v1")
 
   const presets = discoverPresets()
-  assert.equal(presets[0]?.id, "qwen38")
+  assert.equal(presets[0]?.id, "qwen4-35b-a3b-disciplined-i4r") /* priority 10 sorts first in the canonical fixture-era */
   assert.equal(presets.some((p) => p.id === "fleet"), false)
 
   const sampleLog = [
@@ -866,11 +867,11 @@ test("Fleet switcher, dynamic fleet.yaml parsing, model filter, live HF feed ren
   assert.ok(dlScreen.includes("[GGUF · raw]"), `Expected [GGUF · raw] in:\n${dlScreen}`)
   assert.ok(dlScreen.includes("org/example-gguf-model"))
 
-  assert.ok(formatHelpText().includes("empyrean-tui models"))
-  assert.ok(formatHelpText().includes("empyrean-tui tunnel"))
-  assert.ok(formatHelpText().includes("empyrean-tui autotune"))
+  assert.ok(formatHelpText().includes("empyrean models"))
+  assert.ok(formatHelpText().includes("empyrean tunnel"))
+  assert.ok(formatHelpText().includes("empyrean autotune"))
   assert.ok(!formatHelpText().includes("Paid-API"))
-  assert.ok(formatGuideText().includes("empyrean-tui autotune"))
+  assert.ok(formatGuideText().includes("autotune"))
   assert.ok(!formatGuideText().includes("Paid-API"))
 })
 
@@ -980,10 +981,10 @@ test("LAN mode is not hijacked by Tailscale HTTPS, recipes parse $CALIB/--set fl
 
 test("CLI help & subcommand dispatch support empyrean-tui tunnel and empyrean-tui fit", async () => {
   const help = formatHelpText()
-  assert.ok(help.includes("empyrean-tui tunnel status"))
-  assert.ok(help.includes("empyrean-tui tunnel serve"))
-  assert.ok(help.includes("empyrean-tui tunnel connect"))
-  assert.ok(help.includes("empyrean-tui fit"))
+  assert.ok(help.includes("empyrean tunnel status"))
+  assert.ok(help.includes("empyrean tunnel serve"))
+  assert.ok(help.includes("tunnel serve|connect|stop"))
+  assert.ok(help.includes("empyrean fit"))
   assert.ok(help.includes("--raw"))
   const helpRes = await dispatchCliSubcommand(["--help"], DEFAULT_USER_CONFIG)
   assert.equal(helpRes.handled, true)

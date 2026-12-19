@@ -145,6 +145,8 @@ export const PATHS = {
       ? join(homedir(), ".local", "bin", "empyrean-mesh")
       : "empyrean-mesh",
   serveScript: process.env.RADTUI_SERVE_SCRIPT || join(RADIANCE_ROOT, "scripts", "rx9060xt-serve.sh"),
+  systemctlBin: process.env.RADTUI_SYSTEMCTL || "systemctl",
+  fleetUnit: process.env.RADTUI_FLEET_UNIT || "empyrean-fleet.service",
   radianceBin: join(RADIANCE_ROOT, "build", "bin", "empyrean"),
   radConvertBin: join(RADIANCE_ROOT, "build", "bin", "rad-convert"),
   radInfoBin: join(RADIANCE_ROOT, "build", "bin", "rad-info"),
