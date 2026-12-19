@@ -50,6 +50,7 @@ import {
   testRadianceApi,
   verifyFleetHasModel,
   type TelemetrySnapshot,
+  mergeTelemetrySnapshot,
 } from "./system.ts"
 import { createInitialChatState, renderChatView } from "./views/chat.ts"
 import {
@@ -246,7 +247,7 @@ async function runCli(): Promise<void> {
         passive: desiredMode === "passive",
       },
       (payload) => {
-        ctx.telemetry = radcorePayloadToTelemetry(payload, ctx.telemetry, portlessCached)
+        mergeTelemetrySnapshot(ctx, radcorePayloadToTelemetry(payload, ctx.telemetry, portlessCached))
         if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
         appRef?.redraw()
       },
@@ -285,7 +286,7 @@ async function runCli(): Promise<void> {
         } else if (fallbackAuthFailures > 0) {
           snap.authRequired = true
         }
-        ctx.telemetry = snap
+        mergeTelemetrySnapshot(ctx, snap)
       }
       if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
       appRef?.redraw()

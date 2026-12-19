@@ -9,7 +9,9 @@ import type { Frame } from "tui"
 import type { BindMode } from "./config.ts"
 import { PATHS, saveUserConfig } from "./config.ts"
 import { findRadcoreBin, runRadcorePreflight } from "./radcore.ts"
-import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, mergeEndpointRows, discoverPresets, getDisplayHost, manageFleetModel, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel } from "./system.ts"
+import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, mergeEndpointRows, discoverPresets, getDisplayHost, manageFleetModel, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel,
+  mergeTelemetrySnapshot,
+} from "./system.ts"
 import { getEffectiveQuantFlags } from "./views/convert.ts"
 import { loadDynamicFeed, rebuildDownloadPlan, startHfDownload } from "./views/download.ts"
 import { getHubFitRows } from "./views/hub.ts"
@@ -61,7 +63,7 @@ export function createAppActions(
       ctx.userConfig.portlessName,
       { includeApi: ctx.userConfig.telemetryMode !== "passive" },
     )
-    ctx.telemetry = snap
+    mergeTelemetrySnapshot(ctx, snap)
     if (getActiveWorkspaceTab(ctx.screen) === "logs") refreshLogsState(ctx.logs)
     hooks?.redraw?.()
   }

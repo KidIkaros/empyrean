@@ -469,6 +469,70 @@ export function parseFleetStatus(raw: unknown): FleetSnapshot | null {
   }
 }
 
+export interface FleetTransition {
+  modelId: string
+  kind: "ready" | "unloaded" | "failed"
+  from: string
+  to: string
+}
+
+/** Facts-only fleet lifecycle detection: which models changed serving state between
+ * two telemetry snapshots. Never infers cause — an unload surfaces as an unload whether
+ * the operator asked for it or an eviction took it; the pairing of events is the story.
+ * Silent classes by design: entering loading (an outcome will follow), models vanishing
+ * from the catalog (a config edit, not a lifecycle event), and everything-goes-cold at
+ * a server restart (uptime regression), which is noise rather than N separate events. */
+export function diffFleetTransitions(
+  prev: FleetSnapshot | null,
+  next: FleetSnapshot | null,
+): FleetTransition[] {
+  if (!prev || !next) return []
+  if (next.uptimeS < prev.uptimeS) return []
+  const prevStates = new Map(prev.models.map((m) => [m.id, m.state]))
+  const transitions: FleetTransition[] = []
+  for (const model of next.models) {
+    const before = prevStates.get(model.id)
+    if (before === undefined || before === model.state) continue
+    if (model.state === "resident" && before !== "resident") {
+      transitions.push({ modelId: model.id, kind: "ready", from: before, to: model.state })
+    } else if (model.state === "cold" && before === "resident") {
+      transitions.push({ modelId: model.id, kind: "unloaded", from: before, to: model.state })
+    } else if (model.state === "failed" && before !== "failed") {
+      transitions.push({ modelId: model.id, kind: "failed", from: before, to: model.state })
+    }
+  }
+  return transitions
+}
+
+/** One-line factual rendering for the toast layer: state arrows per model, several
+ * joined in one toast when a tick carries several (the eviction pair reads as what it
+ * is without any causal inference). Failures shout — a failed model means refused
+ * inference, which the operator must never learn about from their client instead. */
+export function formatFleetTransitions(transitions: FleetTransition[]): string {
+  return transitions
+    .map((t) => {
+      if (t.kind === "failed") return `${t.modelId} FAILED`
+      return `${t.modelId} ${t.from}→${t.to}`
+    })
+    .join(", ")
+}
+
+/** The one telemetry-merge semantics every snapshot landing point shares: detect fleet
+ * lifecycle transitions against the outgoing snapshot BEFORE overwriting, then carry the
+ * facts into the toast line. Silent eviction was the 2026-12-19 incident — the operator
+ * sees every load/unload/failure the moment telemetry knows it, whoever or whatever caused it. */
+export function mergeTelemetrySnapshot(
+  ctx: { telemetry: TelemetrySnapshot; toast: string; toastAt: number },
+  snap: TelemetrySnapshot,
+): void {
+  const transitions = diffFleetTransitions(ctx.telemetry.fleet, snap.fleet)
+  ctx.telemetry = snap
+  if (transitions.length > 0) {
+    ctx.toast = `fleet: ${formatFleetTransitions(transitions)}`
+    ctx.toastAt = Date.now()
+  }
+}
+
 export function parseTailscaleServeHttpsUrl(rawJson: string, localPort: number): string {
   try {
     const parsed = JSON.parse(rawJson) as {
