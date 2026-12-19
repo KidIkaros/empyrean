@@ -2296,6 +2296,67 @@ export function parseRadInfoOutput(text: string): RadInfoStructuralParse {
   }
 }
 
+export interface ContainerSupport {
+  supported: boolean
+  /** empty when supported; the plain-language why + remedy when not */
+  reason: string
+}
+
+/** Classify rad-info -v output for serveability on this box — pure, unit-tested.
+ *  The unsupported classes are engine-kernel facts, not file-format opinions:
+ *  a container the gfx1200 device bands cannot read fails at load with
+ *  'unsupported' no matter how healthy it looks structurally. */
+export function classifyRadInfoVerbose(text: string): ContainerSupport {
+  if (/ffn_\w*exps\.\d+\.weight\s+trellis:/m.test(text)) {
+    return {
+      supported: false,
+      reason:
+        "expert weights are trellis-encoded — this GPU's kernel bands cannot read that encoding (upstream radiance bug #1389). Remedy: reconvert from the source checkpoint in the convert kit; the trellis container itself cannot be transcoded.",
+    }
+  }
+  return { supported: true, reason: "" }
+}
+
+/* Detection results cached by realpath+mtime; scans prime async so the models
+ * view never blocks on a 14 MB rad-info dump. Unknown means not yet scanned —
+ * the view must not guess in either direction. */
+const supportCache = new Map<string, { mtimeMs: number; support: ContainerSupport }>()
+const supportInFlight = new Set<string>()
+
+export function containerSupportCached(radPath: string): ContainerSupport | null {
+  try {
+    const real = realpathSync(radPath)
+    const hit = supportCache.get(real)
+    if (!hit) return null
+    return hit.mtimeMs === statSync(real).mtimeMs ? hit.support : null
+  } catch {
+    return null
+  }
+}
+
+/** Fire-and-forget rad-info scan; the cache fills in behind the next repaint. */
+export function primeContainerSupport(radPath: string): void {
+  let real = radPath
+  try {
+    real = realpathSync(radPath)
+    if (!existsSync(real)) return
+    const mtimeMs = statSync(real).mtimeMs
+    const hit = supportCache.get(real)
+    if ((hit && hit.mtimeMs === mtimeMs) || supportInFlight.has(real)) return
+    supportInFlight.add(real)
+    execFileAsync(PATHS.radInfoBin, ["-v", real], { maxBuffer: 32 * 1024 * 1024, timeout: 20000 })
+      .then(({ stdout }) => {
+        supportCache.set(real, { mtimeMs, support: classifyRadInfoVerbose(stdout) })
+      })
+      .catch(() => {
+        /* unreadable or unparseable — leave unknown rather than misclassify */
+      })
+      .finally(() => supportInFlight.delete(real))
+  } catch {
+    // unmounted/inaccessible — no opinion
+  }
+}
+
 export interface RadContainerVerification {
   ok: boolean
   exists: boolean

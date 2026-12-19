@@ -6,6 +6,9 @@ import {
   assessKvCapacity,
   detectVramLeakSignature,
   buildEndpointInfo,
+  containerSupportCached,
+  primeContainerSupport,
+  type ContainerSupport,
   type FleetModelInfo,
   type PresetItem,
   type TelemetrySnapshot,
@@ -112,7 +115,23 @@ export function renderModelsView(
   const [leftRect, rightRect] = split(rect, "columns", [leftW, -1], 2)
   if (!leftRect || !rightRect) return
 
-  const visible = getVisiblePresets(st)
+  /* supported/unsupported separation: prime rad-info scans for everything visible
+   * (in-flight dedup makes this cheap), read the cache, and sort the entries whose
+   * kernels this box cannot serve to the bottom. Unknown scans stay neutral —
+   * never guess a model dead before the evidence lands. */
+  const supportOf = new Map<string, ContainerSupport | null>()
+  for (const p of getVisiblePresets(st)) {
+    if (!p.radPath) continue
+    supportOf.set(p.id, containerSupportCached(p.radPath))
+    if (!supportOf.get(p.id)) primeContainerSupport(p.radPath)
+  }
+  const visible = getVisiblePresets(st).slice().sort((a, b) => {
+    const sa = supportOf.get(a.id)
+    const sb = supportOf.get(b.id)
+    const da = sa && !sa.supported ? 1 : 0
+    const db = sb && !sb.supported ? 1 : 0
+    return da - db
+  })
   const narrowList = leftRect.columns < 40
   const compressedName = (p: PresetItem) => p.friendlyName.replace(/\s*\(([^)]*\s[^)]*)\)/g, "")
   const compressedCounts = new Map<string, number>()
@@ -138,6 +157,8 @@ export function renderModelsView(
       ? narrowName(p)
       : p.friendlyName.replace(/\s*\(([^)]*\s[^)]*)\)/g, "")
     if (!fm) return `+ ${rawName} [${p.experimental ? "EXP" : "TUNE+ADD"}]`
+    const sup = supportOf.get(p.id)
+    if (sup && !sup.supported) return `✕ ${rawName} [UNSUPPORTED]`
     const state = fm.state.toLowerCase()
     if (state === "resident" || state === "open") return `● ${rawName} [LIVE]`
     if (state === "loading") return `◐ ${rawName} [LOADING]`
@@ -276,6 +297,9 @@ export function renderModelsView(
    * surface it before any action hint or the user debugs phantoms (503s on an empty card) */
   const leak = detectVramLeakSignature(tel)
 
+  const selectedSupport = preset ? supportOf.get(preset.id) : null
+  const selectedUnsupported = selectedSupport && !selectedSupport.supported
+
   const actionHint = st.busyMessage
     ? st.busyMessage
     : apiBroken
@@ -284,6 +308,8 @@ export function renderModelsView(
         ? `⚠ server holds ${leak.heldGib} GiB VRAM with zero residents — likely the retention leak; restart the server to reclaim`
         : kvStarved
       ? `⚠ ${kvCap!.message}`
+      : selectedUnsupported
+        ? `✕ unsupported on this GPU — ${selectedSupport!.reason}`
       : tel.fleet
         ? !preset
           ? "Press [r] to rescan local PC & SSD drives for .rad containers."
@@ -307,6 +333,8 @@ export function renderModelsView(
 
   const primaryActionLabel = !preset || st.busyMessage || isFleetLoading || apiBroken
     ? ""
+    : selectedUnsupported
+      ? "Open Convert Kit — reconvert from source"
     : tel.fleet
       ? !fleetEntry
         ? preset.inFleet
@@ -405,8 +433,8 @@ export function renderModelsView(
         type: "ActionButton",
         props: {
           label: primaryActionLabel || "Activate",
-          action: "activate_model",
-          params: { preset: preset?.id ?? "" },
+          action: selectedUnsupported ? "prefill_convert" : "activate_model",
+          params: selectedUnsupported ? { query: "" } : { preset: preset?.id ?? "" },
           tone: isThisRunning ? "secondary" : "primary",
         },
       },

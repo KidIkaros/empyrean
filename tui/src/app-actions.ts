@@ -9,7 +9,7 @@ import type { Frame } from "tui"
 import type { BindMode } from "./config.ts"
 import { PATHS, saveUserConfig } from "./config.ts"
 import { findRadcoreBin, runRadcorePreflight } from "./radcore.ts"
-import { canUseNativeFleetForPreset, discoverConvertSources, discoverPresets, getDisplayHost, manageFleetModel, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel } from "./system.ts"
+import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, discoverPresets, getDisplayHost, manageFleetModel, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel } from "./system.ts"
 import { getEffectiveQuantFlags } from "./views/convert.ts"
 import { loadDynamicFeed, rebuildDownloadPlan, startHfDownload } from "./views/download.ts"
 import { getHubFitRows } from "./views/hub.ts"
@@ -296,6 +296,18 @@ export function createAppActions(
     const preset = ctx.models.presets.find((p) => p.id === targetId)
     const friendly = preset?.friendlyName ?? targetId
     const canNativeAutoSwitch = canUseNativeFleetForPreset(preset, ctx.userConfig)
+
+    /* known-unsupported containers refuse before any load attempt: the engine's
+     * own failure is honest but a dead end, and the operator deserves the why
+     * plus the remedy in one toast instead of a startup-crash hunt. Unknown
+     * scans pass through — never block a model on absent evidence. */
+    if (preset?.radPath) {
+      const sup = containerSupportCached(preset.radPath)
+      if (sup && !sup.supported) {
+        notify(`✕ ${friendly} cannot start here — ${sup.reason}`)
+        return
+      }
+    }
 
     if (ctx.telemetry.fleet) {
       const fm = preset ? matchFleetEntry(preset, ctx.telemetry) : undefined

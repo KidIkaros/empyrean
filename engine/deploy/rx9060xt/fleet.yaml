@@ -161,7 +161,7 @@ models:
     checkpoint-slots: 8
     checkpoint-dtype: bf16
     metadata:
-      display_name: Qwen 4 35B MoE (DFlash2)
+      display_name: Qwen 4 35B MoE DFlash2 [won't start — upstream #1389]
       role: moe
 
   qwen4-35b-a3b-iq6r:
@@ -179,7 +179,7 @@ models:
     checkpoint-slots: 8
     checkpoint-dtype: bf16
     metadata:
-      display_name: Qwen 4 35B MoE (MTP)
+      display_name: Qwen 4 35B MoE MTP [won't start — upstream #1389]
       role: moe
 
   qwen4-35b-a3b-uncensored-iq4r-v4:
@@ -200,7 +200,7 @@ models:
     checkpoint-dtype: bf16
     num-speculative-tokens: 2
     metadata:
-      display_name: Qwen 4 35B Uncensored MoE
+      display_name: Qwen 4 35B Uncensored [won't start — upstream #1389]
       role: moe-uncensored
 
   qwen4-35b-a3b-disciplined-i4r:
@@ -220,7 +220,7 @@ models:
     checkpoint-dtype: bf16
     override-chat-template: ${RADIANCE_DEPLOY_DIR}/../chat-templates/qwen4.jinja
     metadata:
-      display_name: Qwen 4 35B Disciplined MoE
+      display_name: Qwen 4 35B Disciplined (MTP-drafted)
       role: moe
 
   inkling-2-mini-iq4r-v4:

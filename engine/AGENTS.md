@@ -376,6 +376,25 @@ Authoritative implementation semantics: sglang python/sglang/srt/models/dflash.p
 "DFlash uses hidden states AFTER each selected target layer (HF-style)" which confirmed the
 tap convention, and "the draft has no head of its own" (the copy is a conversion artifact).
 
+## Tuning discipline — the vendored inference-optimisation skill (added 2026-12-19)
+
+- `.agents/skills/inference-optimisation/` (MIT, sybil-solutions, vendored with
+  LICENSE.upstream) is the methodology reference for ANY serving-speed tuning work:
+  ceilings first, one lever per experiment, interleaved controls, >=6 samples/median,
+  memory-cap watchdog, lossless-vs-lossy labelling, qualify before publishing.
+  rad-hillclimb is the machine implementation of the same loop for this engine —
+  they are sibling expressions of one discipline; when they disagree in detail the
+  hillclimb's engine-specific memory/gates win, but the skill's measurement hygiene
+  (noise control, warmup discards, environment freezing) is authoritative everywhere,
+  including hand-run measurement ceremonies like leaderboard submissions.
+- Posture note for this box's MoE serving (measured 2026-12-19, disciplined-i4r): a 35B-A3B
+  at ~3B active params drafting depth-3 MTP lands 114-156 tok/s decode. The theoretical
+  ceiling decomposition for expert-tiered placement (VRAM-resident expert fraction vs
+  PCIe-served host fraction per token) is NOT yet computed — do it before claiming any
+  config is near-optimal; the skill's ceilings.md is the method. USB-vs-NVMe container
+  placement showed NO steady-state decode difference once the expert pool is warm (pool
+  hits hide disk); cold-load time is the real cost (85s USB vs 16s NVMe).
+
 ## rad-hillclimb scenario memory and fidelity packs (added 2026-12-16)
 
 - Measurement runs write `SCENARIO.json` immediately and `BASELINE_REFERENCE.json` once a
