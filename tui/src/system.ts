@@ -190,6 +190,9 @@ export interface TelemetrySnapshot {
   healthOk: boolean
   authRequired: boolean
   apiReady: boolean
+  /** canonical + alias entries exactly as /v1/models reports them — the endpoint-driven
+   * discovery surface: what the connected endpoint serves, independent of the local catalog */
+  apiModels: Array<{ id: string; maxModelLen: number; parent: string; state: string }>
   loadedModelId: string
   loadedMaxCtx: number
   loadSeconds: number | null
@@ -251,6 +254,10 @@ export interface PresetItem {
   benchDecode?: string
   benchColdTtft?: string
   fleetId?: string
+  /** endpoint-discovered row: the connected endpoint serves this model but the local
+   * catalog (fleet.yaml + .rad scan) has never heard of it — inference flows through
+   * the connection, and local-only operations (tune/convert) do not apply */
+  endpointOnly?: boolean
   fleetAliases?: string[]
   fleetPriority?: number
   inFleet?: boolean
@@ -539,6 +546,14 @@ export function radcorePayloadToTelemetry(
     healthOk: payload.radiance.health_ok,
     authRequired: payload.radiance.auth_required,
     apiReady: payload.radiance.api_ready,
+    apiModels: (payload.radiance.api_models ?? [])
+      .filter((m): m is { id: string } & typeof m => typeof m.id === "string")
+      .map((m) => ({
+        id: m.id,
+        maxModelLen: m.max_model_len ?? 0,
+        parent: m.parent ?? "",
+        state: m.state ?? "",
+      })),
     loadedModelId: payload.radiance.loaded_model_id,
     loadedMaxCtx: payload.radiance.loaded_max_ctx,
     loadSeconds: payload.radiance.load_seconds,
@@ -849,6 +864,14 @@ export async function pollTelemetry(
     healthOk,
     authRequired,
     apiReady,
+    apiModels: modelsData
+      .filter((m): m is typeof m & { id: string } => typeof m.id === "string")
+      .map((m) => ({
+        id: m.id,
+        maxModelLen: m.max_model_len ?? 0,
+        parent: m.parent ?? "",
+        state: (m as { state?: string }).state ?? "",
+      })),
     loadedModelId,
     loadedMaxCtx,
     loadSeconds,
@@ -1230,6 +1253,56 @@ function buildPresetPresentation(input: {
   const fitText = fitsVram ? "runs fully in GPU memory" : "uses GPU + system RAM"
   const summary = `${ctxK} context, ${input.kv} KV cache, ${fitText}.${input.benchScore !== undefined ? ` Bench score ${input.benchScore}.` : ""}`
   return { badge, tagline, vramNote, summary }
+}
+
+/* Endpoint-driven discovery: hermes and every OpenAI client populate their model
+ * picker from whatever /v1/models reports — the operator surface must do no less.
+ * Local catalog rows stay authoritative for what they cover; canonical endpoint
+ * entries the catalog has never seen become rows of their own, marked endpointOnly,
+ * with aliases folded into the summary instead of noise-rows of their own. */
+export function mergeEndpointRows(
+  presets: PresetItem[],
+  apiModels: Array<{ id: string; maxModelLen: number; parent: string; state: string }>,
+): PresetItem[] {
+  if (!apiModels.length) return presets
+  const canonical = apiModels.filter((m) => !m.parent)
+  const aliasesOf = (canonId: string) => apiModels.filter((m) => m.parent === canonId).map((m) => m.id)
+  const known = new Set<string>()
+  for (const p of presets) {
+    known.add(p.id)
+    known.add(p.modelId)
+    if (p.fleetId) known.add(p.fleetId)
+    for (const a of p.fleetAliases ?? []) known.add(a)
+  }
+  const additions: PresetItem[] = []
+  for (const m of canonical) {
+    if (known.has(m.id)) continue
+    const aliases = aliasesOf(m.id)
+    additions.push({
+      id: m.id,
+      friendlyName: m.id,
+      label: m.id,
+      badge: "endpoint",
+      tagline: "served by the connected endpoint",
+      vramNote: "",
+      sourceType: "rad",
+      radPath: "",
+      modelId: m.id,
+      sizeGiB: null,
+      ctx: m.maxModelLen,
+      kv: "",
+      placement: "",
+      summary:
+        `This model is served by the endpoint this surface is connected to, but no local ` +
+        `catalog entry or .rad container on this machine provides it — inference flows through ` +
+        `the connection (mesh tunnel, LAN, or wherever the endpoint lives). Warming happens ` +
+        `server-side on first use; local-only operations (autotune, convert) do not apply.` +
+        (aliases.length ? ` Aliases: ${aliases.join(", ")}.` : ""),
+      endpointOnly: true,
+      fleetAliases: aliases,
+    })
+  }
+  return additions.length ? [...presets, ...additions] : presets
 }
 
 export function discoverPresets(): PresetItem[] {

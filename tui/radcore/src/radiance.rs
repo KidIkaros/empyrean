@@ -19,6 +19,11 @@ pub struct RadianceProbe {
     pub loaded_model_id: String,
     pub loaded_max_ctx: u64,
     pub load_seconds: Option<f64>,
+    /// raw /v1/models entries — the endpoint-driven discovery surface. Additive wire
+    /// contract: older consumers ignore it, newer ones merge canonical entries the
+    /// local catalog has never seen into the operator surface.
+    #[serde(default)]
+    pub api_models: Vec<serde_json::Value>,
     pub fleet: Option<serde_json::Value>,
     pub memory: Option<serde_json::Value>,
     pub stats: Option<serde_json::Value>,
@@ -356,6 +361,7 @@ pub async fn probe_radiance(
         loaded_model_id,
         loaded_max_ctx,
         load_seconds,
+        api_models: models_data,
         fleet,
         memory,
         stats,

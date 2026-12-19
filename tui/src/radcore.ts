@@ -29,6 +29,7 @@ export interface RadcoreRadianceProbe {
   loaded_model_id: string
   loaded_max_ctx: number
   load_seconds: number | null
+  api_models?: Array<{ id?: string; max_model_len?: number; parent?: string; state?: string }>
   fleet: unknown
   memory: unknown
   stats: unknown

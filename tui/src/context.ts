@@ -71,6 +71,7 @@ export function createAppContext(): RadTuiAppContext {
     healthOk: false,
     authRequired: false,
     apiReady: false,
+    apiModels: [],
     loadedModelId: "",
     loadedMaxCtx: 0,
     loadSeconds: null,

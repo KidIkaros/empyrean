@@ -33,6 +33,10 @@ export interface ChatMessage {
 export interface ChatState {
   messages: ChatMessage[]
   draft: string
+  /** pinned model for this session — set when the operator enters chat through a
+   * specific row (the fleet routes by the request's model field, cold-loading on
+   * demand). Empty follows the resident model, the original behavior. */
+  modelOverride: string
   streaming: boolean
   reasoningEffort: '' | 'low' | 'medium' | 'high'
   abortCtrl: AbortController | null
@@ -47,6 +51,7 @@ export interface ChatState {
 export function createInitialChatState(): ChatState {
   return {
     messages: [],
+    modelOverride: "",
     draft: "",
     streaming: false,
     /* "" means the server/model default; the user cycles low/medium/high with e.
@@ -117,7 +122,7 @@ export function sendChatMessage(
     {
       baseUrl,
       apiKey: cfg.apiKey,
-      model: tel.loadedModelId,
+      model: st.modelOverride || tel.loadedModelId,
       messages: apiMessages,
       reasoningEffort: reasoning,
       signal: st.abortCtrl.signal,

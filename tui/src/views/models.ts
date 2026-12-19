@@ -12,6 +12,7 @@ import {
   type FleetModelInfo,
   type PresetItem,
   type TelemetrySnapshot,
+  mergeEndpointRows,
 } from "../system.ts"
 import { renderSemanticButton, shouldActivateListValue } from "../ui.ts"
 
@@ -119,13 +120,19 @@ export function renderModelsView(
    * (in-flight dedup makes this cheap), read the cache, and sort the entries whose
    * kernels this box cannot serve to the bottom. Unknown scans stay neutral —
    * never guess a model dead before the evidence lands. */
+  const effSt: ModelsState = { ...st, presets: mergeEndpointRows(st.presets, tel.apiModels ?? []) }
   const supportOf = new Map<string, ContainerSupport | null>()
-  for (const p of getVisiblePresets(st)) {
+  for (const p of getVisiblePresets(effSt)) {
     if (!p.radPath) continue
     supportOf.set(p.id, containerSupportCached(p.radPath))
     if (!supportOf.get(p.id)) primeContainerSupport(p.radPath)
   }
-  const visible = getVisiblePresets(st).slice().sort((a, b) => {
+  const visible = getVisiblePresets(effSt).slice().sort((a, b) => {
+    /* endpoint rows sit between operable-local and unsupported: visible and usable,
+     * but distinct from what this machine itself can serve */
+    const ea = a.endpointOnly ? 0.5 : 0
+    const eb = b.endpointOnly ? 0.5 : 0
+    if (ea !== eb) return ea - eb
     const sa = supportOf.get(a.id)
     const sb = supportOf.get(b.id)
     const da = sa && !sa.supported ? 1 : 0
@@ -146,7 +153,20 @@ export function renderModelsView(
     return (compressedCounts.get(compressed.toLowerCase()) ?? 0) > 1 ? p.id : compressed
   }
 
+  const endpointStateOf = (p: PresetItem): string => {
+    const fm = matchFleetEntry(p, tel)
+    if (fm) return fm.state.toLowerCase()
+    const api = (tel.apiModels ?? []).find((m) => m.id === p.modelId)
+    return (api?.state ?? "").toLowerCase()
+  }
   const shortListLabel = (p: PresetItem): string => {
+    if (p.endpointOnly) {
+      const name = narrowList ? narrowName(p) : baseShortName(p)
+      const state = endpointStateOf(p)
+      if (state === "resident" || state === "open") return `● ${name} [LIVE·endpoint]`
+      if (state === "loading") return `◐ ${name} [LOADING·endpoint]`
+      return `○ ${name} [endpoint]`
+    }
     if (!tel.fleet) {
       return narrowList ? narrowName(p) : baseShortName(p)
     }

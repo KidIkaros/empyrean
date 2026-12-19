@@ -9,7 +9,7 @@ import type { Frame } from "tui"
 import type { BindMode } from "./config.ts"
 import { PATHS, saveUserConfig } from "./config.ts"
 import { findRadcoreBin, runRadcorePreflight } from "./radcore.ts"
-import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, discoverPresets, getDisplayHost, manageFleetModel, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel } from "./system.ts"
+import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, mergeEndpointRows, discoverPresets, getDisplayHost, manageFleetModel, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel } from "./system.ts"
 import { getEffectiveQuantFlags } from "./views/convert.ts"
 import { loadDynamicFeed, rebuildDownloadPlan, startHfDownload } from "./views/download.ts"
 import { getHubFitRows } from "./views/hub.ts"
@@ -37,6 +37,11 @@ export function createAppActions(
   hooks: RadTuiHooks | undefined,
   deps: AppActionsDeps,
 ) {
+  /* activation must resolve rows against the SAME list the view renders — local catalog
+   * plus endpoint-discovered rows — or a clicked endpoint row would fall through to
+   * dead-end toasts. */
+  const effectivePresets = () => mergeEndpointRows(ctx.models.presets, ctx.telemetry.apiModels ?? [])
+
   const refreshLibrary = () => {
     ctx.models.presets = discoverPresets()
     ctx.convert.sources = discoverConvertSources(ctx.convert.recipes)
@@ -99,7 +104,11 @@ export function createAppActions(
   }
 
   const autotuneModelById = (targetId: string) => {
-    const preset = ctx.models.presets.find((p) => p.id === targetId)
+    const preset = effectivePresets().find((p) => p.id === targetId)
+    if (preset?.endpointOnly) {
+      notify(`${preset.friendlyName} is served by the endpoint — autotune applies to local containers, which this machine does not hold.`)
+      return
+    }
     if (!preset?.radPath) {
       notify("Select a local .rad model (not the Fleet meta-entry) to auto-tune.")
       return
@@ -177,7 +186,7 @@ export function createAppActions(
   }
 
   const launchTargetModel = (targetId: string, friendly: string, autoWarmFleetId?: string) => {
-    const preset = ctx.models.presets.find((p) => p.id === targetId)
+    const preset = effectivePresets().find((p) => p.id === targetId)
     const rawTarget =
       preset?.sourceType === "rad" &&
       preset.radPath &&
@@ -293,7 +302,7 @@ export function createAppActions(
   }
 
   const startModelById = (targetId: string) => {
-    const preset = ctx.models.presets.find((p) => p.id === targetId)
+    const preset = effectivePresets().find((p) => p.id === targetId)
     const friendly = preset?.friendlyName ?? targetId
     const canNativeAutoSwitch = canUseNativeFleetForPreset(preset, ctx.userConfig)
 
@@ -309,11 +318,30 @@ export function createAppActions(
       }
     }
 
+    /* endpoint-discovered rows activate independent of any fleet/admin machinery:
+     * they exist exactly when this machine cannot manage the serving side — the
+     * correct universal action is chat with the model pinned, letting the endpoint
+     * cold-load server-side on demand. */
+    if (preset?.endpointOnly) {
+      const ep = (ctx.telemetry.apiModels ?? []).find((m) => m.id === preset.modelId)
+      const epState = (ep?.state ?? "").toLowerCase()
+      ctx.chat.modelOverride = preset.modelId
+      ctx.screen = "chat"
+      notify(
+        epState === "resident" || epState === "open"
+          ? `Chatting with ${friendly} (through the endpoint)`
+          : `Chatting with ${friendly} — cold-loading server-side, first tokens may take a minute`,
+      )
+      hooks?.redraw?.()
+      return
+    }
+
     if (ctx.telemetry.fleet) {
       const fm = preset ? matchFleetEntry(preset, ctx.telemetry) : undefined
       if (fm) {
         const state = fm.state.toLowerCase()
         if (state === "resident" || state === "open") {
+          ctx.chat.modelOverride = ""
           ctx.screen = "chat"
           notify(`Chatting with ${friendly}`)
           hooks?.redraw?.()
@@ -357,6 +385,7 @@ export function createAppActions(
         /* Enter is never destructive: activating the already-running model opens chat.
          * Stopping the server lives behind the x two-step confirm, not the universal
          * activate key. */
+        ctx.chat.modelOverride = ""
         ctx.screen = "chat"
         notify(`Chatting with ${friendly} (already running)`)
         hooks?.redraw?.()
