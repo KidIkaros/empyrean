@@ -38,6 +38,75 @@ The wizard probes your GPU, builds or adopts the engine, scans your drives for
 models you already have, converts and tunes them against your measured VRAM,
 wires your harnesses, and ends with your GPU speaking in your terminal.
 
+## understanding your fleet
+
+The concepts the quickstart wires up — because "it works" and "you know why it
+works" are the difference between using your models and fighting them.
+
+### one process, many models
+
+The fleet is one engine process serving many models on a single port (default
+8098). You never run one server per model: the fleet loads a model into the GPU
+on first touch, keeps it resident while you use it, and unloads it when idle or
+on request. Models are declared in `fleet.yaml` — memory placement, KV cache
+dtype, context length, aliases — and you query by alias:
+
+```sh
+source ~/.config/radiance/fleet.env   # the wizard wrote your key here
+curl http://127.0.0.1:8098/v1/chat/completions \
+  -H "Authorization: Bearer $RADIANCE_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "qwen4-disciplined", "messages": [{"role": "user", "content": "hello"}]}'
+```
+
+The first request cold-loads (seconds to a minute depending on disk); everything
+after serves warm. Local tooling resolves the keyring key from `fleet.env` the
+same way — the wizard wires it, you never paste it.
+
+### memory physics: what fits together
+
+Big models pin host memory, and on a 32 GB box two big residents often do not
+fit together. This is physics, not a bug: the fleet refuses any load that would
+break the host-memory floor with a clear error naming the numbers — no silent
+OOM, no mysterious crash. The operator pattern is load-use-unload: query what
+you need, let the idle TTL retire it, or `radunload` before gaming. Storage
+speed decides cold-load time (NVMe ~16 s vs USB SSD ~70-85 s for a 38 GiB
+container — the engine reads weights direct-I/O, so the page cache never
+accelerates repeat loads) but warm serving speed is identical either way, so
+big containers can live on cheap storage.
+
+### the model supply chain: containers, recipes, conversion
+
+Models serve from `.rad` containers, the engine's own format. `rad-convert`
+builds them from GGUF / safetensors / HF checkpoints, driven by a `.recipe`
+file that says how every weight tensor is quantized and placed — the recipe is
+the reproducible truth of a model artifact, and the winning ones ship in
+`engine/data/recipes` and on the leaderboard. The convert kit in the operator
+surface drives this for you. Two things worth knowing:
+
+- **Not every container is servable on every GPU.** Encodings must match what
+  the card's kernel bands implement — trellis-encoded experts fail on gfx1200
+  today (an upstream bug, not your mistake). The operator surface detects this
+  before you waste time: unservable models sort to the bottom of the models
+  list marked unsupported, with the remedy — reconvert from source — one
+  keystroke away.
+- **Drafting is free speed, exactly.** When a container carries a draft head
+  (MTP / speculative decoding), the engine proposes tokens and verifies them
+  against the full model — output is exactly what undrafted serving would
+  produce, at up to 2x+ the speed on predictable text like code. The top
+  leaderboard entry is a drafted model; its report shows the acceptance
+  arithmetic.
+
+### measuring honestly
+
+`rad-autotune` proposes a fleet entry for any container from measured hardware
+truth (real VRAM, worst-case KV) — estimation-free configuration. The numbers
+you read anywhere in this project are wall-clock measurements through the live
+serving API, methodology declared; treat any tok/s figure without a stated
+workload as decoration. Cold pool, warm pool, drafted or not, and prompt
+predictability all move the number — the leaderboard reports carry their
+measurement conditions inside the JSON for exactly this reason.
+
 ## measured, not claimed
 
 Real numbers from the community leaderboard. Every entry is a schema-validated
@@ -45,16 +114,21 @@ measurement report — workload, harness, correctness-gate evidence, and environ
 travel inside the report itself; the seeds were measured on real agentic workloads
 (see `methodology` in any report):
 
-| gpu | model | decode tok/s | ctx / kv |
-|---|---|---|---|
-| RX 9060 XT (gfx1200) | qwen3.8-27b-iq3r-s-v4 | **80.4** | 64k / i4r |
-| RX 9060 XT (gfx1200) | gemma4-e4b-w4a8 | **64.6** | 64k / i8 |
-| RX 9060 XT (gfx1200) | qwen4-35b-a3b-iq6r-mtp | **49.8** | 64k / i8 |
+**RX 9060 XT tier** (gfx1200):
+
+| model | decode tok/s | ctx / kv |
+|---|---|---|
+| qwen4-35b-a3b-disciplined-i4r (MTP-drafted) | **155.8** | 64k / i8 |
+| qwen3.8-27b-iq3r-s-v4 | **80.4** | 64k / i4r |
+| gemma4-e4b-w4a8 | **64.6** | 64k / i8 |
+| qwen4-35b-a3b-iq6r-mtp | **49.8** | 64k / i8 |
 
 The full board lives at **[empyrean-leaderboard](https://github.com/KidIkaros/empyrean-leaderboard)**.
-Every entry so far is gfx1200 — the other architectures await their first
-measurement, and when yours beats the standing best (or lands a key the board
-has never seen), the wizard offers to contribute it, json inspected before anything leaves.
+The board is per hardware tier — numbers never compete across card classes —
+and every entry so far sits in the RX 9060 XT tier: the other tiers await their
+first measurement. When yours beats the standing best in your tier (or opens a
+tier no one has measured), the wizard offers to contribute it, json inspected
+before anything leaves.
 
 ## the shape of the system
 
