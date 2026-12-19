@@ -167,6 +167,37 @@ vram_free_mib() {
   return 1
 }
 
+# The free-VRAM floor gate (exercised by tests/serve_script_test.sh). A dying
+# generation's VRAM release lags its process death driver-side by seconds, so a hard
+# refusal here turned every close restart into a spurious failure — the 2026-12-19
+# cascade began exactly there: the operator saw "failure", systemd quietly retried,
+# and two control authorities fought. Poll through the transient; refuse only when
+# the pressure outlasts the window — a genuinely full GPU stays full.
+wait_for_vram_floor() {
+  local floor_mib="$1" timeout_s="$2"
+  local vram_info free_mib total_mib waited=0
+  vram_info="$(vram_free_mib)" || return 0   # no sysfs truth -> no opinion here
+  free_mib="${vram_info%% *}"
+  total_mib="${vram_info##* }"
+  while [[ "$free_mib" -lt "$floor_mib" && "$waited" -lt "$timeout_s" ]]; do
+    if [[ "$waited" -eq 0 ]]; then
+      echo "GPU VRAM free: ${free_mib} MiB of ${total_mib} MiB — below the start floor; waiting for a dying generation's release..."
+    fi
+    sleep 3
+    waited=$((waited + 3))
+    vram_info="$(vram_free_mib)" || break
+    free_mib="${vram_info%% *}"
+    total_mib="${vram_info##* }"
+  done
+  echo "GPU VRAM free: ${free_mib} MiB of ${total_mib} MiB before load"
+  if [[ "$free_mib" -lt "$floor_mib" ]]; then
+    echo "Error: only ${free_mib} MiB VRAM free after ${waited}s — the GPU is genuinely full (another process holds it)." >&2
+    echo "       Free the GPU first (or use '$0 stop --force'), then retry." >&2
+    return 1
+  fi
+  return 0
+}
+
 cmd_list() {
   echo "Built-in presets ($DEPLOY_DIR):"
   printf "  %-10s -> %s\n" "fleet"  "$DEPLOY_DIR/fleet.yaml"
@@ -511,17 +542,10 @@ cmd_start() {
     echo "         They hold GPU memory the new server will not get. Stop them first:" >&2
     echo "         kill $(echo $stray_pids | tr '\n' ' ')   (or: $0 stop --force)" >&2
   fi
-  # 2) Show free VRAM up front; refuse when there is clearly nothing to allocate.
-  local vram_info free_mib total_mib
-  if vram_info="$(vram_free_mib)"; then
-    free_mib="${vram_info%% *}"
-    total_mib="${vram_info##* }"
-    echo "GPU VRAM free: ${free_mib} MiB of ${total_mib} MiB before load"
-    if [[ "$free_mib" -lt 1024 ]]; then
-      echo "Error: only ${free_mib} MiB VRAM free — the GPU is already full (another process holds it)." >&2
-      echo "       Free the GPU first (or use '$0 stop --force'), then retry." >&2
-      exit 1
-    fi
+  # 2) Show free VRAM up front; refuse when there is clearly nothing to allocate —
+  #    but only after the release-lag window the gate function owns.
+  if ! wait_for_vram_floor 1024 45; then
+    exit 1
   fi
   # 3) Every model file referenced by the rendered config must actually exist.
   #    radiance --check does NOT verify this — without it, an unmounted drive

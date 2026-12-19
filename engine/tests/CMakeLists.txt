@@ -1402,6 +1402,14 @@ add_test(NAME vendor_sums
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(vendor_sums PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT})
 
+# The serve script's VRAM floor gate, exercised against the incident timeline of
+# 2026-12-19: a hard refusal there turned every close restart into a spurious failure
+# and two control authorities fought over the wreckage. Extracts the real function
+# bytes — no GPU, no fleet, no machine state.
+add_test(NAME serve_script
+         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/serve_script_test.sh ${CMAKE_SOURCE_DIR})
+set_tests_properties(serve_script PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
+
 # Every binary the build wrote carries its GPU code as an uncompressed offload bundle: the engine
 # refuses a compressed one at the kernel's first launch (core/device/aql_code.cpp), and some ROCm
 # toolchains compress by default. Reads only each file's .hip_fatbin section. Not a *_test.cpp:
