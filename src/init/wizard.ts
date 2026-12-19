@@ -15,6 +15,7 @@ import { emptyFlame, fg, flameDivider, glyphs, tokens } from "../theme.ts"
 import { probeGpu, probeHarnesses, probeToolchain, probeDiskGiB, scanForModels, type DiscoveredModel, type GpuFact, type HarnessFact, type ToolchainFact } from "./probe.ts"
 import { harnessWriters, endpointCard, type FleetEndpoint } from "./harnesses.ts"
 import { CHAPTER_ORDER, loadState, markComplete, remainingChapters, saveState, type ChapterId, type WizardState } from "./state.ts"
+import { isValidEndpoint, meshState, parseVallumLine, renderConnectUnit, renderServeUnit } from "./mesh.ts"
 
 const R = "\x1b[0m"
 const B = "\x1b[1m"
@@ -213,15 +214,25 @@ async function chapterModels(state: WizardState, yes = false): Promise<ChapterRe
   if (!convertible.length) {
     return { ok: true, chosen: [] }
   }
-  const picks = yes
-    ? convertible.slice(0, 8).map((m) => m.path)
-    : await multiselect({
-        message: "convert which weights into the fleet? (space to toggle, enter to confirm)",
-        items: convertible.slice(0, 8).map((m) => ({
-          value: m.path,
-          label: `${m.path.split("/").pop()?.slice(0, 40)} (${m.form}, ${gib(m.sizeBytes)} GiB)`,
-        })),
-      })
+  /* --yes never auto-converts, proven live 2026-12-18: the scan surfaces multi-gigabyte
+   * artefacts (media libraries, hf caches) and conversion of quantised ggufs is usually
+   * futile BY DESIGN — the converter refuses re-quantisation. the failures then blocked
+   * every later chapter. conversion is an intentional act; --yes produces the working
+   * baseline and reports what COULD be converted, interactively, later. */
+  if (yes) {
+    if (convertible.length) {
+      console.log(stone(`  ${convertible.length} convertible artefact(s) noted — conversion is an intentional act:`))
+      console.log(stone("  re-run ") + ember("empyrean-tui init") + stone(" interactively when you choose which."))
+    }
+    return { ok: true, chosen: [] }
+  }
+  const picks = await multiselect({
+    message: "convert which weights into the fleet? (space to toggle, enter to confirm)",
+    items: convertible.slice(0, 8).map((m) => ({
+      value: m.path,
+      label: `${m.path.split("/").pop()?.slice(0, 40)} (${m.form}, ${gib(m.sizeBytes)} GiB)`,
+    })),
+  })
   const chosen = convertible.filter((m) => (picks as string[]).includes(m.path))
   state.facts.selectedModels = chosen.map((m) => m.path)
   return { ok: true, chosen }
@@ -384,11 +395,16 @@ async function chapterHarnesses(state: WizardState, yes = false): Promise<Chapte
   return { ok: true }
 }
 
+function meshBinary(repoRoot: string): string {
+  const built = join(repoRoot.replace(/radiance$/, "radiance-tui"), "radcore", "target", "release", "empyrean-mesh")
+  return existsSync(built) ? built : "empyrean-mesh"
+}
+
 /* ---------- chapter: identity ---------- */
 
 async function chapterIdentity(repoRoot: string): Promise<ChapterResult> {
   chapterHead("identity", aegis(glyphs.pin) + " identity — the mesh cryptographic self")
-  const meshBin = join(repoRoot.replace(/radiance$/, "radiance-tui"), "radcore", "target", "release", "empyrean-mesh")
+  const meshBin = meshBinary(repoRoot)
   const meshHome = join(homedir(), ".config", "empyrean", "mesh")
   const identityPath = join(meshHome, "vallum-identity.json")
   if (existsSync(identityPath)) {
@@ -414,6 +430,147 @@ async function chapterIdentity(repoRoot: string): Promise<ChapterResult> {
   console.log(stone("  this is the machine's cryptographic self. it lives at ~/.config/empyrean/mesh/"))
   console.log(stone("  back it up — regenerating means re-pairing every mesh peer."))
   return { ok: true }
+}
+
+/* ---------- chapter: mesh — pairing a second machine ----------
+ * optional by design: standalone is a complete empyrean install. the chapter exists
+ * because pairing unaided is a multi-kilobyte hex paste with no validation and no
+ * forgiveness — exactly the kind of step a wizard is for. */
+
+async function chapterMesh(repoRoot: string, yes = false): Promise<ChapterResult> {
+  chapterHead("mesh", aegis(glyphs.connecting) + " mesh — a second machine reaches this fleet")
+  const meshBin = meshBinary(repoRoot)
+  const st = meshState()
+  if (st.peerCount > 0 && st.serveUnitExists) {
+    console.log(`  ${verdant(glyphs.pass)} already meshed — ${st.peerCount} authorized peer(s), service present`)
+    return { ok: true }
+  }
+  if (!st.hasIdentity) {
+    console.log(stone("  no identity yet — the identity chapter must run first."))
+    return { ok: true, skipped: true }
+  }
+  if (yes) {
+    console.log(stone("  pairing is inherently interactive — skipped in --yes mode."))
+    console.log(stone("  run ") + ember("empyrean-tui mesh") + stone(" later to pair a second machine."))
+    return { ok: true, skipped: true }
+  }
+  console.log(stone("  a mesh lets your other machines use this fleet through a post-quantum tunnel."))
+  console.log(stone("  standalone is a complete install — mesh is for the second machine, whenever it comes."))
+  console.log()
+  const role = await select({
+    message: "what is this machine?",
+    items: [
+      { value: "standalone", label: "standalone — no mesh for now (empyrean-tui mesh reopens this later)" },
+      { value: "host", label: "host — this machine serves the fleet; others connect to it" },
+      { value: "join", label: "join — this machine borrows a fleet hosted elsewhere" },
+    ],
+  })
+  if (role === "standalone" || role === null) {
+    console.log(stone("  standalone it is — ") + ember("empyrean-tui mesh") + stone(" reopens this when a second machine arrives."))
+    return { ok: true, skipped: true }
+  }
+
+  if (role === "host") {
+    /* host flow: authorize peers, write the serve unit, hand over an invite file.
+     * the public line is kilobytes of hex — nobody types it; the invite file is the
+     * transport, the pinprint is the human-verifiable receipt. */
+    const invitePath = join(st.meshHome, "invite.txt")
+    writeFileSync(invitePath, st.publicLine + "\n", { mode: 0o600 })
+    console.log()
+    console.log(`  ${aegis(glyphs.pin)} your invite line lives at ${bold(invitePath)}`)
+    console.log(stone("  copy that file to each machine that should join — scp, usb, however."))
+    console.log(stone("  it is a PUBLIC key line: sharing it is safe; it only lets peers prove they are talking to you."))
+    console.log()
+    let authorized = 0
+    for (;;) {
+      const paste = await text({
+        message: authorized ? "paste another peer's vallum1 line (empty to finish)" : "paste a peer's vallum1 line (empty if the peer is not ready yet)",
+        validate: (v) => {
+          if (!v.trim()) return null
+          const parsed = parseVallumLine(v)
+          if (!parsed) return "empty"
+          return parsed.valid ? null : (parsed.problem ?? "not a valid vallum1 line")
+        },
+      })
+      if (paste === null || !paste.trim()) break
+      const rc = await runLive(meshBin, ["tunnel", "allow", paste.trim()])
+      if (rc === 0) {
+        authorized++
+        console.log(`  ${verdant(glyphs.pass)} peer authorized`)
+      } else {
+        console.log(`  ${crimson(glyphs.error)} tunnel allow failed — the peer line may be malformed`)
+      }
+    }
+    if (!authorized) {
+      console.log(stone("  no peers authorized yet — the unit installs now; authorize later with:"))
+      console.log(stone("  empyrean-mesh tunnel allow <peer-line>"))
+    }
+    const unitDir = join(homedir(), ".config", "systemd", "user")
+    mkdirSync(unitDir, { recursive: true })
+    writeFileSync(join(unitDir, "empyrean-mesh.service"), renderServeUnit(meshBin, "0.0.0.0:9443", "127.0.0.1:8099"))
+    const spin = spinner({ message: "enabling empyrean-mesh.service" })
+    const enable = tryExec("systemctl", ["--user", "enable", "--now", "empyrean-mesh.service"], 10000)
+    const active = tryExec("systemctl", ["--user", "is-active", "empyrean-mesh.service"], 5000)
+    if (active?.trim() === "active") {
+      spin.stop("mesh service live")
+      console.log(`  ${verdant(glyphs.pass)} serving the fleet on 0.0.0.0:9443 — peers reach it by presence discovery`)
+    } else {
+      spin.stop("service did not come up")
+      console.log(stone(`  systemctl said: ${(enable ?? "unknown").split("\n")[0]} — check: journalctl --user -u empyrean-mesh`))
+    }
+    return { ok: true }
+  }
+
+  /* join flow: this machine borrows a fleet hosted elsewhere. the endpoint is only a
+   * seed — presence beacons take over discovery once the tunnel exists (VRL1), so a
+   * dhcp lease change on the host does not break the pairing. */
+  const endpoint = await text({
+    message: "host endpoint (ip:port — usually port 9443)",
+    validate: (v) => (isValidEndpoint(v) ? null : "shape: 192.168.x.x:9443"),
+  })
+  if (endpoint === null) return { ok: true, skipped: true }
+  const hostLine = await text({
+    message: "paste the host's vallum1 line (from its invite.txt)",
+    validate: (v) => {
+      const parsed = parseVallumLine(v)
+      if (!parsed) return "paste the line"
+      return parsed.valid ? null : (parsed.problem ?? "not a valid vallum1 line")
+    },
+  })
+  if (hostLine === null) return { ok: true, skipped: true }
+  const allowRc = await runLive(meshBin, ["tunnel", "allow", hostLine.trim()])
+  if (allowRc !== 0) {
+    return { ok: false, note: "tunnel allow rejected the host line" }
+  }
+  console.log(`  ${verdant(glyphs.pass)} host authorized`)
+  const unitDir = join(homedir(), ".config", "systemd", "user")
+  mkdirSync(unitDir, { recursive: true })
+  writeFileSync(join(unitDir, "empyrean-mesh.service"), renderConnectUnit(meshBin, endpoint.trim(), hostLine.trim(), "127.0.0.1:8098"))
+  const spin = spinner({ message: "enabling empyrean-mesh.service" })
+  tryExec("systemctl", ["--user", "enable", "--now", "empyrean-mesh.service"], 10000)
+  const active = tryExec("systemctl", ["--user", "is-active", "empyrean-mesh.service"], 5000)
+  if (active?.trim() === "active") {
+    spin.stop("mesh service live")
+    console.log()
+    console.log(stone("  the tunnel listens on 127.0.0.1:8098 — the fleet of the host, in your loopback."))
+    console.log(stone("  presence keys provision themselves through the first connection; within seconds"))
+    console.log(stone("  endpoint discovery takes over and the seed ip stops mattering."))
+    console.log(`  ${aegis(glyphs.pin)} verify with: empyrean-mesh tunnel pin-fingerprints`)
+  } else {
+    spin.stop("service did not come up")
+    console.log(stone("  check: journalctl --user -u empyrean-mesh -n 20"))
+  }
+  return { ok: true }
+}
+
+/* standalone pairing entry — `empyrean-tui mesh`. pairing is not init-state business:
+ * a machine paired today and unpaired tomorrow should not confuse --resume bookkeeping,
+ * so the standalone path skips state entirely and just runs the flow. */
+export async function runMeshStandalone(repoRoot: string): Promise<number> {
+  banner()
+  const result = await chapterMesh(repoRoot, false)
+  console.log()
+  return result.ok ? 0 : 1
 }
 
 /* ---------- chapter: ceremony ---------- */
@@ -500,6 +657,7 @@ export async function runWizard(opts: { resume?: boolean; yes?: boolean; repoRoo
       case "fleet": result = await chapterFleet(state, tunedYaml); break
       case "harnesses": result = await chapterHarnesses(state, opts.yes); break
       case "identity": result = await chapterIdentity(opts.repoRoot); break
+      case "mesh": result = await chapterMesh(opts.repoRoot, opts.yes); break
       case "ceremony": result = await chapterCeremony(state); break
       default: result = { ok: true }
     }

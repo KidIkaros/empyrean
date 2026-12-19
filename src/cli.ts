@@ -150,6 +150,7 @@ Diagnostics & Guides:
   empyrean-tui init [--resume] [--yes]  Onboarding wizard — hardware scan, engine, models,
                                   convert/tune to your GPU, harness wiring, mesh identity,
                                   first-inference ceremony
+  empyrean-tui mesh                     Pair this machine into the mesh — host or join, guided
   empyrean-tui doctor [--json]     Check empyrean-mesh, drives, VRAM/ports, Tailscale/UFW, Vallum PQC, OMH
   empyrean-tui --doctor                 Same as 'empyrean-tui doctor'
   empyrean-tui guide                    Print plain-English daily cheat sheet
@@ -1470,6 +1471,11 @@ export async function dispatchCliSubcommand(
       repoRoot: PATHS.radianceRoot,
       statePath: process.env.RADTUI_INIT_STATE || undefined,
     })
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "mesh") {
+    const { runMeshStandalone } = await import("./init/wizard.ts")
+    const code = await runMeshStandalone(PATHS.radianceRoot)
     return { handled: true, exitCode: code }
   }
   if (cmd === "status") {

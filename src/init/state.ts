@@ -15,6 +15,7 @@ export type ChapterId =
   | "fleet"
   | "harnesses"
   | "identity"
+  | "mesh"
   | "ceremony"
 
 export const CHAPTER_ORDER: ChapterId[] = [
@@ -26,6 +27,7 @@ export const CHAPTER_ORDER: ChapterId[] = [
   "fleet",
   "harnesses",
   "identity",
+  "mesh",
   "ceremony",
 ]
 

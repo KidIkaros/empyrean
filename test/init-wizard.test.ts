@@ -9,6 +9,7 @@ import { join } from "node:path"
 import test from "node:test"
 import { mergeAiderConfig, mergeHermesConfig, mergeOpencodeConfig } from "../src/init/harnesses.ts"
 import { scanForModels, sizeHintFromName } from "../src/init/probe.ts"
+import { isValidEndpoint, meshState, parseVallumLine, renderConnectUnit, renderServeUnit } from "../src/init/mesh.ts"
 import { CHAPTER_ORDER, loadState, markComplete, remainingChapters, saveState } from "../src/init/state.ts"
 
 const EP = { baseUrl: "http://127.0.0.1:8098/v1", model: "qwen3.8-27b-iq3r-s-v4" }
@@ -130,4 +131,63 @@ test("scanForModels follows huggingface snapshot symlinks — the blob-layout tr
   symlinkSync(join(blobDir, "deadbeef"), join(snapDir, "thing-7b.gguf"))
   const found = scanForModels([dir], undefined, 4)
   assert.ok(found.some((m) => m.form === "gguf" && m.path.endsWith("thing-7b.gguf")), "symlinked snapshot names surface as models")
+})
+
+test("parseVallumLine accepts the production line shape and diagnoses bad pastes precisely", () => {
+  const hexA = "a".repeat(2400)
+  const hexB = "b".repeat(2400)
+  const good = `vallum1:0007:${hexA}:${hexB}`
+  const parsed = parseVallumLine(good)
+  assert.ok(parsed?.valid, "a full suite-0x0007 line parses")
+  assert.equal(parsed?.suite, "0007")
+
+  const truncated = parseVallumLine(`vallum1:0007:${hexA.slice(0, 100)}`)
+  assert.equal(truncated?.valid, false)
+  assert.match(truncated?.problem ?? "", /parts|truncated/, "truncation is named, not just rejected")
+
+  const shortHex = parseVallumLine("vallum1:0007:abcd:ef01")
+  assert.equal(shortHex?.valid, false)
+  assert.match(shortHex?.problem ?? "", /truncated|hex chars/, "short hex explains kilobyte reality")
+
+  const garbage = parseVallumLine("vallum1:0007:" + "x".repeat(100) + ":" + hexB)
+  assert.equal(garbage?.valid, false)
+  assert.match(garbage?.problem ?? "", /non-hex/, "non-hex is named")
+
+  const notVallum = parseVallumLine("ssh-ed25519 AAAA...")
+  assert.equal(notVallum?.valid, false)
+  assert.match(notVallum?.problem ?? "", /vallum1/, "wrong key type says copy the whole line")
+})
+
+test("meshState reads identity and peers from a mesh home without trusting them", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wizard-mesh-"))
+  mkdirSync(join(dir, "units"), { recursive: true })
+  assert.deepEqual(
+    ((s) => ({ hasIdentity: s.hasIdentity, peerCount: s.peerCount, serveUnitExists: s.serveUnitExists }))(meshState(dir, join(dir, "units"))),
+    { hasIdentity: false, peerCount: 0, serveUnitExists: false },
+    "empty mesh home is empty, not an error",
+  )
+  writeFileSync(join(dir, "vallum-identity.json"), JSON.stringify({ public_line: "vallum1:0007:aa:bb" }))
+  writeFileSync(join(dir, "vallum-peers.txt"), "vallum1:0007:cc:dd\n\nvallum1:0007:ee:ff\n")
+  writeFileSync(join(dir, "units", "empyrean-mesh.service"), "x")
+  const st = meshState(dir, join(dir, "units"))
+  assert.equal(st.hasIdentity, true)
+  assert.equal(st.peerCount, 2, "blank lines in the peers file do not count as peers")
+  assert.equal(st.serveUnitExists, true)
+  assert.equal(st.publicLine, "vallum1:0007:aa:bb")
+})
+
+test("mesh unit rendering matches the production shape byte-for-byte in the load-bearing parts", () => {
+  const serve = renderServeUnit("/usr/bin/empyrean-mesh", "0.0.0.0:9443", "127.0.0.1:8099")
+  assert.match(serve, /ExecStart=\/usr\/bin\/empyrean-mesh tunnel serve --listen 0\.0\.0\.0:9443 --target 127\.0\.0\.1:8099 --mesh-attest/)
+  assert.match(serve, /WantedBy=default\.target/)
+  const connect = renderConnectUnit("/usr/bin/empyrean-mesh", "192.168.1.5:9443", "vallum1:0007:AA:BB", "127.0.0.1:8098")
+  assert.match(connect, /tunnel connect 192\.168\.1\.5:9443 --peer-pin "vallum1:0007:AA:BB" --listen 127\.0\.0\.1:8098/)
+})
+
+test("isValidEndpoint accepts seed endpoints and rejects shapeless input", () => {
+  assert.ok(isValidEndpoint("192.168.1.200:9443"))
+  assert.ok(isValidEndpoint("skygyard.lan:9443"))
+  assert.ok(!isValidEndpoint("192.168.1.200"))
+  assert.ok(!isValidEndpoint("192.168.1.200:99999"))
+  assert.ok(!isValidEndpoint(":9443"))
 })
