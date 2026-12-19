@@ -14,7 +14,7 @@
 import { useSyncExternalStore } from "react"
 import { api, type FleetModel } from "./api"
 
-export type FleetAction = "load" | "unload" | "park" | "pin" | "unpin"
+export type FleetAction = "load" | "unload" | "park" | "pin" | "unpin" | "choose"
 
 export interface ActionEntry {
   at: number
@@ -30,7 +30,7 @@ interface Pending {
 }
 
 const PENDING_TIMEOUT_MS = 120_000
-const TARGET: Record<string, string> = { load: "resident", park: "parked", unload: "cold" }
+const TARGET: Record<string, string> = { load: "resident", park: "parked", unload: "cold", choose: "resident" }
 
 const pending = new Map<string, Pending>()
 const entries: ActionEntry[] = []
@@ -86,7 +86,7 @@ export async function runFleetAction(model: string, action: FleetAction, m?: Fle
     pending.set(model, { action, at: Date.now() })
     bump()
   }
-  const wait = action === "load" ? "?wait=0" : ""
+  const wait = action === "load" || action === "choose" ? "?wait=0" : ""
   try {
     const body = await api<{ state?: string; pinned?: boolean }>(`admin/models/${encodeURIComponent(model)}/${action}${wait}`, { method: "POST" })
     record({ at: Date.now(), model, action, ok: true, message: body.state ?? (typeof body.pinned === "boolean" ? `pinned ${body.pinned}` : "accepted") })

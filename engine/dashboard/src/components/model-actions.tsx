@@ -3,7 +3,9 @@
 // never disagree about what is offered, what is disabled, or what a click means.
 //
 // Rules (deliberate, mirroring the operator's runbook):
-//  - load needs no confirm: it is reversible and harms nothing but time.
+//  - choose needs no confirm: the retirement it triggers is graceful (drained, cache-saved),
+//    reversible, and the button's tooltip says what it means. It replaced plain load in the pin
+//    era — a load that cannot evict the pinned resident was a button that only ever refused.
 //  - pin/unpin need no confirm: they are synchronous and idempotent.
 //  - park and unload always confirm: both end service for the model, and on this hardware every
 //    transition is compute-queue lifecycle, the risk unit — nobody should start one by accident.
@@ -46,14 +48,19 @@ export function ModelActions({ model }: { model: FleetModel }) {
   const pinned = !!model.pinned
   const canUnload = !busy && (state === "resident" || state === "parked") && !pinned
   const canPin = !busy && !pinned && (state === "resident" || state === "cold" || state === "parked")
-  const loadLabel = state === "parked" ? "Restore" : "Load"
+  const chooseLabel = state === "parked" ? "Choose (restore)" : "Choose"
 
   if (model.adapter) return null
 
   return (
     <span className="inline-flex flex-wrap items-center gap-1" onClick={(e) => e.stopPropagation()}>
       {busy && <span className="mr-1 text-xs text-muted-foreground">{pending ? `${pending}…` : (model.doing ?? "working…")}</span>}
-      {canLoad && <Button size="xs" variant="outline" onClick={() => fire("load")}>{loadLabel}</Button>}
+      {canLoad && (
+        <Tooltip>
+          <TooltipTrigger render={<span><Button size="xs" variant="outline" onClick={() => fire("choose")}>{chooseLabel}</Button></span>} />
+          <TooltipContent>Make this the fleet&apos;s choice — pinned, never evicted; other residents retire gracefully</TooltipContent>
+        </Tooltip>
+      )}
       {canPark && <Button size="xs" variant="outline" onClick={() => setConfirming("park")}>Park</Button>}
       {state === "resident" || state === "parked" ? (
         pinned ? (

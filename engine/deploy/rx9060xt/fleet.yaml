@@ -196,6 +196,7 @@ models:
   qwen4-35b-a3b-disciplined-i4r:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-disciplined-i4r.rad
     priority: 10   # the crown 2026-12-19: eviction-rank king — stale background traffic cannot evict what the operator actually uses
+    pin: true   # operator contract 2026-12-19: the chosen model is immune to eviction AND ttl — only explicit unpin/unload removes it; nothing may interrupt what the operator runs
     max-model-len: 131072
     max-num-seqs: 1
     kv-cache-dtype: i8
