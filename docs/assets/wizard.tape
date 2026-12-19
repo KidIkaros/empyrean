@@ -1,5 +1,6 @@
 # empyrean wizard — bare machine to first words, the real arc.
 # regenerate: vhs docs/assets/wizard.tape (needs ttyd; measurement hits the live fleet)
+# then trim the static tail: gifsicle -O3 wizard.gif '#0-329' -o wizard.gif
 # NOTE: entrypoint is src/index.ts — src/cli.ts is the command library, not a runner.
 Output docs/assets/wizard.gif
 Set FontSize 14
@@ -12,4 +13,4 @@ Enter
 Sleep 1s
 Type "HOME=/tmp/wizrec node src/index.ts init --yes"
 Enter
-Sleep 250s
+Sleep 75s

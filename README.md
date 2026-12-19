@@ -21,7 +21,7 @@ surfaced as live telemetry in both the TUI and the dashboard.
 > this README is the public-face draft; the quickstart is the flow as it will run.
 > the leaderboard and its data are public already.
 
-![the wizard arc — bare machine to first words](docs/assets/wizard.gif)
+![the wizard arc, recorded live — fresh config against real hardware](docs/assets/wizard.gif)
 
 ## quickstart
 
@@ -31,7 +31,7 @@ engine build (the wizard drives it), node ≥ 20 for the operator surface.
 ```sh
 git clone https://github.com/KidIkaros/empyrean.git
 cd empyrean/tui && npm install
-node src/cli.ts init        # the wizard: hardware → engine → models → tuned fleet → first words
+node src/index.ts init      # the wizard: hardware → engine → models → tuned fleet → first words
 ```
 
 The wizard probes your GPU, builds or adopts the engine, scans your drives for

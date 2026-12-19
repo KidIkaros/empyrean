@@ -2,6 +2,11 @@
 
 ## Verify
 
+- ENTRYPOINT TRUTH: `src/index.ts` is the runnable entry (`node src/index.ts init`).
+  `src/cli.ts` is the command LIBRARY — running it directly evaluates the module and
+  exits silently rc 0, which looks exactly like a broken wizard. An entire debugging
+  spiral was lost to this; the tell is "no output but zero exit".
+
 - `npm test` — node --test test/*.test.ts (98/98 as of the fleet-killer hardening).
   Tests MUST NEVER control real servers: PATHS serve-script/pid/meta/fleet-env are
   env-overridden to a stub control plane in test processes, and control assertions read
@@ -290,3 +295,21 @@
   Backups (.pre-empyrean-bak) are automatic on every write.
 - pty-driving the tui/prompt raw-mode multiselect from script/expect layers does not work
   reliably — verify wizard flows with --yes in a sandboxed HOME (os.homedir() follows $HOME).
+
+## Leaderboard operations (added 2026-12-19, feature verified end-to-end)
+
+- The board keys on CANONICAL container identity, never aliases: the engine echoes
+  whatever id the request named, so measurement of "default" must resolve through
+  /v1/models parent chains (resolveCanonicalModel). Keying on the alias produces
+  perpetual new-key false positives — proven live in the recording sandbox.
+- The correctness gate is a real degeneration screen (word/char dominance over
+  visible completions), conservative by design. Reasoning models can absorb the
+  whole token budget invisibly — screenedRuns 0 is a valid measurement, and the
+  report's detail string states exactly what was screened. Never upgrade the
+  detail language beyond what the screen actually checks.
+- yes-mode NEVER prompts and NEVER uploads: contribution is an intentional act.
+  The below-verdict path returns before any prompt-state write — the absence of
+  ~/.config/empyrean/leaderboard-state.json after a yes-run is the correct signal.
+- pkill/pgrep footgun: `pkill -f vhs` matches the invoking shell's own cmdline
+  when the pattern appears in the command text. Split the pattern ("v""hs") or
+  the shell kills itself mid-script and later edits silently never apply.
