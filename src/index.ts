@@ -102,22 +102,26 @@ import {
   renderCommandPalette,
 } from "./views/palette.ts"
 
+import { tokens } from "./theme.ts"
+
 export { createAppContext, getActiveWorkspaceTab } from "./context.ts"
 export type { RadTuiAppContext, WorkspaceTabId, ScreenId } from "./context.ts"
 
-export const RADIANCE_THEME: Theme = {
+export const EMPYREAN_THEME: Theme = {
   ...defaultTheme,
-  primary: { fg: "#ffb224", bold: true },
-  info: { fg: "#38bdf8" },
-  success: { fg: "#4ade80", bold: true },
-  warning: { fg: "#facc15" },
-  destructive: { fg: "#f87171", bold: true },
+  primary: { fg: tokens.ember, bold: true },
+  info: { fg: tokens.glacial },
+  success: { fg: tokens.verdant, bold: true },
+  warning: { fg: tokens.flare },
+  destructive: { fg: tokens.crimson, bold: true },
   border: { fg: "#52525b" },
-  focusBorder: { fg: "#ffb224", bold: true },
-  highlight: { fg: "#18181b", bg: "#ffb224", bold: true },
+  focusBorder: { fg: tokens.ember, bold: true },
+  highlight: { fg: "#18181b", bg: tokens.ember, bold: true },
   selected: { fg: "#f4f4f5", bold: true },
-  active: { fg: "#ffb224", bold: true },
-  code: { fg: "#7dd3fc" },
+  active: { fg: tokens.ember, bold: true },
+  code: { fg: tokens.glacial },
+  /* aegis is reserved for cryptographic surface — pins, handshakes, tunnel state —
+   * and enters views through tokens.aegis directly, never as a generic theme role. */
 }
 
 
@@ -140,7 +144,7 @@ export function createRadTuiApp(
   const keys = createKeyHandler(ctx, actions, shell, hooks)
 
   return {
-    theme: RADIANCE_THEME,
+    theme: EMPYREAN_THEME,
     mouse: hooks?.mouse ?? !hooks?.headless,
     view,
     keys,

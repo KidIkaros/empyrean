@@ -53,15 +53,19 @@ import {
   runRadAutotune,
   testRadianceApi,
 } from "./system.ts"
+import { tokens, fg } from "./theme.ts"
 
 const C = {
   reset: "\x1b[0m",
   bold: "\x1b[1m",
   dim: "\x1b[2m",
-  green: "\x1b[32m",
-  yellow: "\x1b[33m",
-  red: "\x1b[31m",
-  cyan: "\x1b[36m",
+  green: fg(tokens.verdant),
+  yellow: fg(tokens.flare),
+  red: fg(tokens.crimson),
+  cyan: fg(tokens.glacial),
+  ember: fg(tokens.ember),
+  aegis: fg(tokens.aegis),
+  stone: fg(tokens.stone),
 }
 
 function colorize(enable: boolean, code: string, s: string): string {
@@ -1453,6 +1457,16 @@ export async function dispatchCliSubcommand(
   }
   if (cmd === "doctor" || cmd === "--doctor") {
     const code = await cmdDoctor(cfg, args.includes("--json"))
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "init") {
+    const { runWizard } = await import("./init/wizard.ts")
+    const code = await runWizard({
+      resume: args.includes("--resume"),
+      yes: args.includes("--yes") || args.includes("-y"),
+      repoRoot: PATHS.radianceRoot,
+      statePath: process.env.RADTUI_INIT_STATE || undefined,
+    })
     return { handled: true, exitCode: code }
   }
   if (cmd === "status") {
