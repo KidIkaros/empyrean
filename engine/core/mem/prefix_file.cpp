@@ -402,10 +402,18 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
     if (!out) return RAD_E_INVAL;
     *out = FileStats{};
     In in;
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    std::string use_path = path;
+    int fd = ::open(use_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) {
+        use_path = path + ".tmp";
+        fd = ::open(use_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0)
+            RAD_WARN("prefix cache: %s is an interrupted write; the checksum decides whether it "
+                     "is usable", use_path.c_str());
+    }
     if (fd < 0) return errno == ENOENT ? RAD_E_NOTFOUND : RAD_E_IO;
     auto cold = [&](const char* why) {
-        RAD_WARN("prefix cache: %s is not used (%s); starting cold", path.c_str(), why);
+        RAD_WARN("prefix cache: %s is not used (%s); starting cold", use_path.c_str(), why);
         return RAD_E_FORMAT;
     };
     /* Its bytes are served as KV: only a file this server's user wrote and nobody else can
@@ -425,7 +433,7 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
     if (!in.f) { ::close(fd); return RAD_E_IO; }
     in.rem = st.st_size > 0 ? (uint64_t)st.st_size : 0;
     /* Used once, whatever happens below. */
-    std::remove(path.c_str());
+    std::remove(use_path.c_str());
     struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{ in.f };
 
     IdleTiers& T = *tiers_;

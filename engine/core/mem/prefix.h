@@ -497,8 +497,9 @@ public:
      * A restart empties the cache, and every conversation that comes back after it is prefilled
      * cold. save() writes what the host tier and the snapshot store hold to `path` once, at a
      * graceful stop; load() reads it back at the next start, before any request, and unlinks it,
-     * so a file is used once. Nothing touches the file while the server runs, and a load never
-     * causes a write.
+     * so a file is used once. When a stop dies after the write but before the rename, the `.tmp`
+     * is the same write and load() accepts it only if the checksum proves it whole. Nothing
+     * touches the file while the server runs, and a load never causes a write.
      *
      * Only entries with a landed host copy are written (the engine flushes waiting copies first),
      * with the valid snapshots on their chains and the session rows that name them. A row served

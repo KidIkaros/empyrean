@@ -8765,6 +8765,41 @@ TEST(a_saved_prefix_cache_loads_back_into_a_fresh_one) {
     CHECK_EQ(z.f.pc.load(path, "id-1", z.f.ck.mem_arena(), &st), RAD_E_NOTFOUND);
 }
 
+TEST(a_complete_interrupted_prefix_cache_write_is_recovered) {
+    const std::string path = radtest::tmp_path("rad_pcs_interrupted_" + std::to_string(::getpid()));
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    const auto a = tok_run(41000, 320);
+    publish_hybrid(x, 1, a, { 320 });
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+
+    PrefixCache::FileStats st;
+    CHECK_OK(x.f.pc.save(path, "id-1", x.f.ck.mem_arena(), &st));
+    REQUIRE_EQ(st.entries, 20ll);
+    REQUIRE_EQ(::rename(path.c_str(), (path + ".tmp").c_str()), 0);
+
+    TierFixture y;
+    CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_OK(y.f.pc.load(path, "id-1", y.f.ck.mem_arena(), &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    CHECK_EQ(st.sessions, 1ll);
+    CHECK(::access((path + ".tmp").c_str(), F_OK) != 0);
+
+    CHECK_OK(x.f.pc.save(path, "id-1", x.f.ck.mem_arena(), &st));
+    REQUIRE_EQ(::rename(path.c_str(), (path + ".tmp").c_str()), 0);
+    const off_t bytes = (off_t)st.bytes;
+    REQUIRE(bytes > 128);
+    REQUIRE_EQ(::truncate((path + ".tmp").c_str(), bytes - 128), 0);
+    TierFixture z;
+    CHECK_OK(z.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_EQ(z.f.pc.load(path, "id-1", z.f.ck.mem_arena(), &st), RAD_E_FORMAT);
+    CHECK_EQ(z.f.pc.size(), 0ll);
+    CHECK_EQ(z.t.arena().used_slots(), 0ll);
+    CHECK_EQ(z.f.ck.used_slots(), 0ll);
+}
+
 TEST(prefix_file_off_lock_save_pins_slots_and_load_hardening) {
     const std::string path = radtest::tmp_path("rad_pcs_hardening_" + std::to_string(::getpid()));
     TierFixture x;
