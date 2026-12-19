@@ -15,6 +15,7 @@ import {
   type TelemetrySnapshot,
 } from "../system.ts"
 import { renderButtonRowSuffix, renderSemanticButtonRow, shouldActivateListValue } from "../ui.ts"
+import { pinprint, tokens } from "../theme.ts"
 
 export interface NetworkState {
   subview: "access" | "vallum" | "keys"
@@ -252,20 +253,39 @@ export function renderNetworkView(
       })
       const w = Math.max(16, inner.columns - 2)
       let y = inner.y
+      /* the aegis pulse: a session established within the last few seconds is a security
+       * moment — the post-quantum handshake made visible. freshness lives in the data
+       * itself (last_session_unix), so the pulse needs no timers and no view state. */
+      const sessionFresh = Boolean(
+        tel.tunnelLastSessionUnix && Date.now() / 1000 - tel.tunnelLastSessionUnix < 8,
+      )
+      const pulseStyle = { fg: tokens.aegis, bold: true }
       text(
         frame,
         inner.x + 1,
         y++,
         truncate(
           hasNativeRadcore
-            ? `Native empyrean-mesh PQC: ${tel.tunnelRunning ? `● RUNNING (${tel.tunnelListenAddr} -> ${tel.tunnelTargetAddr})` : "○ STANDBY (press [s] to start server)"}`
+            ? `Native empyrean-mesh PQC: ${tel.tunnelRunning ? `● RUNNING (${tel.tunnelListenAddr} -> ${tel.tunnelTargetAddr})` : "○ STANDBY (press [s] to start server)"}${sessionFresh ? "  ◆ handshake" : ""}`
             : tel.vallumAvailable
               ? "vallum-demo: Installed and ready"
               : "vallum-protocol native tunnel offline (build empyrean-mesh)",
           w,
         ),
-        tel.tunnelRunning ? frame.theme.success : hasNativeRadcore ? frame.theme.primary : frame.theme.warning,
+        sessionFresh ? pulseStyle : tel.tunnelRunning ? frame.theme.success : hasNativeRadcore ? frame.theme.primary : frame.theme.warning,
       )
+      if (tel.tunnelLastAttestedPin) {
+        text(
+          frame,
+          inner.x + 1,
+          y++,
+          truncate(
+            `Mesh Sessions: ${tel.tunnelSessionsTotal ?? 0} total · ${tel.tunnelSessionsActive ?? 0} active · last attested ◆${pinprint(tel.tunnelLastAttestedPin)}`,
+            w,
+          ),
+          sessionFresh ? pulseStyle : ({ fg: tokens.aegis } as never),
+        )
+      }
       text(
         frame,
         inner.x + 1,

@@ -212,6 +212,10 @@ export interface TelemetrySnapshot {
   vramGiBHistory?: number[]
   ufwEnabled?: boolean
   tunnelRunning?: boolean
+  tunnelSessionsTotal?: number
+  tunnelSessionsActive?: number
+  tunnelLastSessionUnix?: number
+  tunnelLastAttestedPin?: string
   tunnelMode?: string
   tunnelSuite?: string
   tunnelPublicLine?: string
@@ -557,6 +561,10 @@ export function radcorePayloadToTelemetry(
     vramGiBHistory,
     ufwEnabled: payload.network.ufw_enabled,
     tunnelRunning: payload.tunnel.running,
+    tunnelSessionsTotal: payload.tunnel.sessions_total,
+    tunnelSessionsActive: payload.tunnel.sessions_active,
+    tunnelLastSessionUnix: payload.tunnel.last_session_unix,
+    tunnelLastAttestedPin: payload.tunnel.last_attested_pin,
     tunnelMode: payload.tunnel.active_mode,
     tunnelSuite: payload.tunnel.suite,
     tunnelPublicLine: payload.tunnel.public_line,

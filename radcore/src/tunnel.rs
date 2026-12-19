@@ -54,6 +54,69 @@ pub struct TunnelStatus {
     pub listen_addr: String,
     pub target_addr: String,
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub sessions_total: u64,
+    #[serde(default)]
+    pub sessions_active: u64,
+    #[serde(default)]
+    pub last_session_unix: u64,
+    #[serde(default)]
+    pub last_attested_pin: String,
+}
+
+/* Session telemetry — security made tangible. The daemon records session lifecycle
+ * events to a small json book so observers (the status command, the TUI's aegis pulse)
+ * see handshakes as facts without scraping journals. Written atomically; loss is
+ * cosmetic, never load-bearing — readers treat absence as zero. */
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionBook {
+    pub total: u64,
+    pub active: u64,
+    pub last_established_unix: u64,
+    #[serde(default)]
+    pub last_peer_hint: String,
+    #[serde(default)]
+    pub last_attested_pin: String,
+}
+
+fn session_book_path() -> PathBuf {
+    config_dir().join("tunnel-sessions.json")
+}
+
+fn session_book_update(f: impl Fn(&mut SessionBook)) {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = match LOCK.get_or_init(|| std::sync::Mutex::new(())).lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let path = session_book_path();
+    let mut book: SessionBook = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    f(&mut book);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if book.last_established_unix == 0 {
+        book.last_established_unix = now;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(body) = serde_json::to_string(&book) {
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn session_book_read() -> Option<SessionBook> {
+    std::fs::read_to_string(session_book_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
 }
 
 fn config_dir() -> PathBuf {
@@ -195,6 +258,7 @@ pub fn get_tunnel_status() -> Result<TunnelStateSummary> {
     let (suite, _id, pub_line) = load_or_create_identity(&id_path)?;
     let peers = load_peer_pins(&suite, &[])?;
     let active = read_running_state();
+    let book = session_book_read();
     Ok(TunnelStateSummary {
         status: TunnelStatus {
             suite: format!("0x{:04x} (PostLatticeDecaf448Dual)", suite.id()),
@@ -207,6 +271,10 @@ pub fn get_tunnel_status() -> Result<TunnelStateSummary> {
             listen_addr: active.as_ref().map(|a| a.listen.clone()).unwrap_or_default(),
             target_addr: active.as_ref().map(|a| a.target.clone()).unwrap_or_default(),
             pid: active.map(|a| a.pid),
+            sessions_total: book.as_ref().map(|b| b.total).unwrap_or(0),
+            sessions_active: book.as_ref().map(|b| b.active).unwrap_or(0),
+            last_session_unix: book.as_ref().map(|b| b.last_established_unix).unwrap_or(0),
+            last_attested_pin: book.as_ref().map(|b| b.last_attested_pin.clone()).unwrap_or_default(),
         },
     })
 }
@@ -430,19 +498,36 @@ async fn handle_server_conn(
         let fp = pin_fingerprint(&suite, &peer);
         let prelude = format!("VALLUM-ATTEST {fp} {token}\r\n");
         upstream.write_all(prelude.as_bytes()).await?;
+        let hint_hex = hex_encode(&hint[..4]);
         eprintln!(
             "tunnel: session established for peer hint {} — attested as pin {}…{}",
-            hex_encode(&hint[..4]),
+            hint_hex,
             &fp[..8],
             &fp[fp.len() - 4..]
         );
+        session_book_update(|b| {
+            b.total += 1;
+            b.active += 1;
+            b.last_peer_hint = hint_hex.clone();
+            b.last_attested_pin = fp[..16].to_string();
+            b.last_established_unix = 0; // the writer fills the clock
+        });
     } else {
-        eprintln!(
-            "tunnel: session established for peer hint {}",
-            hex_encode(&hint[..4])
-        );
+        let hint_hex = hex_encode(&hint[..4]);
+        eprintln!("tunnel: session established for peer hint {}", hint_hex);
+        session_book_update(|b| {
+            b.total += 1;
+            b.active += 1;
+            b.last_peer_hint = hint_hex.clone();
+            b.last_attested_pin.clear();
+            b.last_established_unix = 0;
+        });
     }
-    let _ = copy_bidirectional(&mut vstream, &mut upstream).await?;
+    let splice = copy_bidirectional(&mut vstream, &mut upstream).await;
+    session_book_update(|b| {
+        b.active = b.active.saturating_sub(1);
+    });
+    let _ = splice;
     Ok(())
 }
 

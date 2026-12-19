@@ -57,6 +57,10 @@ export interface RadcoreTunnelStatus {
   listen_addr: string
   target_addr: string
   pid: number | null
+  sessions_total?: number
+  sessions_active?: number
+  last_session_unix?: number
+  last_attested_pin?: string
 }
 
 export interface RadcoreTelemetryPayload {

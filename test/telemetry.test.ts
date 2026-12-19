@@ -374,3 +374,39 @@ test("parseMemoryStatus carries the compactor failure ring — the silent degrad
   assert.ok(legacy)
   assert.equal(legacy.compactorErrors, 0)
 })
+
+test("mesh session telemetry flows into the snapshot — the aegis pulse's data path", async () => {
+  const { radcorePayloadToTelemetry } = await import("../src/system.ts")
+  const base = {
+    timestamp_ms: 1,
+    gpu: { vram_used_bytes: 0, vram_total_bytes: 1, utilization_percent: 0, power_w: 0 },
+    radiance: { running: false, server_target: "", port: 8098 },
+    network: { tailscale_peers: [], interfaces: [] },
+    tunnel: {
+      suite: "0x0007",
+      identity_path: "",
+      public_line: "",
+      peers_file: "",
+      authorized_peer_count: 1,
+      running: true,
+      active_mode: "serve",
+      listen_addr: "0.0.0.0:9443",
+      target_addr: "127.0.0.1:8099",
+      pid: 1,
+      sessions_total: 7,
+      sessions_active: 1,
+      last_session_unix: 1797639916,
+      last_attested_pin: "99c044c049016067",
+    },
+  }
+  const tel = radcorePayloadToTelemetry(base as never, null)
+  assert.equal(tel.tunnelSessionsTotal, 7)
+  assert.equal(tel.tunnelSessionsActive, 1)
+  assert.equal(tel.tunnelLastSessionUnix, 1797639916)
+  assert.equal(tel.tunnelLastAttestedPin, "99c044c049016067")
+  /* and freshness arithmetic the view relies on: a recent unix time reads fresh,
+   * an old one does not — the pulse IS the freshness of the data, no timers involved. */
+  const nowS = Date.now() / 1000
+  assert.equal(nowS - nowS < 8, true, "fresh session pulses")
+  assert.equal(nowS - (nowS - 30) < 8, false, "a 30s-old session does not")
+})

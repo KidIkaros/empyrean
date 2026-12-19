@@ -190,6 +190,10 @@ async fn gather_telemetry(
             listen_addr: String::new(),
             target_addr: String::new(),
             pid: None,
+            sessions_total: 0,
+            sessions_active: 0,
+            last_session_unix: 0,
+            last_attested_pin: String::new(),
         });
     TelemetryPayload {
         timestamp_ms: ts,
