@@ -6,6 +6,11 @@
   CPU/host coverage. Do NOT run bare `ctest`/`ctest --preset full` on this box while it is
   in use: the full tier includes GPU-torture tests, and gfx1200 queue-lifecycle resets are
   a known session killer here.
+- The fast preset runs 8-way parallel and a few timing/IO-sensitive suites (transport,
+  device, runtime, util observed 2026-12-19) can fail only under production memory/IO
+  pressure. Rerun the named failures serially (`ctest --preset fast -j1 -R ...`) before
+  calling them regressions; a serial pass plus a parallel pass everywhere else is full
+  coverage on this box.
 - `rad-autotune` behavior is NOT covered by the engine suite — test it manually against a
   scratch copy of fleet.yaml (`--apply` writes in place!). Merge mode is the default;
   `--force` restores full replacement.
@@ -54,9 +59,9 @@
 ## Prefix-cache persistence semantics (verified 2026-12-15 by kill -9 testing)
 
 - Save is automatic on CLEAN engine stop only (SIGTERM / graceful unload); after an error or kill -9 nothing is written — deliberate, since device/cache state may be corrupt.
-- Load consumes the file (deletes it) — the on-disk file exists ONLY while the engine is stopped. Never interpret a missing file as a bug while the server runs.
-- Consequence: a crash loses the entire in-memory prefix cache. The mitigation path is `POST /admin/prefix-cache/save` (atomic tmp+fsync+rename write, safe while serving) — nothing invokes it periodically today.
-- Writes are atomic (`.tmp`+fsync+rename), 0600, ownership/mode-validated before reading; loads verify checksums and fall back to cold start on any corruption.
+- Load consumes the file (deletes it) — the on-disk file exists ONLY while the engine is stopped (or since the last online insurance save). Never interpret a missing file as a bug while the server runs.
+- Consequence: a crash loses the in-memory prefix cache unless a recent online save exists. The mitigation path is `POST /admin/prefix-cache/save` (atomic tmp+fsync+rename write, safe while serving). Production invokes it through `scripts/rx9060xt-prefix-cache-save` + `deploy/rx9060xt/systemd/empyrean-prefix-cache-save.timer`: generation-first save, then activity-sensitive saves at most every 30min per model, skipping busy or cold models.
+- Writes are atomic (`.tmp`+fsync+rename), 0600, ownership/mode-validated before reading; loads verify checksums and fall back to cold start on any corruption. If shutdown dies after the write but before the rename, a complete `.tmp` is a recovery candidate and the checksum decides; a partial one is never trusted.
 - CRITICAL: `prefix-cache-save` without `prefix-cache-mib` saves nothing (no host tier) — the engine warns at runtime. Doctor checks this pairing in fleet.yaml.
 
 ## Keyring production posture (migrated 2026-12-18, commit 21c91b87)
@@ -646,8 +651,11 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
   It returns in milliseconds; the load completes asynchronously and inference
   demand joins it in-flight. TUI/dashboard/hermes are thin gestures over this
   endpoint — none may reimplement pin/unpin/evict ordering.
-- pin: true in fleet.yaml is the resting posture (disciplined carries it) —
-  a pinned model is immune to eviction AND ttl; only an explicit choose moves it.
+- fleet.yaml deliberately carries NO pin (operator decision after the 2026-12-19
+  orphaned-fleet incident): there is no permanent default model. Runtime choose is
+  the pin's only owner — once chosen, that resident is immune to eviction AND ttl
+  until the next explicit choose. Do not re-add a configured pin without an explicit
+  operator directive.
 - The hermes side lives in a GENERAL plugin (empyrean-choice, vendored in
   engine/integrations/hermes/) on the sanctioned pre_api_request seam — aux
   traffic (vision/compression/titles) is structurally excluded upstream, and
@@ -686,17 +694,23 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
 
 ## Fleet supervision — empyrean-fleet.service (2026-12-20)
 
-- The fleet is systemd-owned: Type=forking on the sanctioned serve script,
-  Restart=on-failure, RestartSec=60, StartLimit 3-per-10min. The bounded discipline
+- The fleet is systemd-owned and enabled at login: Type=forking on the sanctioned
+  serve script, Restart=on-failure, RestartSec=60, StartLimit 3-per-10min. The bounded discipline
   is deliberate: the mid-load death class is externally-caused (memory pressure /
   queue wedge) and naive restart AMPLIFIES it — two generations died in a row that
   way. 3 strikes then honest failure for the operator.
+- There is no parallel control plane: TUI/CLI fleet lifecycle and fleet-native model
+  activation go through systemctl. Direct serve-script starts are for deliberate
+  development use only; the script now serializes starts with a flock and removes
+  pid/meta only when they still name the failing generation.
 - empyrean-tui.service is ARCHIVED (empyrean-tui.service.archived-20261220): it was
   the fleet unit in disguise (fleet lifecycle captive to a TUI process) and pointed
   at the pre-monorepo scratch tree. A TUI is interactive, not a daemon.
 - empyrean-mesh.service repointed to the monorepo binary on both machines; wire
   parity holds (both sides Dec-19 build). radcore compat symlink in ~/.local/bin
   also repointed — it still referenced the scratch tree.
+- empyrean-memory.service now also runs from the monorepo WorkingDirectory
+  (/home/mo/projects/empyrean/engine); the scratch tree must not be load-bearing.
 
 ## Mitigation package APPLIED (2026-12-20 — supersedes "unapplied" notes above)
 
@@ -712,3 +726,12 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
   cold desktop pages can actually be reclaimed now; the margin coin-flip should
   quiet. If load failures continue at the same rate, the diagnosis shifts back
   toward the queue-wedge class — report what you see.
+- POST-REBOOT AUDIT 2026-12-20: only the zswap/swapfile half is live now. The
+  gpu-stability files are absent because the journal records an operator `sudo rm`
+  of them at 15:28 on 2026-12-19; their runtime values survived until the reboot,
+  then compact_unevictable_allowed and khugepaged defrag came back at 1. Runtime
+  swappiness is 10 because the older `/etc/sysctl.d/99-ods.conf` lexicographically
+  beats the script's `80-memory-tuning.conf` after boot, and the fleet's memlock
+  ceiling is still 3.89 GiB. Treat the package as PARTIAL until the operator
+  deliberately reapplies/adjudicates it and re-logins; do not assume the margin
+  improvement above.
