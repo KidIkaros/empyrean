@@ -218,9 +218,10 @@
 - Machine A (domain) runs ufw: inbound 9443/tcp must be allowed or cross-machine
   connects die silently while loopback tests pass — a loopback test can never
   prove network reachability.
-- vallum-protocol was a git dependency; VRL1 development switched radcore to
-  PATH deps on the local checkout (documented in radcore/Cargo.toml) — revert
-  to git deps before publishing.
+- vallum-protocol is a git dependency of radcore, pinned by lockfile commit —
+  the path-deps era ended with publication (2026-12-18). Never reintroduce
+  path deps on a local checkout: a fresh clone must build, and path deps break
+  everywhere but the author's machine.
 
 ## VRL1 LAN presence — LIVE IN PRODUCTION (2026-12-19, ADR-0075 ratified)
 
