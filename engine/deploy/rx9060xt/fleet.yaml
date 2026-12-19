@@ -217,6 +217,8 @@ models:
     expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
     expert-pin-top: 0.34
     checkpoint-slots: 4
+    prefix-cache-mib: 512   # 2026-12-19 operator-approved: the harness system prefix is ~32k tokens (~440 MiB KV at i8) — one tier copy serves every new session; saves 100s cold prefill per session
+    prefix-cache-save: ${RADIANCE_STATE_DIR}/disciplined-prefix.cache
     checkpoint-dtype: bf16
     override-chat-template: ${RADIANCE_DEPLOY_DIR}/../chat-templates/qwen4.jinja
     metadata:
