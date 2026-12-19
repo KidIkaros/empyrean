@@ -1,0 +1,86 @@
+id: nanbeige4.3-3b
+source:
+  hf_repo: Nanbeige/Nanbeige4.3-3B
+  local_path: null
+  hf_tags:
+  - transformers
+  - safetensors
+  - nanbeige
+  - text-generation
+  - llm
+  - agent
+  - conversational
+  - custom_code
+  - en
+  - zh
+  - base_model:Nanbeige/Nanbeige4.2-3B
+  - base_model:finetune:Nanbeige/Nanbeige4.2-3B
+  - license:apache-2.0
+  - eval-results
+  - region:us
+  hf_downloads: 16770
+card:
+  harvested: '2026-12-16'
+  base_model: Nanbeige/Nanbeige4.2-3B
+  arch_family: nanbeige
+  method: distillation
+  distill_source: Nanbeige/Nanbeige4.3-33B
+  stated_strengths: coding, software engineering, terminal tasks, tool use, agent skills, professional office work,
+    deep research, web search, reasoning, long-horizon agentic tasks, cross-harness generalization, fast non-thinking
+    mode
+  stated_weaknesses: none stated
+  serving_red_flags: trust_remote_code, special prompt format (enable_thinking / preserve_thinking / tool_call_format),
+    nonstandard attention (Looped Transformer), custom modeling code (trust_remote_code class)
+  license: apache-2.0
+  context_length: 524288
+  parameter_count: 3B
+  benchmark_claims: "Avg 50.67 across 41 benchmarks; Terminal-Bench 2.1 68.57; SWE-bench Pro 67.85; GPQA Diamond\
+    \ 89.40; outperforms all \u22644B baselines and leads 9B\u201315B models"
+  uncensored: unknown
+  one_line: A compact 3B agentic LLM built on a Looped Transformer that uses On-Policy Distillation from a 33B teacher
+    to deliver coding, tool-use, office-work, deep-research, and reasoning performance beyond its size across diverse
+    agent harnesses.
+measured:
+  workup_date: '2026-12-16'
+  runtime_note: "llama-cpp-python CPU Q6_K \u2014 quality measurement only, latencies not fleet-representative"
+  coding:
+    passed: 3
+    of: 3
+    detail: "merge_sorted 157tok, fix_bug 64tok, snake_to_camel 75tok \u2014 all passing in NON-THINKING mode"
+  instruction_following:
+    exact_compliance: true
+    tokens_spent: 2
+    note: "ORANGE in exactly 2 tokens \u2014 minicpm needed 39, lfm3 43-56. Extreme token efficiency, zero reasoning\
+      \ overhead in non-thinking mode"
+  tool_use:
+    correct_call: true
+    format: "qwen-style XML tool_call \u2014 correct function+parameter+value, the format family hermes already\
+      \ parses"
+  serving_validation:
+    date: '2026-12-16'
+    runtime: radiance fork, arch/nanbeige plugin + libr4d h128/gqa6 kernels, iq8r conversion
+    coding: "3/3 — same passes as the reference with matching token economy (162/65/74 vs reference 157/64/75): the loop computes the true model"
+    instruction: exact ORANGE compliance, 3 tokens
+    decode_tok_s: 42
+    footprint_gib: 5.2
+    note: "kernel numeric cases pass (both legs, i8+bf16kv, negative controls); served 5.20 GiB at 16k x 2 i8 KV — co-resides with startlux (8.2 combined) but never with qwen38"
+  contamination_warning: "thinking-mode measurements are worthless: 495-746 tokens of reasoning burn on trivial\
+    \ tasks. enable_thinking=False is mandatory \u2014 the template honors it by pre-closing the think block"
+hardware: null
+role:
+  primary: executor
+  confidence: measured-strong
+  notes: "STRONGEST measured executor candidate: matches minicpm coding (3/3 incl. the snake task both lfm3s fail)\
+    \ with radically better token efficiency. Card claims survived measurement. Arch plugin justified: looped transformer,\
+    \ 22 layers x2 loops, llama-shaped tensors, KV-per-logical-layer + inter-loop norm \u2014 implementation precedented\
+    \ in llama.cpp (+265 lines), exllamav3 (with looped DFlash2), inkling2 in-tree."
+status: serving-validated
+blocker:
+  kind: resolved
+  resolution: "arch/nanbeige plugin + libr4d h128/gqa6 attention written in the fork, converted iq8r, serving-validated 2026-12-16 (committed)"
+  detail: "Looped Transformer: 22 physical layers x num_loops=2 with per-loop NanbeigeLoopAttention modules and\
+    \ loop-scaled cache (total_cache_layers = loops x physical). Tensor names are llama-standard and shapes are\
+    \ vanilla (48h/8kv/hd128, RMSNorm+RoPE) BUT the forward pass is structurally nonstandard \u2014 serving it through\
+    \ the llama arch would run half the model's compute silently (same wrongness class as StartLux causal-read).\
+    \ Correct support = arch plugin work in the fork: implement looped execution with per-loop attention sharing."
+  conversion_attempted: true

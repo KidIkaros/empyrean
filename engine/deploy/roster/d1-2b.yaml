@@ -1,0 +1,34 @@
+id: d1-2b
+source:
+  hf_repo: local
+  local_path: /media/mo/BUENO/ark/llm/d1-2B
+  hf_tags: []
+  hf_downloads: null
+card:
+  harvested: '2026-12-16'
+  base_model: LiquidAI/LFM3-VL-2B
+  arch_family: lfm3
+  method: full-sft
+  distill_source: null
+  stated_strengths: calibrated answers in one forward pass, leads open d1 models on 100+ decision benchmarks, 5.7ms
+    per decision on H100, text/number/date extraction with spans, object localization in images, quantity estimation
+    with intervals, 16-language support, no token generation
+  stated_weaknesses: not a chat model, knowledge-heavy questions favor larger models, answers less reliable past
+    ~64K tokens, estimates less reliable on free quantities than counts/scores, larger set_size costs accuracy on
+    text
+  serving_red_flags: custom modeling code, trust_remote_code, special prompt format, vision tower, custom modeling
+    code (trust_remote_code class)
+  license: lfm1.0
+  context_length: 131072
+  parameter_count: 1.92B
+  benchmark_claims: Decision Index 51.1, DecisionBench 77.1, Decision Bench v4 85.2, JevBench 77.9, ImajevBench
+    75.5, WorkflowEvals 81.6
+  uncensored: unknown
+  one_line: A 2B multimodal decision model that returns calibrated, typed answers (classification, extraction, detection,
+    estimation) for text, images, and video in a single forward pass without generating tokens.
+measured: null
+hardware: null
+role:
+  primary: null
+  confidence: card-only
+  notes: "no measurements yet \u2014 card claims only"

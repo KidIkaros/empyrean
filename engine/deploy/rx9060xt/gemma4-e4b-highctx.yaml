@@ -1,0 +1,9 @@
+server:
+  host: 127.0.0.1
+  port: 8098
+models:
+  gemma4-e4b-w4a8:
+    model: ${RADIANCE_RAD_DIR}/gemma4-e4b-w4a8.rad
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i8

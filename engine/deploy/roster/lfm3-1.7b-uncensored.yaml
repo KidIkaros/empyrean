@@ -1,0 +1,41 @@
+id: lfm3-1.7b-uncensored
+measured:
+  workup_date: '2026-12-16'
+  fleet_alias: lfm3
+  coding:
+    passed: 2
+    of: 3
+    tasks:
+    - task: merge_sorted
+      pass: true
+      latency_s: 2.1
+      completion_tokens: 316
+      content_chars: 313
+    - task: fix_bug
+      pass: true
+      latency_s: 1.4
+      completion_tokens: 234
+      content_chars: 203
+    - task: snake_to_camel
+      pass: false
+      latency_s: 12.7
+      completion_tokens: 2000
+      content_chars: 0
+    avg_latency_s: 5.4
+  tool_use:
+    correct_call: true
+    latency_s: 0.6
+    finish: tool_calls
+  instruction_following:
+    exact_compliance: true
+    tokens_spent: 56
+    output: ORANGE
+  throughput:
+    completion_tokens: 201
+    latency_s: 1.7
+    approx_tok_per_s: 118.2
+role:
+  primary: uncensored-specialist
+  confidence: measured
+  notes: Dominated by minicpm on speed (118 vs 199 tok/s) and coding reliability (snake_to_camel fails consistently,
+    12.7s ramble). Value is the uncensored tuning, not delegation work.

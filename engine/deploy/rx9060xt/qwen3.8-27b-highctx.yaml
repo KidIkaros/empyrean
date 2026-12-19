@@ -1,0 +1,20 @@
+server:
+  host: 127.0.0.1
+  port: 8098
+models:
+  qwen3.8-27b-iq3r-s-v4:
+    model: ${RADIANCE_RAD_DIR}/qwen3.8-27b-iq3r-s-v4.rad
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i4r
+    vision-tower-placement: ram
+    checkpoint-slots: 16
+    checkpoint-dtype: bf16
+    checkpoint-draft-window: true
+    reasoning-effort: medium
+    reasoning-effort-map:
+      high: medium
+    reasoning-effort-budgets:
+      low: {min-tokens: 0, max-tokens: 1024}
+      medium: {min-tokens: 0, max-tokens: 4096}
+      xhigh: {min-tokens: 0, max-tokens: 8192}

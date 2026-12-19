@@ -1,0 +1,20 @@
+# nanbeige-3b-iq8r.recipe -- Nanbeige4.3-3B at IQ8R: every linear of the looped trunk as rotated
+# int8, read against int8 activations (arch/nanbeige). minicpm5-2b-iq8r.recipe's trunk, unchanged:
+# the physical layers' weights are declared once and shared by the loop applications, so the
+# recipe names them once exactly as it does for a straight model.
+#
+# Nanbeige publishes Nanbeige4.3-3B in bf16 only. IQ8R is int8 codes in the 128-wide Hadamard
+# domain with a u8 scale per [1 x 256] of K under a bf16 scale per row. Round to nearest with a
+# scale search: no calibration data is read. The lm_head is int8 with a bf16 scale per [1 x 128],
+# unrotated: the widest GEMM in the model at half the bytes. Every norm and the embedding stay
+# bf16. Nothing is doubled for the loop: the KV cache carries the loop's cost, not the weights.
+#
+#   rad-convert Nanbeige/Nanbeige4.3-3B --arch nanbeige \
+#       --recipe data/recipes/nanbeige-3b-iq8r.recipe -o nanbeige-3b-iq8r.rad
+
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+blk.*.attn_qkv.weight                rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight                rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search

@@ -1,0 +1,2265 @@
+#!/usr/bin/env python3
+"""rad-hillclimb — measurement-driven config tuning for a radiance .rad on this machine.
+
+No AI in the loop: the methodology (ceiling first, one lever at a time, interleaved
+controls, ledger everything, gate on quality) is mechanical, and this tool is the machine.
+It exists because estimation loses to measurement: rad-autotune emits a config from a
+calibrated memory model in one shot and never measures a token per second; the hand-tuned
+production entries in deploy/rx9060xt/fleet.yaml are better because someone hill-climbed
+them. This makes the hill-climb automatic.
+
+The loop, per lever, ordered by expected payoff:
+  control, candidate, control — accept only if the candidate beats BOTH neighbouring
+  controls by >3% on its target metric and regresses nothing else by >3%.
+  Every measurement is a fresh server: load, warmup, >=6 decode samples (median),
+  2 prefill samples, graceful SIGTERM. Never force-killed mid-batch.
+
+Safety posture for a personal computer, not a datacenter:
+  - refuses to run unless the GPU is near idle (no fleet server, no game, no other job)
+  - memory watchdog kills the run if MemAvailable collapses — the box must never OOM
+  - one GPU job at a time, serialized by design; nothing runs in the background
+  - graceful drains only; a stuck server is SIGTERMed with a timeout, SIGKILL logged
+
+Quality posture:
+  - levers are tagged lossless / lossy. Lossy levers (kv dtype below bf16, checkpoint
+    dtype, state dtype) are only tried with --quality labeled, and every lossy acceptance
+    is reported with its measured output divergence.
+  - the winner is checked for greedy equivalence (lossless levers: token-identical output
+    to baseline at temperature 0) and coherence (no degenerate loops). Failures are
+    reported in plain terms rather than hidden; treat them as a reason not to apply.
+  - chosen-token logprobs are recorded as fidelity evidence up to the first divergence;
+    they are evidence, not a numeric tolerance gate.
+  - optional final needle probe at ~50% context.
+
+Provenance and memory:
+  - measurement runs write SCENARIO.json and BASELINE_REFERENCE.json atomically; a full
+    hillclimb adds WINNER_FIDELITY.json. They carry machine/model/runtime/workload identity,
+    exact configs, gate outputs, token ids/logprobs where exposed, and the baseline/winner diff.
+  - verdicts append to a scenario-scoped memory file. Memory never generalizes across
+    machine, model, runtime or workload. A prior deterministic engine refusal skips only
+    the same exact mutation in the same base configuration; capacity failures never skip.
+
+Space awareness:
+  - measures the model's storage read speed; if the model sits on slow storage and the
+    hot tier has room (with margin), the report recommends the move with exact numbers.
+
+Usage:
+  scripts/rad-hillclimb --model MODEL.rad [options]
+  scripts/rad-hillclimb --selftest
+
+Needs only python3, the radiance build tree, and curl-less networking (urllib).
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone
+
+# --------------------------------------------------------------------------- constants
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RADIANCE_BIN = os.path.join(REPO, "build/bin/radiance")
+RAD_INFO = os.path.join(REPO, "build/bin/rad-info")
+RAD_AUTOTUNE = os.path.join(REPO, "build/bin/rad-autotune")
+RADIANCE_HOME = os.path.join(REPO, "build/radiance_home")
+DEPLOY_DIR = os.path.join(REPO, "deploy/rx9060xt")
+
+MIB = 1024.0 * 1024.0
+GIB = 1024.0 ** 3
+
+# keys the hillclimb owns and may write into fleet.yaml — measured performance keys only.
+# everything else (aliases, metadata, reasoning maps, prefix-cache-save) is hand territory.
+PERF_KEYS = {
+    "max-model-len", "max-num-seqs", "max-num-batched-tokens", "kv-cache-dtype",
+    "state-cache-dtype", "checkpoint-dtype", "checkpoint-slots", "num-speculative-tokens",
+    "draft-window", "draft-depth0", "draft-verify", "draft-coupling", "draft-depth",
+    "draft-depth-max", "draft-depth-min", "draft-depth-stop", "draft-min-accept",
+    "draft-hybrid", "spec-ngram", "spec-ngram-min", "spec-ngram-max",
+    "embedding-placement", "vision-tower-placement", "prefill-span", "prefill-span-pass",
+    "prefill-span-first", "prefill-span-min", "prefix-cache-mib", "checkpoint-draft-window",
+    "placement", "host-pool-mib", "expert-pin-top", "expert-profile", "weights-disk-tier",
+    "kv-resident", "kv-host-tokens",
+}
+
+# ------------------------------------------------------------------ provenance helpers
+
+def canonical_json(obj):
+    """One byte-stable spelling of a measurement record: hashes mean the same thing
+    every run, however Python happened to order the source dict."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def sha256_file(path, chunk=1024 * 1024):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def stat_identity(path):
+    st = os.stat(path)
+    return {"path": os.path.abspath(path), "size_bytes": st.st_size,
+            "mtime_ns": st.st_mtime_ns, "ino": st.st_ino}
+
+
+def write_json_atomic(path, payload):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def artifact_sha256(payload):
+    return sha256_text(canonical_json(payload))
+
+
+def mutation_key(mutation):
+    return sha256_text(canonical_json(mutation))[:16]
+
+
+def bench_metrics(br):
+    return {
+        "decode_tps": br.decode_tps,
+        "decode_samples": br.decode_samples,
+        "prefill_tps": br.prefill_tps,
+        "prefill_samples": br.prefill_samples,
+        "ttft_ms": br.ttft_ms,
+        "ttft_samples": br.ttft_samples,
+        "draft_accept_rate": br.draft_accept_rate,
+        "wall_s": br.wall_s,
+        "error": br.error,
+    }
+
+
+def gate_evidence(br, include_output=True):
+    out = {
+        "output_sha256": sha256_text(br.gate_output) if br.gate_output else None,
+        "logprob_status": br.gate_logprob_status,
+        "token_count": len(br.gate_tokens),
+        "tokens": br.gate_tokens,
+        "token_ids": br.gate_token_ids,
+        "logprobs": br.gate_logprobs,
+    }
+    if include_output:
+        out["output"] = br.gate_output
+    return out
+
+
+def first_difference(a, b):
+    n = min(len(a), len(b))
+    for i in range(n):
+        if a[i] != b[i]:
+            return i
+    return n if len(a) != len(b) else -1
+
+
+def compare_gate_fidelity(base, cand):
+    """Compare the fixed greedy gate probe. Token logprobs are comparable only up to
+    the first token divergence: after that the two continuations answer different prefixes.
+    This is evidence, not a hard tolerance gate — reordering reductions can move the last
+    bits even when a lever is mathematically lossless."""
+    out = {
+        "output_identical": bool(base.gate_output) and base.gate_output == cand.gate_output,
+        "output_first_difference_char": first_difference(base.gate_output, cand.gate_output),
+        "logprob_status": "unavailable",
+    }
+    if not base.gate_tokens or not cand.gate_tokens or not base.gate_logprobs or not cand.gate_logprobs:
+        return out
+    same = 0
+    deltas = []
+    n = min(len(base.gate_tokens), len(cand.gate_tokens),
+            len(base.gate_logprobs), len(cand.gate_logprobs))
+    use_ids = (len(base.gate_token_ids) >= n and len(cand.gate_token_ids) >= n
+               and all(x is not None for x in base.gate_token_ids[:n])
+               and all(x is not None for x in cand.gate_token_ids[:n]))
+    for i in range(n):
+        if use_ids:
+            different = base.gate_token_ids[i] != cand.gate_token_ids[i]
+        else:
+            different = base.gate_tokens[i] != cand.gate_tokens[i]
+        if different:
+            break
+        same += 1
+        try:
+            deltas.append(abs(float(cand.gate_logprobs[i]) - float(base.gate_logprobs[i])))
+        except (TypeError, ValueError):
+            pass
+    max_token_positions = max(len(base.gate_tokens), len(cand.gate_tokens))
+    out.update({
+        "logprob_status": "ok",
+        "token_comparison": "id" if use_ids else "text",
+        "compared_token_positions": same,
+        "logprob_positions_compared": len(deltas),
+        "first_token_divergence": same if same < max_token_positions else -1,
+        "mean_abs_logprob_delta_before_divergence": statistics.mean(deltas) if deltas else 0.0,
+        "max_abs_logprob_delta_before_divergence": max(deltas) if deltas else 0.0,
+    })
+    return out
+
+# ------------------------------------------------------------------ container profile
+
+@dataclass
+class ContainerFacts:
+    path: str
+    size_bytes: int
+    arch: str
+    n_layers: int = 0
+    n_embd: int = 0
+    n_head: int = 0
+    n_head_kv: int = 0
+    head_dim: int = 0
+    n_vocab: int = 0
+    n_ctx_train: int = 0
+    n_expert: int = 0
+    n_expert_used: int = 0
+    full_attn_layers: int = 0
+    linear_attn: bool = False
+    has_vision: bool = False
+    has_draft: bool = False
+    meta: dict = field(default_factory=dict)
+
+    @property
+    def kv_bytes_per_token_bf16(self):
+        if not self.full_attn_layers:
+            return 0.0
+        elems = 2.0 * self.full_attn_layers * max(1, self.n_head_kv) * max(64, self.head_dim)
+        return elems * 2.0
+
+def read_container(path):
+    out = subprocess.run([RAD_INFO, path], capture_output=True, text=True, timeout=120)
+    if out.returncode != 0:
+        raise RuntimeError(f"rad-info failed on {path}: {out.stderr[:400]}")
+    meta = {}
+    in_meta = False
+    for line in out.stdout.splitlines():
+        if line.startswith("metadata ("):
+            in_meta = True
+            continue
+        if in_meta:
+            m = re.match(r"^\s{2,}(\S+)\s+(.+?)\s*$", line)
+            if m:
+                meta[m.group(1)] = m.group(2)
+            elif line.strip() and not line.startswith(" "):
+                in_meta = False
+        if "architecture" in line and "arch" not in meta:
+            mm = re.match(r"\s*architecture\s+(\S+)", line)
+            if mm:
+                meta["arch_line"] = mm.group(1)
+    def gi(key, default=0):
+        try:
+            return int(float(meta.get(key, default)))
+        except (ValueError, TypeError):
+            return default
+    layer_types = meta.get("text_config.layer_types", "")
+    full = layer_types.count("full_attention")
+    linear = "linear_attention" in layer_types
+    if not full:
+        full = gi("n_layers")  # dense attention-only model
+    cf = ContainerFacts(
+        path=path,
+        size_bytes=os.path.getsize(path),
+        arch=meta.get("arch_line", meta.get("model_type", "?")),
+        n_layers=gi("n_layers"),
+        n_embd=gi("n_embd", gi("text_config.hidden_size")),
+        n_head=gi("n_head", gi("text_config.num_attention_heads")),
+        n_head_kv=gi("n_head_kv", gi("text_config.num_key_value_heads")),
+        head_dim=gi("head_dim", gi("text_config.head_dim", 128)),
+        n_vocab=gi("n_vocab"),
+        n_ctx_train=gi("n_ctx_train", gi("text_config.max_position_embeddings")),
+        n_expert=gi("n_expert"),
+        n_expert_used=gi("n_expert_used"),
+        full_attn_layers=full,
+        linear_attn=linear,
+        has_vision=gi("image_token_id") > 0 or gi("language_model_only") == 0 and "vision" in json.dumps(meta),
+        has_draft=(gi("text_config.mtp_num_hidden_layers") > 0
+                   or gi("mtp_config.num_hidden_layers") > 0
+                   or gi("dflash_config.num_hidden_layers") > 0
+                   or any(k.startswith("mtp") and "layers" in k and gi(k) > 0 for k in meta)),
+        meta=meta,
+    )
+    return cf
+
+# ----------------------------------------------------------------------- yaml emission
+
+def yaml_scalar(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    s = str(v)
+    if re.match(r"^[A-Za-z0-9_./+-]+$", s):
+        return s
+    return json.dumps(s)
+
+def total_ram_mib():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return 32768
+
+
+def render_config(model_name, model_path, keys, port, state_dir, host_headroom_mib=4096):
+    """A minimal single-model server yaml — the hillclimb owns every line."""
+    lines = [
+        "server:",
+        "  host: 127.0.0.1",
+        f"  port: {port}",
+        "  log: info",
+        "memory:",
+        "  gpu-headroom-mib: 96",
+        f"  host-headroom-mib: {int(host_headroom_mib)}",
+        "scheduler:",
+        "  load-timeout: 300s",
+        "  drain-timeout: 30s",
+        "  warm-up: false",
+        "defaults:",
+        "  preload: true",
+        "  ttl: 0",
+        "  park: unload",
+        "models:",
+        f"  {model_name}:",
+        f"    model: {model_path}",
+    ]
+    for k in sorted(keys):
+        lines.append(f"    {k}: {yaml_scalar(keys[k])}")
+    return "\n".join(lines) + "\n"
+
+# ------------------------------------------------------------------ server lifecycle
+
+class ServerError(RuntimeError):
+    pass
+
+class Server:
+    """One radiance process serving one candidate config. Lifecycle is deliberate:
+    preload before health, graceful SIGTERM, SIGKILL only on timeout and logged."""
+
+    def __init__(self, yaml_text, workdir, tag, port):
+        self.dir = os.path.join(workdir, "runs", tag)
+        os.makedirs(self.dir, exist_ok=True)
+        self.yaml_path = os.path.join(self.dir, "config.yaml")
+        with open(self.yaml_path, "w") as f:
+            f.write(yaml_text)
+        self.log_path = os.path.join(self.dir, "server.log")
+        self.port = port
+        self.proc = None
+        self.kill_reason = None
+
+    def start(self, timeout=300):
+        env = dict(os.environ)
+        env["RADIANCE_HOME"] = RADIANCE_HOME
+        env.pop("RADIANCE_API_KEY", None)
+        log = open(self.log_path, "w")
+        self.proc = subprocess.Popen(
+            [RADIANCE_BIN, "--config", self.yaml_path],
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            env=env, start_new_session=True)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                tail = self._log_tail()
+                raise ServerError(f"radiance exited {self.proc.returncode} at load: {tail}")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2) as r:
+                    if r.status == 200:
+                        return
+            except (urllib.error.URLError, OSError):
+                pass
+            time.sleep(1.0)
+        self.stop(force=True)
+        raise ServerError(f"radiance did not become healthy in {timeout}s: {self._log_tail()}")
+
+    def _log_tail(self, n=30):
+        try:
+            with open(self.log_path) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return "(no log)"
+        # error-class lines first (radiance prints the fatal error BEFORE its long
+        # startup report, so a plain tail misses the cause entirely), then the tail
+        errors = [l for l in lines if l.startswith("E ") or "unsupported" in l.lower()
+                  or "out of memory" in l.lower() or "could not place" in l.lower()]
+        tail = lines[-n:]
+        seen = set(errors)
+        combined = errors + [l for l in tail if l not in seen]
+        return "\n".join(combined[:n + len(errors)])
+
+    def request(self, payload, timeout=180):
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/v1/chat/completions",
+            data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    def stop(self, force=False, timeout=30):
+        if not self.proc or self.proc.poll() is not None:
+            return
+        if force:
+            self.proc.kill()
+            self.proc.wait()
+            self.kill_reason = "forced"
+            return
+        self.proc.send_signal(signal.SIGTERM)
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            self.kill_reason = "sigkill-after-sigterm-timeout"
+
+# --------------------------------------------------------------------------- the bench
+
+DECODE_PROMPT = (
+    "Write a detailed technical explanation of how a memory hierarchy works in a modern "
+    "computer, covering registers, caches, RAM and storage, with concrete numbers and "
+    "an explanation of why each level exists. Be thorough and systematic."
+)
+
+GATE_PROMPT = (
+    "Explain the difference between a process and a thread, then give one example "
+    "of a task better suited to each. Answer in plain prose."
+)
+
+PREFILL_LEN = 4096
+
+
+def unique_prompt(nonce):
+    return [
+        {"role": "system", "content": f"session {nonce}"},
+        {"role": "user", "content": DECODE_PROMPT},
+    ]
+
+@dataclass
+class BenchResult:
+    decode_tps: float = 0.0       # median predicted_per_second
+    decode_samples: list = field(default_factory=list)
+    prefill_tps: float = 0.0      # median prompt_per_second at ~prefill_len
+    prefill_samples: list = field(default_factory=list)
+    ttft_ms: float = 0.0
+    ttft_samples: list = field(default_factory=list)
+    draft_accept_rate: float = 0.0  # accepted / proposed, when drafting
+    wall_s: float = 0.0
+    gate_output: str = ""            # fixed-prompt greedy output — comparable across configs
+    gate_tokens: list = field(default_factory=list)      # gate output token strings, when available
+    gate_token_ids: list = field(default_factory=list)   # token ids beside those strings
+    gate_logprobs: list = field(default_factory=list)    # chosen-token logprobs for those tokens
+    gate_logprob_status: str = "off"
+    decode_texts: list = field(default_factory=list)  # sample bodies for coherence checks
+    error: str = ""
+
+    def summary(self):
+        acc = f", accept-rate {self.draft_accept_rate:.2f}" if self.draft_accept_rate else ""
+        return (f"decode {self.decode_tps:.1f} tok/s (n={len(self.decode_samples)}), "
+                f"prefill {self.prefill_tps:.0f} tok/s, ttft {self.ttft_ms:.0f} ms{acc}")
+
+def bench_server(srv, model_name, samples=6, decode_tokens=192, prefill_len=PREFILL_LEN,
+                 keep_outputs=False):
+    """The measurement protocol. Every request carries a fresh nonce so the prefix cache
+    can never contaminate a measurement. Numbers come from the server's own timings:
+    predicted_per_second is decode, prompt_per_second is prefill."""
+    res = BenchResult()
+    t0 = time.time()
+    # warmup — first inference carries kernel warmup that is not the steady state
+    try:
+        srv.request({"model": model_name, "messages": unique_prompt("warmup"),
+                     "max_tokens": 16, "temperature": 0}, timeout=240)
+    except Exception as e:
+        res.error = f"warmup failed: {e}"
+        return res
+
+    draft_props, draft_accs = 0, 0
+    for i in range(samples):
+        nonce = hashlib.sha256(f"{time.time()}-{i}".encode()).hexdigest()[:12]
+        try:
+            r = srv.request({"model": model_name, "messages": unique_prompt(nonce),
+                             "max_tokens": decode_tokens, "temperature": 0,
+                             "ignore_eos": True}, timeout=240)
+        except Exception as e:
+            res.error = f"decode sample {i} failed: {e}"
+            return res
+        t = r.get("timings", {})
+        tps = t.get("predicted_per_second")
+        if tps:
+            res.decode_samples.append(tps)
+        if t.get("ttft_ms") is not None:
+            res.ttft_samples.append(t["ttft_ms"])
+        dn, da = t.get("draft_n", 0), t.get("draft_n_accepted", 0)
+        draft_props += dn
+        draft_accs += da
+        try:
+            res.decode_texts.append(r["choices"][0]["message"]["content"])
+        except (KeyError, IndexError):
+            pass
+
+    # the gate probe: fixed prompt, greedy — its output is the equivalence witness. Ask for
+    # chosen-token logprobs as fidelity evidence; they are a raw-distribution readout and do
+    # not change sampling. Some kernel sets cannot produce them, so unsupported logprobs fall
+    # back to the text-only witness rather than failing the measurement.
+    if keep_outputs:
+        def gate_request(with_logprobs):
+            payload = {"model": model_name, "messages": [
+                {"role": "user", "content": GATE_PROMPT}],
+                "max_tokens": 96, "temperature": 0}
+            if with_logprobs:
+                payload["logprobs"] = True
+            return srv.request(payload, timeout=240)
+
+        r = None
+        try:
+            r = gate_request(True)
+            res.gate_logprob_status = "ok"
+        except Exception:
+            try:
+                r = gate_request(False)
+                res.gate_logprob_status = "unavailable"
+            except Exception as e:
+                res.error = f"gate probe failed: {e}"
+                return res
+        try:
+            msg = r["choices"][0]["message"]
+            res.gate_output = msg.get("content") or ""
+            lp = r["choices"][0].get("logprobs") or {}
+            for ent in lp.get("content") or []:
+                res.gate_tokens.append(str(ent.get("token", "")))
+                res.gate_token_ids.append(ent.get("id"))
+                res.gate_logprobs.append(ent.get("logprob"))
+            if res.gate_logprob_status == "ok" and not res.gate_tokens:
+                res.gate_logprob_status = "empty"
+        except (KeyError, IndexError, TypeError) as e:
+            res.error = f"gate probe parse failed: {e}"
+            return res
+
+    # prefill probe: a long unique prompt; the nonce makes it cache-proof
+    filler_src = DECODE_PROMPT + " " + (DECODE_PROMPT.upper()) + " "
+    filler = (filler_src * 200)[:prefill_len * 4]  # ~4 chars/token worst case
+    for i in range(2):
+        nonce = hashlib.sha256(f"pf-{time.time()}-{i}".encode()).hexdigest()[:12]
+        try:
+            r = srv.request({"model": model_name, "messages": [
+                {"role": "system", "content": f"pf {nonce}"},
+                {"role": "user", "content": filler + "\n\nSummarize the above in one word."}],
+                "max_tokens": 8, "temperature": 0}, timeout=300)
+        except Exception as e:
+            res.error = f"prefill probe {i} failed: {e}"
+            return res
+        pps = r.get("timings", {}).get("prompt_per_second")
+        if pps:
+            res.prefill_samples.append(pps)
+
+    if res.decode_samples:
+        res.decode_tps = statistics.median(res.decode_samples)
+    if res.prefill_samples:
+        res.prefill_tps = statistics.median(res.prefill_samples)
+    if res.ttft_samples:
+        res.ttft_ms = statistics.median(res.ttft_samples)
+    if draft_props > 0:
+        res.draft_accept_rate = draft_accs / max(1, draft_props)
+    res.wall_s = time.time() - t0
+    return res
+
+# ----------------------------------------------------------------------- the watchdog
+
+class Watchdog(threading.Thread):
+    """Polls system memory pressure. Trips an event the main loop checks between
+    measurements; inside a measurement the server is left to finish its bench rather
+    than being killed mid-batch — the trip aborts the RUN, not the in-flight request."""
+
+    def __init__(self, floor_mib=2048, interval=2.0):
+        super().__init__(daemon=True)
+        self.floor_mib = floor_mib
+        self.interval = interval
+        self.tripped = threading.Event()
+        self.reason = ""
+        self.min_available_mib = None
+        self._stop_flag = threading.Event()
+
+    @staticmethod
+    def mem_available_mib():
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) / 1024.0
+        except OSError:
+            pass
+        return None
+
+    def run(self):
+        while not self._stop_flag.is_set():
+            avail = self.mem_available_mib()
+            if avail is not None:
+                if self.min_available_mib is None or avail < self.min_available_mib:
+                    self.min_available_mib = avail
+                if avail < self.floor_mib:
+                    self.reason = f"MemAvailable {avail:.0f} MiB below floor {self.floor_mib} MiB"
+                    self.tripped.set()
+                    return
+            time.sleep(self.interval)
+
+    def stop(self):
+        self._stop_flag.set()
+
+def vram_used_mib():
+    total = 0
+    for base in sorted(_glob_cards()):
+        try:
+            with open(os.path.join(base, "device/mem_info_vram_used")) as f:
+                total += int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+    return total / MIB if total else None
+
+def _glob_cards():
+    base = "/sys/class/drm"
+    try:
+        return [os.path.join(base, d) for d in os.listdir(base)
+                if re.match(r"card\d+$", d) and
+                os.path.exists(os.path.join(base, d, "device/mem_info_vram_used"))]
+    except OSError:
+        return []
+
+def mem_available_mib():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def wait_host_settled(baseline_mib, slop_mib=2048, timeout_s=120, quiet=False):
+    """the host twin of wait_vram_settled — and the bigger lever for tiered models:
+    the qwen4unc server pins ~17 GiB of host memory (pool, mover, checkpoint slots)
+    whose release lags process exit exactly like the card's does. measured in
+    production 2026-12-16: a control launched inside the lag found 7 GiB available
+    where 23 was the truth, and failed fixed-cost accounting — a meritless missing
+    measurement, again. wait until MemAvailable climbs back near the preflight
+    baseline; desktop fluctuation is absorbed by the 2 GiB slop."""
+    if baseline_mib is None:
+        return
+    deadline = time.time() + timeout_s
+    floor = baseline_mib - slop_mib
+    while time.time() < deadline:
+        avail = mem_available_mib()
+        if avail is not None and avail >= floor:
+            return
+        time.sleep(2.0)
+    if not quiet:
+        print(f"  warning: host memory did not settle within {timeout_s}s "
+              f"(available {mem_available_mib():.0f} MiB vs baseline {baseline_mib:.0f}) — measuring anyway")
+
+
+def wait_vram_settled(baseline_mib, slop_mib=384, timeout_s=90, quiet=False):
+    """after a server stops, wait until the card's memory is actually back near the
+    preflight baseline. process exit is not memory release — the driver teardown of
+    a large tiered allocation lags, and the next server's fixed-cost accounting runs
+    against memory that is still on its way out (measured in production 2026-12-15:
+    a control launched 2 s after a 14 GiB tiered server stopped failed at load; the
+    identical config served fine every time the release had completed)."""
+    if baseline_mib is None:
+        return
+    deadline = time.time() + timeout_s
+    ceiling = baseline_mib + slop_mib
+    while time.time() < deadline:
+        used = vram_used_mib()
+        if used is not None and used <= ceiling:
+            return
+        time.sleep(2.0)
+    used = vram_used_mib()
+    if not quiet:
+        print(f"  warning: VRAM did not settle within {timeout_s}s "
+              f"(used {used:.0f} MiB vs baseline {baseline_mib:.0f}) — measuring anyway")
+
+
+# --------------------------------------------------------------------------- guards
+
+class GuardError(RuntimeError):
+    pass
+
+def check_gpu_exclusive(fleet_port=8098, hillclimb_port=None):
+    """Refuse unless the GPU is near idle. The desktop compositor and X own a baseline
+    (~1.5-2 GiB); anything beyond means a game, another server, or the fleet."""
+    # the fleet server must not run: it would contend for VRAM mid-experiment
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{fleet_port}/health", timeout=1):
+            raise GuardError(
+                f"the fleet server is up on port {fleet_port} — stop it first "
+                "(scripts/rx9060xt-serve.sh stop). The hillclimb needs the GPU to itself.")
+    except urllib.error.URLError:
+        pass
+    except OSError:
+        pass
+    if hillclimb_port:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{hillclimb_port}/health", timeout=1):
+                raise GuardError(
+                    f"port {hillclimb_port} already answers — another hillclimb (or a stray "
+                    "server from one) is still running. two harnesses would interleave "
+                    "measurements and corrupt every verdict. kill it first.")
+        except urllib.error.URLError:
+            pass
+        except OSError:
+            pass
+    used = vram_used_mib()
+    if used is not None and used > 3072:
+        raise GuardError(
+            f"VRAM in use: {used:.0f} MiB — something GPU-heavy is running "
+            "(a game, a browser binge, another inference job). The hillclimb needs "
+            "the machine quiet; run it when the box is otherwise idle.")
+    return used
+
+def check_disk_space(path, need_mib=256):
+    usage = shutil.disk_usage(path)
+    if usage.free < need_mib * MIB:
+        raise GuardError(f"only {usage.free / MIB:.0f} MiB free under {path}")
+    return usage.free
+
+def measure_storage_speed(path, probe_mib=256):
+    """Read speed of the model's home in MiB/s, measured with iflag=direct — the page
+    cache must never contaminate it, because radiance reads weights O_DIRECT and the
+    cache never helps a cold load either. This is the honest cold-load floor."""
+    size_mib = os.path.getsize(path) / MIB
+    count = max(1, int(min(probe_mib, size_mib) / 8))
+    try:
+        t0 = time.time()
+        subprocess.run(["dd", f"if={path}", "of=/dev/null", "bs=8M", f"count={count}",
+                        "iflag=direct", "status=none"],
+                       capture_output=True, timeout=120)
+        dt = time.time() - t0
+        if dt > 0:
+            return count * 8 / dt
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return None
+
+# --------------------------------------------------------------------------- ceilings
+
+def active_weight_gb(facts: ContainerFacts):
+    """Bytes actually read per decode token. Dense: everything. MoE: the trunk plus the
+    experts one token activates — without per-plane byte splits we take the expert mass
+    at 80% of the container (typical for sparse MoE) and scale by used/total. Coarse,
+    and labelled as such in the report."""
+    total_gb = facts.size_bytes / 1e9
+    if not facts.n_expert or facts.n_expert <= 1:
+        return total_gb
+    expert_frac = 0.8
+    trunk_gb = total_gb * (1 - expert_frac)
+    expert_gb = total_gb * expert_frac * max(1, facts.n_expert_used) / facts.n_expert
+    return trunk_gb + expert_gb
+
+
+def decode_ceiling(facts: ContainerFacts, bandwidth_gbs, ctx_tokens=8192, kv_dtype="i4r",
+                   accept_len=1.0):
+    """Dense-or-MoE decode ceiling in tok/s. Bytes read per emitted token:
+    active weights + KV at the working context, divided by measured bandwidth.
+    Speculation divides the target pass cost by the accept length and adds the draft cost
+    as a small surcharge — a coarse model, honestly labelled."""
+    weights_gb = active_weight_gb(facts)
+    kv_frac = {"bf16": 1.0, "i8": 0.525, "i6r": 0.39, "i4r": 0.27}.get(kv_dtype, 0.27)
+    kv_gb = facts.kv_bytes_per_token_bf16 * kv_frac * ctx_tokens / 1e9
+    step_gb = weights_gb + kv_gb
+    if accept_len > 1.0:
+        # the verify pass reads everything once for accept_len tokens; the draft's own
+        # cost is small beside the trunk but not zero — surcharged at 8%
+        step_gb = step_gb * 1.08 / accept_len
+    return bandwidth_gbs / step_gb
+
+def prefill_ceiling(facts: ContainerFacts, peak_tflops, mfu=0.5):
+    active_b = facts.size_bytes / 1e9 / 0.5  # crude: bytes-per-param ~0.5 at 4bpw
+    flops_per_tok = 2 * active_b * 1e9
+    return mfu * peak_tflops * 1e12 / flops_per_tok if flops_per_tok else 0.0
+
+# ----------------------------------------------------------------------- lever ladder
+
+@dataclass
+class Lever:
+    name: str
+    target: str            # metric this lever optimizes: decode|prefill|memory
+    quality: str           # lossless | lossy
+    applies: object        # predicate(facts, cfg) -> bool
+    mutations: object      # fn(facts, cfg) -> list of (label, {key: value} mutations)
+    note: str = ""
+
+def _spec_tokens_sweep(facts, cfg):
+    cur = cfg.get("num-speculative-tokens", "auto")
+    out = []
+    for n in (2, 3, 4, 6):
+        if str(n) != str(cur):
+            out.append((f"num-speculative-tokens={n}", {"num-speculative-tokens": n}))
+    return out[:2]  # bound the sweep: nearest neighbours first
+
+def _kv_dtype_neighbours(facts, cfg):
+    order = ["bf16", "i8", "i6r", "i4r"]
+    cur = str(cfg.get("kv-cache-dtype", "bf16"))
+    if cur not in order:
+        return []
+    i = order.index(cur)
+    out = []
+    for j in (i - 1, i + 1):
+        if 0 <= j < len(order):
+            out.append((f"kv-cache-dtype={order[j]}", {"kv-cache-dtype": order[j]}))
+    return out
+
+def _prefill_span_sweep(facts, cfg):
+    cur = cfg.get("prefill-span", 1)
+    out = []
+    for n in (2, 4):
+        if n != cur:
+            out.append((f"prefill-span={n}", {"prefill-span": n}))
+    return out[:1]
+
+def _batched_tokens_sweep(facts, cfg):
+    cur = cfg.get("max-num-batched-tokens", 0)
+    out = []
+    for n in (8192, 16384):
+        if n != cur:
+            out.append((f"max-num-batched-tokens={n}", {"max-num-batched-tokens": n}))
+    return out[:1]
+
+def _drafting_enabled(c):
+    """A container with a draft head drafts by default — measured on inkling2: acceptance
+    0.29 with zero drafting keys in the config. only an explicit 0/off disables it."""
+    v = str(c.get("num-speculative-tokens", "auto")).lower()
+    return v not in ("0", "off", "false", "none")
+
+
+LEVER_LADDER = [
+    Lever("spec-tokens-sweep", "decode", "lossless",
+          lambda f, c: f.has_draft,
+          _spec_tokens_sweep,
+          "the best draft length depends on the machine, not the model card — and for a "
+          "config that never enabled drafting, this lever is what turns it on"),
+    Lever("draft-window-adaptive", "decode", "lossless",
+          lambda f, c: f.has_draft and _drafting_enabled(c)
+          and str(c.get("draft-window", "fixed")) != "adaptive",
+          lambda f, c: [("draft-window=adaptive,draft-depth0=on",
+                         {"draft-window": "adaptive", "draft-depth0": "on"})],
+          "adaptive window follows measured acceptance; depth0 allows skipping drafting when the plain step pays — levers.md: sweep draft length per workload"),
+    Lever("draft-verify-mode", "decode", "lossless",
+          lambda f, c: f.has_draft and _drafting_enabled(c)
+          and str(c.get("draft-coupling", "off")) != "on",
+          lambda f, c: [("draft-verify=block", {"draft-verify": "block"}),
+                        ("draft-verify=traversal", {"draft-verify": "traversal",
+                                                    "draft-coupling": "on"})],
+          "block/traversal verification accept more drafts per step at the same output law"),
+    Lever("draft-min-accept", "decode", "lossless",
+          lambda f, c: f.has_draft and _drafting_enabled(c) and not c.get("draft-min-accept"),
+          lambda f, c: [("draft-min-accept=1.3", {"draft-min-accept": 1.3})],
+          "stop drafting for sequences where it measuredly does not pay"),
+    Lever("kv-dtype", "decode", "lossy",
+          lambda f, c: f.full_attn_layers > 0,
+          _kv_dtype_neighbours,
+          "KV bytes per token — a memory lever that also moves decode speed at long context; LOSSY, divergence is reported"),
+    Lever("checkpoint-dtype", "decode", "lossy",
+          lambda f, c: f.linear_attn and str(c.get("checkpoint-dtype", "f32")) == "f32",
+          lambda f, c: [("checkpoint-dtype=bf16", {"checkpoint-dtype": "bf16"})],
+          "halves checkpoint memory; rounds state once on resume"),
+    Lever("prefill-span", "prefill", "lossless",
+          lambda f, c: f.linear_attn,
+          _prefill_span_sweep,
+          "spanned prefill reads each expert/weight once for the step — big prefill lever on hybrids"),
+    Lever("batched-tokens", "prefill", "lossless",
+          lambda f, c: True,
+          _batched_tokens_sweep,
+          "larger steps carry more prefill per launch"),
+    Lever("spec-ngram", "decode", "lossless",
+          lambda f, c: not c.get("spec-ngram") and not f.has_draft,
+          lambda f, c: [("spec-ngram=3", {"spec-ngram": 3})],
+          "prompt-lookup speculation pays on repetitive agentic text; verified lossless. "
+          "engine-refused when the container declares a real draft head — hence the gate"),
+]
+
+# --------------------------------------------------------------------------- verdicts
+
+def verdict(ctl_before: BenchResult, cand: BenchResult, ctl_after: BenchResult,
+            target="decode"):
+    """The acceptance rule, verbatim from the methodology: candidate must beat BOTH
+    neighbouring controls by >3% on its target metric and regress nothing else by >3%."""
+    metric = {"decode": "decode_tps", "prefill": "prefill_tps"}.get(target, "decode_tps")
+    cb, ca = getattr(ctl_before, metric), getattr(ctl_after, metric)
+    cd = getattr(cand, metric)
+    if not cb or not ca or not cd:
+        return False, "missing measurements", {}
+    ctl_best = max(cb, ca)
+    gain = cd / ctl_best - 1.0
+    other = "prefill_tps" if metric == "decode_tps" else "decode_tps"
+    ob, oa, od = getattr(ctl_before, other), getattr(ctl_after, other), getattr(cand, other)
+    regression = 0.0
+    if ob and oa and od:
+        regression = 1.0 - od / max(ob, oa)
+    accept = gain > 0.03 and regression < 0.03
+    detail = {
+        "target_metric": metric, "ctl_before": cb, "ctl_after": ca, "candidate": cd,
+        "gain_pct": round(gain * 100, 1), "other_regression_pct": round(regression * 100, 1),
+    }
+    if accept:
+        return True, f"+{detail['gain_pct']}% {metric} vs both controls, regression {detail['other_regression_pct']}%", detail
+    return False, f"gain {detail['gain_pct']}% (need >3% vs both controls), regression {detail['other_regression_pct']}%", detail
+
+
+def needle_report_line(result):
+    """The final report must say what the probe actually did. In particular a pass is
+    verification, while a probe error is only an unverified result — never a model failure."""
+    status = result.get("status", "not-run")
+    tokens = result.get("probe_tokens")
+    at = f" at ~{tokens} tokens" if tokens else ""
+    if status == "pass":
+        return f"  verified: long-context needle retrieval{at}"
+    if status == "fail":
+        return f"  FAILED: long-context needle retrieval{at}"
+    why = {
+        "skipped": "skipped by flag",
+        "unverified": "probe error",
+        "not-run": result.get("reason", "not run"),
+    }.get(status, f"status {status}")
+    return f"  not verified: long-context needle retrieval ({why})"
+
+# ------------------------------------------------------------------------- the ledger
+
+class Ledger:
+    def __init__(self, workdir):
+        self.path = os.path.join(workdir, "ledger.jsonl")
+        self.plan_path = os.path.join(workdir, "PLAN.md")
+
+    def log(self, record):
+        record["ts"] = datetime.now(timezone.utc).isoformat()
+        with open(self.path, "a") as f:
+            f.write(json.dumps(record) + "\n")
+
+    def plan(self, text):
+        with open(self.plan_path, "a") as f:
+            f.write(text + "\n")
+
+# ------------------------------------------------------- scenario identity and memory
+
+def machine_identity():
+    """The machine facts a performance answer depends on. This is provenance, not a
+    stable hardware serial number: missing sysfs fields simply omit themselves."""
+    cpu = ""
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    cpu = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    cards = []
+    try:
+        for name in sorted(os.listdir("/sys/class/drm")):
+            if not re.match(r"^card\d+$", name):
+                continue
+            uevent = os.path.join("/sys/class/drm", name, "device", "uevent")
+            vals = {}
+            try:
+                with open(uevent) as f:
+                    for line in f:
+                        if "=" in line:
+                            k, v = line.strip().split("=", 1)
+                            vals[k] = v
+            except OSError:
+                continue
+            entry = {k: vals[k] for k in ("DRIVER", "PCI_ID", "PCI_SUBSYS_ID", "PCI_SLOT_NAME") if k in vals}
+            try:
+                with open(os.path.join("/sys/class/drm", name, "device", "mem_info_vram_total")) as f:
+                    entry["vram_bytes"] = int(f.read().strip())
+            except (OSError, ValueError):
+                pass
+            if entry and entry not in cards:
+                cards.append(entry)
+    except OSError:
+        pass
+    return {
+        "kernel": os.uname().release,
+        "machine": os.uname().machine,
+        "cpu": cpu,
+        "ram_mib": round(total_ram_mib()),
+        "drm_cards": cards,
+    }
+
+
+def _content_key(ent):
+    """The part of a file identity that should key memory: content when we have it,
+    stat identity only as a fallback. Paths remain key material because placement can
+    affect serving performance (especially disk-tiered weights)."""
+    if ent.get("sha256"):
+        return {"path": ent.get("path"), "sha256": ent["sha256"]}
+    return dict(ent)
+
+
+def runtime_key_manifest(runtime):
+    return {
+        "schema": "radiance-runtime-key/v1",
+        "radiance": _content_key(runtime.get("radiance") or {}),
+        "hillclimb_script": _content_key(runtime.get("hillclimb_script") or {}),
+        "plugins": [_content_key(p) for p in sorted(runtime.get("plugins") or [],
+                                                    key=lambda p: p.get("path", ""))],
+        "kernel_bundles": [_content_key(p) for p in sorted(runtime.get("kernel_bundles") or [],
+                                                           key=lambda p: p.get("path", ""))],
+        "tune_caches": [_content_key(p) for p in sorted(runtime.get("tune_caches") or [],
+                                                        key=lambda p: p.get("path", ""))],
+    }
+
+
+def runtime_identity():
+    """The serving stack whose performance is being remembered. The core binary, plugins,
+    kernel bundles and tune caches are content-hashed because all of them can change kernel
+    selection or generated-code behavior. Stat fields stay in the artifact as provenance,
+    but the scenario key uses content identity so a rebuild/copy of identical bytes does not
+    needlessly erase memory."""
+    out = {"radiance": stat_identity(RADIANCE_BIN)}
+    try:
+        out["radiance"]["sha256"] = sha256_file(RADIANCE_BIN)
+    except OSError:
+        pass
+    try:
+        script = stat_identity(os.path.abspath(__file__))
+        script["sha256"] = sha256_file(os.path.abspath(__file__))
+        out["hillclimb_script"] = script
+    except OSError:
+        pass
+    try:
+        out["git_head"] = subprocess.run(
+            ["git", "-C", REPO, "rev-parse", "HEAD"], capture_output=True,
+            text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    plugins = []
+    for subdir in ("architectures", "kernels", "quantizers"):
+        root = os.path.join(RADIANCE_HOME, subdir)
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            for name in sorted(filenames):
+                if not name.endswith(".so"):
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    ent = stat_identity(path)
+                    ent["path"] = os.path.relpath(path, RADIANCE_HOME)
+                    ent["sha256"] = sha256_file(path)
+                    plugins.append(ent)
+                except OSError:
+                    continue
+    out["plugins"] = plugins
+    bundles = []
+    for name in sorted(os.listdir(RADIANCE_HOME)) if os.path.isdir(RADIANCE_HOME) else []:
+        if not name.endswith(".rkb"):
+            continue
+        path = os.path.join(RADIANCE_HOME, name)
+        try:
+            ent = stat_identity(path)
+            ent["path"] = os.path.relpath(path, RADIANCE_HOME)
+            ent["sha256"] = sha256_file(path)
+            bundles.append(ent)
+        except OSError:
+            continue
+    out["kernel_bundles"] = bundles
+    tunes = []
+    tune_root = os.path.join(RADIANCE_HOME, "tune")
+    if os.path.isdir(tune_root):
+        for name in sorted(os.listdir(tune_root)):
+            path = os.path.join(tune_root, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                ent = stat_identity(path)
+                ent["path"] = os.path.relpath(path, RADIANCE_HOME)
+                ent["sha256"] = sha256_file(path)
+                tunes.append(ent)
+            except OSError:
+                continue
+    out["tune_caches"] = tunes
+    out["key_manifest"] = runtime_key_manifest(out)
+    out["manifest_sha256"] = artifact_sha256(out["key_manifest"])
+    return out
+
+
+def container_identity(facts, full_hash=False):
+    ent = stat_identity(facts.path)
+    ent.update({
+        "arch": facts.arch,
+        "n_layers": facts.n_layers,
+        "n_embd": facts.n_embd,
+        "n_head_kv": facts.n_head_kv,
+        "head_dim": facts.head_dim,
+        "n_ctx_train": facts.n_ctx_train,
+        "n_expert": facts.n_expert,
+        "n_expert_used": facts.n_expert_used,
+        "full_attn_layers": facts.full_attn_layers,
+        "linear_attn": facts.linear_attn,
+        "has_draft": facts.has_draft,
+        "content_hash": None,
+        "identity_note": "stat identity unless content_hash is set; .rad containers are treated as immutable",
+    })
+    if full_hash:
+        ent["content_hash"] = "sha256:" + sha256_file(facts.path)
+    return ent
+
+
+def container_key(ent):
+    """Model identity for memory keying. A full content hash makes inode/mtime irrelevant;
+    without one the conservative immutable-stat identity is the key."""
+    if ent.get("content_hash"):
+        return {k: v for k, v in ent.items() if k not in ("mtime_ns", "ino")}
+    return dict(ent)
+
+
+def workload_contract(args):
+    """The fixed measurement contract. Prompts are included verbatim so a reference pack
+    is self-contained rather than a hash of text the reader no longer has."""
+    return {
+        "decode_prompt": DECODE_PROMPT,
+        "decode_prompt_sha256": sha256_text(DECODE_PROMPT),
+        "gate_prompt": GATE_PROMPT,
+        "gate_prompt_sha256": sha256_text(GATE_PROMPT),
+        "samples": args.samples,
+        "decode_tokens": args.decode_tokens,
+        "prefill_len": PREFILL_LEN,
+        "temperature": 0,
+        "ignore_eos": True,
+        "cache_isolation": "every timed request carries a fresh system nonce",
+        "target_ctx": args.target_ctx,
+        "memory_cap_gib": args.memory_cap_gib,
+        "quality_mode": args.quality,
+    }
+
+
+def make_scenario(args, facts):
+    runtime = runtime_identity()
+    model = container_identity(facts, full_hash=args.hash_model)
+    workload = workload_contract(args)
+    scenario = {
+        "schema": "radiance-hillclimb-scenario/v1",
+        "machine": machine_identity(),
+        "model": container_key(model),
+        "runtime_sha256": runtime.get("manifest_sha256"),
+        "workload": workload,
+    }
+    return artifact_sha256(scenario), scenario, runtime
+
+
+def refusal_class(error):
+    """A deterministic engine refusal is reusable negative memory; capacity failures and
+    benchmark noise are not. Conservative on purpose: anything smelling of memory/space is
+    never treated as a permanent property of the mutation."""
+    text = (error or "").lower()
+    if not text:
+        return ""
+    if any(w in text for w in ("out of memory", "host memory", "headroom", "no room",
+                               "could not place", "vram", "memory pressure")):
+        return ""
+    if "unsupported" in text or "not supported" in text:
+        return "unsupported"
+    if "drafts by prompt lookup alone" in text:
+        return "incompatible"
+    if "refused" in text or "refuses" in text:
+        return "refused"
+    if "not one of" in text or "unrecognised" in text or "unrecognized" in text:
+        return "invalid"
+    return ""
+
+
+class ExperimentMemory:
+    """Append-only scenario-scoped measurement memory. Positive and negative outcomes are
+    evidence for the operator and ordering hints for future runs; the only automatic skip
+    is an exact mutation the same engine/model previously refused deterministically."""
+
+    def __init__(self, path, scenario_key, enabled=True):
+        self.path = path
+        self.scenario_key = scenario_key
+        self.enabled = enabled
+        self.records = []
+        if not enabled or not path or not os.path.exists(path):
+            return
+        try:
+            with open(path) as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if rec.get("schema") == "radiance-hillclimb-memory/v1" and \
+                       rec.get("scenario") == scenario_key:
+                        self.records.append(rec)
+        except OSError:
+            pass
+
+    def append(self, kind, record):
+        if not self.enabled or not self.path:
+            return
+        rec = dict(record)
+        rec.update({
+            "schema": "radiance-hillclimb-memory/v1",
+            "scenario": self.scenario_key,
+            "kind": kind,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        })
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            with open(self.path, "a") as f:
+                f.write(json.dumps(rec, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            return
+        self.records.append(rec)
+
+    def lookup(self, lever_name, mutation, base_cfg=None):
+        """Summarize every prior outcome for this exact mutation. A hard refusal becomes
+        skip-worthy only in the same base configuration: a refusal in another configuration
+        may have been an interaction, and interactions are exactly what the controls exist
+        to measure."""
+        key = mutation_key(mutation)
+        base_hash = artifact_sha256(base_cfg) if base_cfg is not None else None
+        st = {"total": 0, "accepted": 0, "rejected": 0, "best_gain_pct": None,
+              "hard_refusal": False, "refusal_class": "", "last_reason": ""}
+        saw_context_accept = False
+        hard = ""
+        for rec in self.records:
+            if rec.get("kind") != "verdict" or rec.get("lever") != lever_name or \
+               rec.get("mutation_key") != key:
+                continue
+            st["total"] += 1
+            detail = rec.get("detail") or {}
+            same_context = base_hash is not None and rec.get("base_config_sha256") == base_hash
+            if rec.get("accepted"):
+                st["accepted"] += 1
+                if same_context:
+                    saw_context_accept = True
+                gain = detail.get("gain_pct")
+                if gain is not None and (st["best_gain_pct"] is None or gain > st["best_gain_pct"]):
+                    st["best_gain_pct"] = gain
+            else:
+                st["rejected"] += 1
+                rc = rec.get("refusal_class") or refusal_class(detail.get("error", ""))
+                if same_context and rc:
+                    hard = hard or rc
+                reason = detail.get("reason") or detail.get("error") or ""
+                if reason:
+                    st["last_reason"] = str(reason)[:160]
+        if saw_context_accept:
+            hard = ""
+        st["hard_refusal"] = bool(hard)
+        st["refusal_class"] = hard
+        return st if st["total"] else None
+
+    def verdict_record(self, lever, mutation, accepted, detail, base_cfg, cand_cfg):
+        return {
+            "lever": lever.name,
+            "target": lever.target,
+            "quality": lever.quality,
+            "mutation": mutation,
+            "mutation_key": mutation_key(mutation),
+            "accepted": bool(accepted),
+            "detail": detail,
+            "refusal_class": refusal_class((detail or {}).get("error", "")),
+            "base_config": dict(base_cfg),
+            "base_config_sha256": artifact_sha256(base_cfg),
+            "candidate_config": dict(cand_cfg),
+            "candidate_config_sha256": artifact_sha256(cand_cfg),
+        }
+
+
+def memory_note(stats):
+    if not stats:
+        return ""
+    parts = [f"{stats['accepted']} accepted/{stats['rejected']} rejected before"]
+    if stats.get("best_gain_pct") is not None:
+        parts.append(f"best gain {stats['best_gain_pct']}%")
+    if stats.get("last_reason"):
+        parts.append(f"last rejection: {stats['last_reason']}")
+    return "; ".join(parts)
+
+def _resolve_rad_dir():
+    """The same probe order as rx9060xt-serve.sh."""
+    if os.environ.get("RADIANCE_RAD_DIR"):
+        return os.environ["RADIANCE_RAD_DIR"]
+    import glob
+    for pat in ("/mnt/*/radiance-rad", "/media/*/*/radiance-rad",
+                "/media/*/*/*/radiance-rad"):
+        hits = sorted(glob.glob(pat))
+        if hits:
+            return hits[0]
+    return os.path.expanduser("~/models/radiance-rad")
+
+
+def interpolate_vars(value):
+    """The serve script renders these three vars before the engine ever reads the yaml;
+    the incumbent reader must do the same or path-valued keys arrive broken."""
+    return (value.replace("${RADIANCE_RAD_DIR}", _resolve_rad_dir())
+                 .replace("${RADIANCE_DEPLOY_DIR}", DEPLOY_DIR)
+                 .replace("${RADIANCE_STATE_DIR}",
+                          os.environ.get("RADIANCE_STATE_DIR",
+                                         os.path.expanduser("~/.cache/radiance/rx9060xt"))))
+
+
+def read_fleet_entry(fleet_path, model_name):
+    """The incumbent champion: perf keys of the model's current fleet entry, parsed with
+    the same line-oriented discipline as the patcher (flat scalars at 4-space indent)."""
+    if not os.path.exists(fleet_path):
+        return {}
+    with open(fleet_path) as f:
+        lines = f.read().splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if line == f"  {model_name}:":
+            start = i
+            break
+    if start is None:
+        return {}
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^  \S", lines[i]):
+            end = i
+            break
+    cfg = {}
+    for line in lines[start + 1:end]:
+        m = re.match(r"^    ([a-z0-9-]+):\s*(\S.*?)\s*(?:#.*)?$", line)
+        if m and m.group(1) in PERF_KEYS:
+            v = m.group(2)
+            if v in ("true", "false"):
+                v = v == "true"
+            elif re.match(r"^-?\d+$", v):
+                v = int(v)
+            elif re.match(r"^-?\d+\.\d+$", v):
+                v = float(v)
+            if isinstance(v, str) and "${" in v:
+                v = interpolate_vars(v)
+            cfg[m.group(1)] = v
+    return cfg
+
+# ------------------------------------------------------------------------ yaml patch
+
+def patch_fleet_yaml(fleet_path, model_name, perf_keys):
+    """Line-level patch of measured performance keys into one model's section.
+    Preserves comments and everything the hillclimb does not own. Line-oriented because
+    the performance keys are flat scalars by design, and comment preservation matters."""
+    with open(fleet_path) as f:
+        lines = f.read().splitlines()
+    # locate the model section: '  NAME:' at exactly 2-space indent under models:
+    start = None
+    for i, line in enumerate(lines):
+        if line == f"  {model_name}:":
+            start = i
+            break
+    if start is None:
+        raise RuntimeError(f"model {model_name} not found in {fleet_path}")
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^  \S", lines[i]):  # next model at 2-space indent
+            end = i
+            break
+    section = lines[start:end]
+    written = set()
+    out = []
+    for line in section:
+        m = re.match(r"^(    )([a-z0-9-]+):", line)
+        if m and m.group(2) in perf_keys:
+            key = m.group(2)
+            out.append(f"    {key}: {yaml_scalar(perf_keys[key])}")
+            written.add(key)
+        else:
+            out.append(line)
+    # insert keys the section lacks, before metadata: or at the end
+    missing = [(k, perf_keys[k]) for k in sorted(perf_keys) if k not in written]
+    if missing:
+        insert_at = len(out)
+        for i, line in enumerate(out):
+            if re.match(r"^    metadata:", line):
+                insert_at = i
+                break
+        block = [f"    {k}: {yaml_scalar(v)}  # hillclimb-measured" for k, v in missing]
+        out = out[:insert_at] + block + out[insert_at:]
+    lines[start:end] = out
+    backup = fleet_path + ".hillclimb-bak"
+    shutil.copy2(fleet_path, backup)
+    with open(fleet_path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return backup
+
+# ------------------------------------------------------------------------ self test
+
+def selftest():
+    """Pure-logic tests — no GPU, no server. Run in CI."""
+    import copy
+    fails = []
+
+    def check(name, cond, detail=""):
+        if not cond:
+            fails.append(f"{name}: {detail}")
+
+    # verdict logic
+    ctl1 = BenchResult(decode_tps=50.0, prefill_tps=1000.0)
+    ctl2 = BenchResult(decode_tps=51.0, prefill_tps=990.0)
+    cand_win = BenchResult(decode_tps=55.0, prefill_tps=1010.0)
+    cand_noise = BenchResult(decode_tps=51.5, prefill_tps=1000.0)
+    cand_regress = BenchResult(decode_tps=55.0, prefill_tps=900.0)
+    ok, why, _ = verdict(ctl1, cand_win, ctl2)
+    check("verdict accepts real win", ok, why)
+    ok, why, _ = verdict(ctl1, cand_noise, ctl2)
+    check("verdict rejects noise", not ok, why)
+    ok, why, _ = verdict(ctl1, cand_regress, ctl2)
+    check("verdict rejects regression", not ok, why)
+    # one-sided control: candidate must beat BOTH — weaker control makes it easier,
+    # stronger makes it harder; test the binding one
+    ctl_weak = BenchResult(decode_tps=40.0, prefill_tps=1000.0)
+    ctl_strong = BenchResult(decode_tps=54.0, prefill_tps=1000.0)
+    ok, why, _ = verdict(ctl_weak, cand_win, ctl_strong)
+    check("verdict uses max control", not ok, f"55 vs 54 is <3%: {why}")
+
+    # the final report is truthful about whether the needle gate actually ran
+    line = needle_report_line({"status": "pass", "probe_tokens": 8192})
+    check("needle report marks pass verified",
+          line == "  verified: long-context needle retrieval at ~8192 tokens", line)
+    line = needle_report_line({"status": "fail", "probe_tokens": 8192})
+    check("needle report marks fail failed", line.startswith("  FAILED:"), line)
+    line = needle_report_line({"status": "unverified"})
+    check("needle report marks probe error unverified",
+          line == "  not verified: long-context needle retrieval (probe error)", line)
+    line = needle_report_line({"status": "skipped"})
+    check("needle report marks skip", "skipped by flag" in line, line)
+
+    # yaml emission round trip
+    y = render_config("m", "/x.rad", {"kv-cache-dtype": "i4r", "max-model-len": 65536,
+                                      "draft-depth0": True, "checkpoint-draft-window": "true"},
+                      8123, "/tmp/state")
+    check("yaml has port", "port: 8123" in y, y)
+    check("yaml bool lowercase", "draft-depth0: true" in y, y)
+    check("yaml scalar int", "max-model-len: 65536" in y, y)
+
+    # fleet patch: preserves comments, replaces owned keys, inserts missing before metadata
+    fleet = (
+        "server:\n  port: 8098\n"
+        "models:\n"
+        "  qwen38:\n"
+        "    # a hand comment that must survive\n"
+        "    model: /m.rad\n"
+        "    kv-cache-dtype: i8\n"
+        "    aliases: [\"default\"]\n"
+        "    metadata:\n"
+        "      role: primary\n"
+        "  other:\n"
+        "    model: /o.rad\n"
+        "    kv-cache-dtype: bf16\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        fp = os.path.join(td, "fleet.yaml")
+        with open(fp, "w") as f:
+            f.write(fleet)
+        patch_fleet_yaml(fp, "qwen38", {"kv-cache-dtype": "i4r", "num-speculative-tokens": 4})
+        out = open(fp).read()
+        check("patch preserves comment", "# a hand comment that must survive" in out, out)
+        check("patch replaces owned key", "kv-cache-dtype: i4r" in out, out)
+        check("patch inserts missing key", "num-speculative-tokens: 4" in out, out)
+        check("patch keeps hand keys", 'aliases: ["default"]' in out, out)
+        check("patch leaves other model", out.count("kv-cache-dtype: bf16") == 1, out)
+        check("patch insert before metadata",
+              out.index("num-speculative-tokens") < out.index("metadata:"), out)
+        check("patch wrote backup", os.path.exists(fp + ".hillclimb-bak"))
+
+    # ceiling sanity: denser cache raises ceiling, speculation raises it more
+    facts = ContainerFacts(path="/x", size_bytes=int(12.3e9), arch="qwen35",
+                           full_attn_layers=16, n_head_kv=4, head_dim=256)
+    c_base = decode_ceiling(facts, 320, ctx_tokens=4096, kv_dtype="bf16", accept_len=1.0)
+    c_i4r = decode_ceiling(facts, 320, ctx_tokens=4096, kv_dtype="i4r", accept_len=1.0)
+    c_spec = decode_ceiling(facts, 320, ctx_tokens=4096, kv_dtype="i4r", accept_len=2.5)
+    check("i4r ceiling >= bf16", c_i4r >= c_base * 0.99, f"{c_i4r} vs {c_base}")
+    check("speculation ceiling higher", c_spec > c_i4r * 1.5, f"{c_spec} vs {c_i4r}")
+    check("decode ceiling plausible for 9060xt dense 12.3GB",
+          15 < decode_ceiling(facts, 320, ctx_tokens=0, kv_dtype="i4r", accept_len=1.0) < 35)
+
+    # fleet incumbent reader: round-trips with the patcher, skips non-perf keys
+    with tempfile.TemporaryDirectory() as td:
+        fp = os.path.join(td, "fleet.yaml")
+        with open(fp, "w") as f:
+            f.write(fleet)
+        got = read_fleet_entry(fp, "qwen38")
+        check("incumbent reads kv", got.get("kv-cache-dtype") == "i8", str(got))
+        check("incumbent skips hand keys", "aliases" not in got and "model" not in got, str(got))
+        check("incumbent skips metadata", "role" not in got, str(got))
+        got2 = read_fleet_entry(fp, "nonexistent")
+        check("incumbent missing model empty", got2 == {}, str(got2))
+        # comment-stripping: a trailing comment must not corrupt the value
+        with open(fp, "w") as f:
+            f.write(fleet.replace("kv-cache-dtype: i8", "kv-cache-dtype: i4r  # tuned"))
+        got3 = read_fleet_entry(fp, "qwen38")
+        check("incumbent strips comments", got3.get("kv-cache-dtype") == "i4r", str(got3))
+
+    # lever applicability: dense text model skips hybrid and vision levers
+    dense = ContainerFacts(path="/x", size_bytes=10 ** 10, arch="dense",
+                           full_attn_layers=32, linear_attn=False, has_draft=False)
+    applicable = [lv.name for lv in LEVER_LADDER if lv.applies(dense, {})]
+    check("prefill-span skipped for non-hybrid", "prefill-span" not in applicable, str(applicable))
+    check("draft levers skipped without draft head",
+          not any(n.startswith("draft") or n.startswith("spec-tokens") for n in applicable),
+          str(applicable))
+    hybrid_draft = ContainerFacts(path="/x", size_bytes=10 ** 10, arch="qwen35",
+                                  full_attn_layers=16, linear_attn=True, has_draft=True)
+    applicable2 = [lv.name for lv in LEVER_LADDER if lv.applies(hybrid_draft, {})]
+    check("spec-tokens sweep applies with draft head",
+          "spec-tokens-sweep" in applicable2, str(applicable2))
+    check("refinement levers apply with default config — drafting defaults ON when a head exists",
+          "draft-window-adaptive" in applicable2, str(applicable2))
+    applicable3 = [lv.name for lv in LEVER_LADDER
+                   if lv.applies(hybrid_draft, {"num-speculative-tokens": 0})]
+    check("refinement levers skip when drafting explicitly disabled",
+          "draft-window-adaptive" not in applicable3, str(applicable3))
+    check("sweep still applies when drafting disabled — it can re-enable",
+          "spec-tokens-sweep" in applicable3, str(applicable3))
+    check("prefill-span applies for hybrid", "prefill-span" in applicable2, str(applicable2))
+
+    # provenance helpers: canonical hashes are order-insensitive, value-sensitive, and artifacts
+    # appear atomically as valid JSON.
+    a = {"x": 1, "nested": {"b": 2, "a": [3, 4]}}
+    b = {"nested": {"a": [3, 4], "b": 2}, "x": 1}
+    check("canonical hash order-insensitive", artifact_sha256(a) == artifact_sha256(b))
+    b2 = copy.deepcopy(b)
+    b2["x"] = 2
+    check("canonical hash value-sensitive", artifact_sha256(a) != artifact_sha256(b2))
+    check("mutation key insensitive to dict order",
+          mutation_key({"a": 1, "b": 2}) == mutation_key({"b": 2, "a": 1}))
+    check("mutation key sensitive to values",
+          mutation_key({"a": 1}) != mutation_key({"a": 2}))
+    with tempfile.TemporaryDirectory() as td:
+        apath = os.path.join(td, "nested", "artifact.json")
+        write_json_atomic(apath, {"z": 1, "a": [2, 3]})
+        with open(apath) as f:
+            check("atomic artifact is valid json", json.load(f)["a"] == [2, 3])
+        check("atomic artifact leaves no tmp", not os.path.exists(apath + ".tmp"))
+
+    # basename-only artifact and memory paths are valid relative paths, not silent no-ops.
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            os.chdir(td)
+            write_json_atomic("artifact.json", {"ok": True})
+            check("basename artifact path writes", os.path.exists("artifact.json"))
+            mem = ExperimentMemory("memory.jsonl", "scenario-a", enabled=True)
+            mem.append("verdict", {"lever": "x", "mutation_key": "k", "accepted": True,
+                                   "detail": {}})
+            reread = ExperimentMemory("memory.jsonl", "scenario-a", enabled=True)
+            check("basename memory path appends", len(reread.records) == 1, str(reread.records))
+        finally:
+            os.chdir(cwd)
+
+    # runtime keying: stat churn on byte-identical rebuilds does not invalidate memory,
+    # while a content change does. Plugin order is normalized before hashing.
+    runtime_a = {
+        "radiance": {"path": "/r/bin/radiance", "sha256": "radhash", "mtime_ns": 1, "ino": 2},
+        "hillclimb_script": {"path": "/r/scripts/rad-hillclimb", "sha256": "scripthash",
+                             "mtime_ns": 1, "ino": 3},
+        "plugins": [
+            {"path": "architectures/b.so", "sha256": "bhash", "mtime_ns": 1, "ino": 4},
+            {"path": "architectures/a.so", "sha256": "ahash", "mtime_ns": 1, "ino": 5},
+        ],
+        "kernel_bundles": [{"path": "k.rkb", "sha256": "khash", "mtime_ns": 1, "ino": 6}],
+        "tune_caches": [{"path": "tune/t.json", "sha256": "thash", "mtime_ns": 1, "ino": 7}],
+    }
+    runtime_b = copy.deepcopy(runtime_a)
+    runtime_b["radiance"]["mtime_ns"] = 99
+    runtime_b["plugins"][0]["ino"] = 42
+    runtime_b["plugins"].reverse()
+    check("runtime key ignores stat churn and ordering",
+          artifact_sha256(runtime_key_manifest(runtime_a)) == artifact_sha256(runtime_key_manifest(runtime_b)))
+    runtime_b["plugins"][0]["sha256"] = "changed"
+    check("runtime key sees plugin content change",
+          artifact_sha256(runtime_key_manifest(runtime_a)) != artifact_sha256(runtime_key_manifest(runtime_b)))
+
+    # model keying: conservative stat identity changes when the file is replaced; an explicit
+    # content hash intentionally makes inode/mtime irrelevant but keeps path and shape facts.
+    model_a = {"path": "/m.rad", "mtime_ns": 1, "ino": 2, "arch": "x", "content_hash": None}
+    model_b = dict(model_a, mtime_ns=3, ino=4)
+    check("stat model key sees replacement",
+          artifact_sha256(container_key(model_a)) != artifact_sha256(container_key(model_b)))
+    model_a["content_hash"] = "sha256:mhash"
+    model_b["content_hash"] = "sha256:mhash"
+    check("hashed model key ignores inode and mtime",
+          artifact_sha256(container_key(model_a)) == artifact_sha256(container_key(model_b)))
+
+    # the workload contract is self-contained: exact prompts as well as their hashes.
+    wc_args = argparse.Namespace(samples=6, decode_tokens=192, target_ctx=65536,
+                                 memory_cap_gib=10.0, quality="labeled")
+    contract = workload_contract(wc_args)
+    check("workload embeds decode prompt", contract["decode_prompt"] == DECODE_PROMPT)
+    check("workload embeds gate prompt", contract["gate_prompt"] == GATE_PROMPT)
+    check("workload prompt hashes match",
+          contract["decode_prompt_sha256"] == sha256_text(DECODE_PROMPT)
+          and contract["gate_prompt_sha256"] == sha256_text(GATE_PROMPT), str(contract))
+
+    # gate fidelity: identical outputs compare every token position; divergent continuations only
+    # compare before the first differing token, because afterwards the prefixes differ.
+    base_gate = BenchResult(gate_output="alpha beta", gate_tokens=["alpha", " beta"],
+                            gate_logprobs=[-0.1, -0.2], gate_logprob_status="ok")
+    same_gate = BenchResult(gate_output="alpha beta", gate_tokens=["alpha", " beta"],
+                            gate_logprobs=[-0.15, -0.25], gate_logprob_status="ok")
+    fid = compare_gate_fidelity(base_gate, same_gate)
+    check("fidelity sees identical output", fid["output_identical"], str(fid))
+    check("fidelity compares all tokens", fid["compared_token_positions"] == 2, str(fid))
+    check("fidelity mean delta", abs(fid["mean_abs_logprob_delta_before_divergence"] - 0.05) < 1e-9,
+          str(fid))
+    div_gate = BenchResult(gate_output="alpha gamma", gate_tokens=["alpha", " gamma"],
+                           gate_logprobs=[-0.1, -0.7], gate_logprob_status="ok")
+    fid = compare_gate_fidelity(base_gate, div_gate)
+    check("fidelity first token divergence", fid["first_token_divergence"] == 1, str(fid))
+    check("fidelity stops at divergence", fid["compared_token_positions"] == 1, str(fid))
+    longer_gate = BenchResult(gate_output="alpha beta extra", gate_tokens=["alpha", " beta", " extra"],
+                              gate_logprobs=[-0.1, -0.2, -0.3], gate_logprob_status="ok")
+    fid = compare_gate_fidelity(base_gate, longer_gate)
+    check("fidelity length divergence is a token divergence", fid["first_token_divergence"] == 2,
+          str(fid))
+
+    # gate-probe parsing: the OpenAI chat shape carries entries at choices[0].logprobs.content;
+    # unsupported logprobs fall back to the text-only witness instead of failing the bench.
+    class FakeGateServer:
+        def __init__(self, unsupported=False):
+            self.unsupported = unsupported
+            self.gate_payloads = []
+
+        def request(self, payload, timeout=180):
+            if payload.get("max_tokens") == 96:
+                self.gate_payloads.append(dict(payload))
+                if payload.get("logprobs") and self.unsupported:
+                    raise RuntimeError("logprobs unsupported")
+                lp = {"content": [{"token": "hello", "id": 11, "logprob": -0.25},
+                                  {"token": " world", "id": 12, "logprob": -0.5}]}
+                return {"choices": [{"message": {"content": "hello world"},
+                                     "logprobs": lp if payload.get("logprobs") else None}]}
+            if payload.get("max_tokens") == 8:
+                return {"timings": {"prompt_per_second": 1000.0}}
+            return {}
+
+    fake = FakeGateServer()
+    got = bench_server(fake, "m", samples=0, decode_tokens=1, keep_outputs=True)
+    check("gate collects token strings", got.gate_tokens == ["hello", " world"], str(got.gate_tokens))
+    check("gate collects token ids", got.gate_token_ids == [11, 12], str(got.gate_token_ids))
+    check("gate collects chosen logprobs", got.gate_logprobs == [-0.25, -0.5], str(got.gate_logprobs))
+    check("gate logprob status ok", got.gate_logprob_status == "ok", got.gate_logprob_status)
+    fake = FakeGateServer(unsupported=True)
+    got = bench_server(fake, "m", samples=0, decode_tokens=1, keep_outputs=True)
+    check("gate falls back without logprobs", got.gate_output == "hello world" and not got.error,
+          got.error)
+    check("gate fallback status", got.gate_logprob_status == "unavailable", got.gate_logprob_status)
+    check("gate retried without logprobs",
+          len(fake.gate_payloads) == 2 and fake.gate_payloads[0].get("logprobs") is True
+          and "logprobs" not in fake.gate_payloads[1], str(fake.gate_payloads))
+
+    # scenario memory: deterministic refusals are reusable, capacity failures are not, and an
+    # acceptance clears an older refusal because the same exact mutation evidently can serve.
+    with tempfile.TemporaryDirectory() as td:
+        mpath = os.path.join(td, "memory.jsonl")
+        mem = ExperimentMemory(mpath, "scenario-a", enabled=True)
+        lever = LEVER_LADDER[0]
+        mutation = {"spec-ngram": 3}
+        detail = {"reason": "serve-error",
+                  "error": "serve failed: unsupported kv_cache_dtype for this architecture"}
+        mem.append("verdict", mem.verdict_record(lever, mutation, False, detail,
+                                                 {"max-num-seqs": 1}, {"max-num-seqs": 1, **mutation}))
+        reread = ExperimentMemory(mpath, "scenario-a", enabled=True)
+        st = reread.lookup(lever.name, mutation, {"max-num-seqs": 1})
+        check("memory records exact mutation", st and st["total"] == 1, str(st))
+        check("memory treats deterministic refusal as hard", st and st["hard_refusal"], str(st))
+        st_other_base = reread.lookup(lever.name, mutation, {"max-num-seqs": 2})
+        check("memory refusal is base-config scoped",
+              st_other_base and not st_other_base["hard_refusal"], str(st_other_base))
+        cap_mutation = {"host-pool-mib": 32768}
+        cap_detail = {"reason": "serve-error", "error": "serve failed: out of memory"}
+        reread.append("verdict", reread.verdict_record(lever, cap_mutation, False, cap_detail,
+                                                       {"max-num-seqs": 1}, cap_mutation))
+        st = reread.lookup(lever.name, cap_mutation, {"max-num-seqs": 1})
+        check("memory does not hard-skip capacity failure", st and not st["hard_refusal"], str(st))
+        reread.append("verdict", reread.verdict_record(lever, mutation, True,
+                                                       {"gain_pct": 5.0}, {"max-num-seqs": 1},
+                                                       {"max-num-seqs": 1, **mutation}))
+        st = reread.lookup(lever.name, mutation, {"max-num-seqs": 1})
+        check("acceptance clears older refusal", st and not st["hard_refusal"], str(st))
+        other = ExperimentMemory(mpath, "scenario-b", enabled=True)
+        check("memory is scenario-scoped", other.lookup(lever.name, mutation) is None)
+
+    if fails:
+        print("SELFTEST FAILURES:")
+        for f in fails:
+            print(" -", f)
+        return 1
+    print("selftest: all pass")
+    return 0
+
+# ----------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description="hill-climb a radiance model config on this machine")
+    ap.add_argument("--model", help="path to the .rad container")
+    ap.add_argument("--model-name", default=None, help="fleet entry name (default: basename)")
+    ap.add_argument("--target-ctx", type=int, default=65536)
+    ap.add_argument("--memory-cap-gib", type=float, default=10.0,
+                    help="host RAM the whole experiment may pin (default 10)")
+    ap.add_argument("--quality", choices=["lossless", "labeled"], default="labeled")
+    ap.add_argument("--samples", type=int, default=6)
+    ap.add_argument("--decode-tokens", type=int, default=192)
+    ap.add_argument("--port", type=int, default=8123)
+    ap.add_argument("--bandwidth-gbs", type=float, default=320.0,
+                    help="measured memory bandwidth; default is the rx9060xt spec sheet, labelled")
+    ap.add_argument("--baseline-only", action="store_true",
+                    help="measure the baseline and stop (validates the harness)")
+    ap.add_argument("--baseline-config", default=None,
+                    help="json file of config keys to start from (default: rad-autotune's plan)")
+    ap.add_argument("--max-experiments", type=int, default=24)
+    ap.add_argument("--levers", default=None,
+                    help="comma-separated lever names to run (default: all applicable)")
+    ap.add_argument("--workdir", default=None)
+    ap.add_argument("--memory-file", "--memory", dest="memory",
+                    default=os.path.join(os.path.expanduser("~/.cache/radiance"),
+                                         "hillclimb-memory.jsonl"),
+                    help="append-only scenario memory file (default: ~/.cache/radiance/hillclimb-memory.jsonl)")
+    ap.add_argument("--no-memory", action="store_true", help="do not read or write scenario memory")
+    ap.add_argument("--hash-model", action="store_true",
+                    help="hash the whole .rad into the scenario identity (slow on USB-backed models)")
+    ap.add_argument("--skip-needle", action="store_true", help="skip the final long-context retrieval gate")
+    ap.add_argument("--apply", action="store_true", help="patch the winner into fleet.yaml")
+    ap.add_argument("--fleet-yaml", default=os.path.join(DEPLOY_DIR, "fleet.yaml"))
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args()
+
+    if args.selftest:
+        sys.exit(selftest())
+    if not args.model:
+        ap.error("--model is required")
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, io.UnsupportedOperation):
+        pass
+
+    model_name = args.model_name or os.path.splitext(os.path.basename(args.model))[0]
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    workdir = args.workdir or os.path.join(
+        os.path.expanduser("~/.cache/radiance/hillclimb"), f"{model_name}-{ts}")
+    os.makedirs(workdir, exist_ok=True)
+    ledger = Ledger(workdir)
+
+    print(f"rad-hillclimb: {args.model}")
+    print(f"workdir: {workdir}")
+
+    # ---- preflight
+    print("\n[preflight]")
+    used = check_gpu_exclusive(hillclimb_port=args.port)
+    vram_baseline = used
+    host_baseline = mem_available_mib()
+    print(f"  GPU exclusive: yes (VRAM baseline {used:.0f} MiB — desktop only)")
+    free = check_disk_space(workdir)
+    print(f"  disk: {free / GIB:.1f} GiB free in workdir")
+    facts = read_container(args.model)
+    print(f"  container: {facts.arch}, {facts.size_bytes / GIB:.1f} GiB, "
+          f"{facts.n_layers} layers ({facts.full_attn_layers} full-attn), "
+          f"draft head: {'yes' if facts.has_draft else 'no'}, "
+          f"linear attn: {'yes' if facts.linear_attn else 'no'}")
+    if facts.n_expert > 1:
+        print(f"  MoE: {facts.n_expert} experts, {facts.n_expert_used} active — "
+              f"decode reads ~{active_weight_gb(facts):.1f} GB/token, not the full container")
+    print("  scenario identity: hashing runtime provenance"
+          + (" and the model container" if args.hash_model else " (model by immutable-stat identity)"))
+    scenario_key, scenario, runtime = make_scenario(args, facts)
+    exp_memory = ExperimentMemory(args.memory, scenario_key, enabled=not args.no_memory)
+    print(f"  scenario: {scenario_key[:16]}  memory: "
+          + (f"{len(exp_memory.records)} prior record(s) in {args.memory}"
+             if exp_memory.enabled else "disabled"))
+    scenario_artifact = {
+        "schema": "radiance-hillclimb-scenario-artifact/v1",
+        "created": datetime.now(timezone.utc).isoformat(),
+        "scenario_key": scenario_key,
+        "scenario": scenario,
+        "runtime": runtime,
+    }
+    scenario_path = os.path.join(workdir, "SCENARIO.json")
+    write_json_atomic(scenario_path, scenario_artifact)
+    scenario_sha = artifact_sha256(scenario_artifact)
+    ledger.log({"tag": "scenario", "path": scenario_path, "sha256": scenario_sha})
+    speed = measure_storage_speed(args.model)
+    print(f"  storage read: {speed:.0f} MiB/s"
+          + ("  — SLOW: cold loads will dominate; consider the NVMe hot tier"
+             if speed and speed < 500 else "  — fast enough"))
+    load_floor_s = facts.size_bytes / (speed * MIB) if speed else 0
+    print(f"  cold-load floor at that speed: ~{load_floor_s:.0f}s per measurement")
+
+    # ---- ceiling
+    print("\n[ceiling]")
+    bw_note = "spec sheet" if args.bandwidth_gbs == 320.0 else "user-measured"
+    for accept, label in ((1.0, "no speculation"), (2.0, "accept 2"), (3.0, "accept 3")):
+        c = decode_ceiling(facts, args.bandwidth_gbs, ctx_tokens=8192, accept_len=accept)
+        print(f"  decode ceiling ({label}): {c:.0f} tok/s  [{bw_note} bandwidth]")
+    theory = os.path.join(workdir, "THEORY.md")
+    with open(theory, "w") as f:
+        f.write(f"# Ceilings — {model_name}\nbandwidth {args.bandwidth_gbs} GB/s ({bw_note})\n")
+        for accept in (1.0, 2.0, 3.0):
+            f.write(f"decode accept={accept}: {decode_ceiling(facts, args.bandwidth_gbs, 8192, accept_len=accept):.0f} tok/s\n")
+
+    # ---- baseline config: the fleet incumbent if the model already has an entry
+    # (never re-fight a battle the hand-tune already won), else autotune's plan,
+    # overridden by a provided one. This ordering is the whole never-regress premise.
+    incumbent = read_fleet_entry(args.fleet_yaml, model_name)
+    if args.baseline_config:
+        with open(args.baseline_config) as f:
+            best_cfg = json.load(f)
+        baseline_src = args.baseline_config
+    elif incumbent:
+        best_cfg = dict(incumbent)
+        baseline_src = f"fleet incumbent ({args.fleet_yaml})"
+    else:
+        out = subprocess.run([RAD_AUTOTUNE, "--model", args.model, "--target-ctx",
+                              str(args.target_ctx), "--json"],
+                             capture_output=True, text=True, timeout=120)
+        # autotune's yaml_block is the config it would apply. Parse its flat scalar
+        # keys (4-space indent) — nested maps (reasoning budgets, metadata) are not
+        # performance keys and are skipped by the indent filter.
+        best_cfg = {"max-model-len": args.target_ctx, "max-num-seqs": 1}
+        try:
+            blob = json.loads(out.stdout)
+            block = blob.get("yaml_block", "")
+            for line in block.splitlines():
+                m = re.match(r"^    ([a-z0-9-]+):\s*(\S.*?)\s*$", line)
+                if m and m.group(1) in PERF_KEYS:
+                    v = m.group(2)
+                    if v in ("true", "false"):
+                        v = v == "true"
+                    elif re.match(r"^-?\d+$", v):
+                        v = int(v)
+                    elif re.match(r"^-?\d+\.\d+$", v):
+                        v = float(v)
+                    best_cfg[m.group(1)] = v
+        except json.JSONDecodeError:
+            pass
+        baseline_src = "rad-autotune estimate"
+    print(f"\n[baseline config — {baseline_src}] {json.dumps(best_cfg)[:200]}")
+    ledger.plan(f"# hillclimb {model_name} — {ts}\n")
+    ledger.plan(f"baseline: `{json.dumps(best_cfg)}`\n")
+
+    # the memory cap, wired: the engine may pin host memory only while more than
+    # host-headroom-mib stays free. cap 10 GiB on a 31 GiB box -> headroom 21 GiB.
+    host_headroom = max(4096, total_ram_mib() - args.memory_cap_gib * 1024.0)
+    print(f"  memory cap {args.memory_cap_gib} GiB -> engine host-headroom {host_headroom:.0f} MiB"
+          f" (+ watchdog floor 2048 MiB)")
+    try:
+        pool_mib = int(str(best_cfg.get("host-pool-mib", 0)) or 0)
+    except (TypeError, ValueError):
+        pool_mib = 0
+    if pool_mib and pool_mib / 1024.0 + 4.0 > args.memory_cap_gib:
+        print(f"\nREFUSING to measure: this config pins a {pool_mib} MiB host pool, and the")
+        print(f"  {args.memory_cap_gib} GiB memory cap cannot cover that plus arenas, checkpoints")
+        print(f"  and the mover. every load would fail before serving — a waste of load cycles.")
+        print(f"  moves: --memory-cap-gib {pool_mib / 1024.0 + 10.0:.0f} or higher, or shrink")
+        print(f"  host-pool-mib in the config. (production posture on this box: cap ~24)")
+        return 2
+
+    # ---- measurement loop
+    def measure(cfg, tag):
+        yaml_text = render_config(model_name, args.model, cfg, args.port, workdir,
+                                  host_headroom_mib=host_headroom)
+        srv = Server(yaml_text, workdir, tag, args.port)
+        t0 = time.time()
+        br = BenchResult()
+        try:
+            srv.start()
+        except ServerError as e:
+            # a config that does not serve is a measurement outcome, not a crash:
+            # the lever is rejected, the ledger carries the reason. the FULL error
+            # is kept — repair classification reads signatures deep in the log tail.
+            br.error = f"serve failed: {str(e)}"
+            load_s = time.time() - t0
+            rec = {"tag": tag, "config": cfg, "load_s": round(load_s, 1),
+                   "decode_tps": 0.0, "prefill_tps": 0.0, "ttft_ms": 0,
+                   "accept_rate": 0.0, "error": br.error[:600], "bench_wall_s": 0,
+                   "gate_output_sha256": None, "gate_logprob_status": br.gate_logprob_status,
+                   "sigkill": srv.kill_reason}
+            ledger.log(rec)
+            print(f"    [{tag}] SERVE FAILURE — {br.error[:180]}")
+            srv.stop()
+            wait_vram_settled(vram_baseline)
+            wait_host_settled(host_baseline)
+            return br
+        load_s = time.time() - t0
+        br = bench_server(srv, model_name, samples=args.samples,
+                          decode_tokens=args.decode_tokens, keep_outputs=True)
+        srv.stop()
+        wait_vram_settled(vram_baseline)
+        wait_host_settled(host_baseline)
+        rec = {"tag": tag, "config": cfg, "load_s": round(load_s, 1),
+               "decode_tps": br.decode_tps, "prefill_tps": br.prefill_tps,
+               "ttft_ms": br.ttft_ms, "accept_rate": br.draft_accept_rate,
+               "error": br.error, "bench_wall_s": round(br.wall_s, 1),
+               "gate_output_sha256": sha256_text(br.gate_output) if br.gate_output else None,
+               "gate_logprob_status": br.gate_logprob_status,
+               "sigkill": srv.kill_reason}
+        ledger.log(rec)
+        print(f"    [{tag}] load {load_s:.0f}s, {br.summary()}"
+              + (f"  ERROR: {br.error}" if br.error else ""))
+        return br
+
+    watchdog = Watchdog(floor_mib=2048)
+    watchdog.start()
+    try:
+        print("\n[measuring baseline]")
+        best_bench = measure(best_cfg, "baseline-ctl1")
+        # baseline repair ladder: the incumbent may not even serve — autotune's
+        # estimate can name capabilities the arch lacks (inkling2 + i4r, found in
+        # production 2026-12-15). Repair toward a servable control, loudly.
+        repairs = []
+        if best_bench.error and ("kv_cache_dtype" in best_bench.error or "kv-cache-dtype" in best_bench.error):
+            for fallback in ("i8", "bf16"):
+                if str(best_cfg.get("kv-cache-dtype", "")) in ("i4r", "i6r"):
+                    best_cfg["kv-cache-dtype"] = fallback
+                    repairs.append(f"kv-cache-dtype -> {fallback} (arch refused the incumbent's)")
+                    print(f"  baseline repair: kv-cache-dtype -> {fallback}, retrying")
+                    best_bench = measure(best_cfg, f"baseline-repair-{fallback}")
+                    if not best_bench.error:
+                        break
+        if best_bench.error:
+            tiered = str(best_cfg.get("placement", "")) == "expert_tiered"
+            if tiered:
+                # tiered repair: the container CANNOT fit untiered, so the strip below
+                # is fatal for these. memory relief in the direction the error indicates,
+                # cumulative — a servable control matters, not which rung did it; the
+                # levers re-explore the space uphill afterwards.
+                host_side = "host memory" in best_bench.error or "host-headroom" in best_bench.error
+                ladder = []
+                if host_side and str(best_cfg.get("vision-tower-placement", "")) == "ram":
+                    ladder.append(("vision-tower-placement", "vram", "tower out of full host memory"))
+                if int(str(best_cfg.get("checkpoint-slots", 0)) or 0) > 2:
+                    ladder.append(("checkpoint-slots", 2, "fewer checkpoint slots"))
+                if int(str(best_cfg.get("max-model-len", 0)) or 0) > 16384:
+                    ladder.append(("max-model-len", 16384, "shorter context"))
+                if int(str(best_cfg.get("host-pool-mib", 0)) or 0) > 8192:
+                    ladder.append(("host-pool-mib", 8192, "smaller host pool"))
+                pin = best_cfg.get("expert-pin-top")
+                try:
+                    if pin is not None and float(pin) > 0.2:
+                        ladder.append(("expert-pin-top", 0.2, "less expert pinning"))
+                    elif pin is not None and float(pin) > 0.1:
+                        ladder.append(("expert-pin-top", 0.1, "less expert pinning"))
+                except (TypeError, ValueError):
+                    pass
+                if not host_side and str(best_cfg.get("vision-tower-placement", "")) != "ram":
+                    ladder.insert(0, ("vision-tower-placement", "ram", "tower off the card"))
+                for key, val, why in ladder:
+                    best_cfg[key] = val
+                    repairs.append(f"{key} -> {val} ({why})")
+                    print(f"  baseline repair: {key} -> {val} ({why}), retrying")
+                    best_bench = measure(best_cfg, f"baseline-repair-{key}")
+                    if not best_bench.error:
+                        break
+            if best_bench.error and not tiered:
+                minimal = {k: best_cfg[k] for k in ("max-model-len", "max-num-seqs") if k in best_cfg}
+                minimal["kv-cache-dtype"] = "bf16"
+                print("  baseline repair: stripping to minimal bf16 config")
+                best_cfg = minimal
+                repairs.append("stripped to minimal bf16 config")
+                best_bench = measure(best_cfg, "baseline-repair-minimal")
+        for r in repairs:
+            ledger.plan(f"- BASELINE REPAIR: {r}")
+        if best_bench.error:
+            print(f"baseline measurement failed after repairs: {best_bench.error}")
+            return 1
+
+        # The frozen reference for every later comparison: workload contract, exact scenario,
+        # baseline config, greedy output and chosen-token logprobs when the kernels expose them.
+        # Written before any lever runs, so an interrupted experiment still has its control.
+        baseline_reference = {
+            "schema": "radiance-hillclimb-baseline-reference/v1",
+            "created": datetime.now(timezone.utc).isoformat(),
+            "scenario_key": scenario_key,
+            "scenario_artifact": {"path": scenario_path, "sha256": scenario_sha},
+            "scenario": scenario,
+            "runtime": runtime,
+            "workload_contract": workload_contract(args),
+            "measurement_environment": {
+                "storage_read_mib_s": speed,
+                "gpu_vram_baseline_mib": vram_baseline,
+                "host_available_baseline_mib": host_baseline,
+                "host_headroom_mib": host_headroom,
+            },
+            "baseline_config": best_cfg,
+            "baseline_config_sha256": artifact_sha256(best_cfg),
+            "baseline_metrics": bench_metrics(best_bench),
+            "gate": gate_evidence(best_bench, include_output=True),
+        }
+        baseline_reference_path = os.path.join(workdir, "BASELINE_REFERENCE.json")
+        write_json_atomic(baseline_reference_path, baseline_reference)
+        baseline_reference_sha = artifact_sha256(baseline_reference)
+        ledger.log({"tag": "baseline-reference", "path": baseline_reference_path,
+                    "sha256": baseline_reference_sha})
+        print(f"  reference pack: {baseline_reference_path} ({baseline_reference_sha[:16]})")
+        baseline_bench = best_bench
+        exp_memory.append("baseline", {
+            "model_name": model_name,
+            "baseline_config": best_cfg,
+            "baseline_config_sha256": artifact_sha256(best_cfg),
+            "baseline_metrics": bench_metrics(best_bench),
+            "reference_sha256": baseline_reference_sha,
+        })
+
+        if args.baseline_only:
+            print(f"\nbaseline: {best_bench.summary()}")
+            print("(--baseline-only: stopping here)")
+            return 0
+
+        experiments = 0
+        accepted_qualities = []
+        accepted_levers = []
+        baseline_gate_output = best_bench.gate_output
+        lever_filter = set(args.levers.split(",")) if args.levers else None
+        for lever in LEVER_LADDER:
+            if experiments >= args.max_experiments:
+                print(f"\nmax-experiments {args.max_experiments} reached")
+                break
+            if watchdog.tripped.is_set():
+                print(f"\nWATCHDOG TRIPPED: {watchdog.reason} — aborting cleanly")
+                break
+            if lever_filter and lever.name not in lever_filter:
+                continue
+            if lever.quality == "lossy" and args.quality != "labeled":
+                continue
+            if not lever.applies(facts, best_cfg):
+                continue
+            for label, mutation in lever.mutations(facts, best_cfg):
+                if experiments >= args.max_experiments:
+                    break
+                cand_cfg = dict(best_cfg)
+                cand_cfg.update(mutation)
+                print(f"\n[lever: {lever.name}] trying {label}  ({lever.quality})")
+                print(f"  rationale: {lever.note}")
+                mem_stats = exp_memory.lookup(lever.name, mutation, best_cfg)
+                if mem_stats and mem_stats.get("hard_refusal"):
+                    print(f"  memory: exact mutation was {mem_stats['refusal_class']} by this "
+                          "engine/model in this base configuration — skipping the three load cycles")
+                    ledger.plan(f"- {lever.name}/{label}: SKIPPED (memory: deterministic "
+                                f"{mem_stats['refusal_class']} refusal)")
+                    ledger.log({"tag": f"{lever.name}-memory-skip", "mutation": label,
+                                "mutation_key": mutation_key(mutation),
+                                "refusal_class": mem_stats["refusal_class"]})
+                    continue
+                if mem_stats:
+                    print(f"  memory: {memory_note(mem_stats)} — retesting because config "
+                          "interactions are not reusable evidence")
+                ctl_b = measure(best_cfg, f"{lever.name}-ctl-a")
+                cand = measure(cand_cfg, f"{lever.name}-cand")
+                ctl_a = measure(best_cfg, f"{lever.name}-ctl-b")
+                experiments += 3
+                if cand.error:
+                    print(f"  candidate failed to serve: {cand.error} — rejected")
+                    ledger.plan(f"- {lever.name}/{label}: REJECTED (serve error: {cand.error})")
+                    detail = {"reason": "serve-error", "error": cand.error[:600], "mutation": label}
+                    ledger.log({"tag": f"{lever.name}-verdict", "accepted": False,
+                                "detail": detail})
+                    exp_memory.append("verdict", exp_memory.verdict_record(
+                        lever, mutation, False, detail, best_cfg, cand_cfg))
+                    continue
+                ok, why, detail = verdict(ctl_b, cand, ctl_a, lever.target)
+                print(f"  verdict: {'ACCEPTED' if ok else 'rejected'} — {why}")
+                fidelity_step = compare_gate_fidelity(ctl_b, cand)
+                if fidelity_step.get("logprob_status") == "ok":
+                    print(f"  fidelity vs control: output "
+                          f"{'identical' if fidelity_step['output_identical'] else 'diverged'}, "
+                          f"max |Δlogprob| before divergence "
+                          f"{fidelity_step['max_abs_logprob_delta_before_divergence']:.4g}")
+                ledger.plan(f"- {lever.name}/{label}: {'ACCEPTED' if ok else 'rejected'} — {why}")
+                detail["mutation"] = label
+                detail["gate_fidelity_vs_control"] = fidelity_step
+                ledger.log({"tag": f"{lever.name}-verdict", "accepted": ok, "detail": detail})
+                exp_memory.append("verdict", exp_memory.verdict_record(
+                    lever, mutation, ok, detail, best_cfg, cand_cfg))
+                if ok:
+                    best_cfg = cand_cfg
+                    best_bench = cand
+                    accepted_qualities.append(lever.quality)
+                    accepted_levers.append({"name": lever.name, "label": label,
+                                            "quality": lever.quality,
+                                            "gain_pct": detail.get("gain_pct")})
+    finally:
+        watchdog.stop()
+
+    # ---- quality gates on the winner
+    print("\n[quality gates]")
+    ledger.plan("\n## gates\n")
+    # coherence: distinct-4gram ratio over winner decode samples — catches the
+    # suspiciously-fast-because-degenerate failure the methodology warns about
+    degenerate = False
+    for out in (best_bench.decode_texts or []):
+        words = out.split()
+        if len(words) > 40:
+            grams = [tuple(words[i:i + 4]) for i in range(len(words) - 4)]
+            ratio = len(set(grams)) / max(1, len(grams))
+            if ratio < 0.5:
+                degenerate = True
+    print(f"  coherence: {'FAIL — degenerate repetition' if degenerate else 'pass'}")
+    ledger.plan(f"- coherence: {'FAIL' if degenerate else 'pass'}")
+
+    # greedy equivalence: if every accepted lever is lossless, the winner's fixed-prompt
+    # output must be byte-identical to the baseline's. Divergence means a lever lied
+    # about being lossless — a finding, not a disaster: it is reported, not hidden.
+    fidelity = compare_gate_fidelity(baseline_bench, best_bench)
+    if fidelity.get("logprob_status") == "ok":
+        print(f"  fidelity evidence: {fidelity['compared_token_positions']} comparable token "
+              f"positions before divergence, mean |Δlogprob| "
+              f"{fidelity['mean_abs_logprob_delta_before_divergence']:.4g}, max "
+              f"{fidelity['max_abs_logprob_delta_before_divergence']:.4g}")
+    else:
+        print("  fidelity evidence: token logprobs unavailable — text witness only")
+    if accepted_qualities and all(q == "lossless" for q in accepted_qualities):
+        if baseline_gate_output and best_bench.gate_output:
+            identical = baseline_gate_output == best_bench.gate_output
+            print(f"  greedy equivalence (lossless path): "
+                  f"{'pass — byte-identical output' if identical else 'DIVERGED — a lossless lever changed the output; investigate before trusting'}")
+            ledger.plan(f"- greedy equivalence: {'pass' if identical else 'DIVERGED'}")
+    elif accepted_qualities:
+        if baseline_gate_output and best_bench.gate_output:
+            shared = sum(1 for a, b in zip(baseline_gate_output.split(), best_bench.gate_output.split()) if a == b)
+            total = max(1, len(baseline_gate_output.split()))
+            print(f"  lossy path — output divergence reported, not gated: "
+                  f"prefix agreement {100 * shared / total:.0f}% of {total} words")
+            ledger.plan(f"- lossy path divergence: {100 * shared / total:.0f}% word-prefix agreement")
+
+    # needle probe: the winner must retrieve a fact buried at ~50% of a long document.
+    # One fresh server, one big prefill — the cost is paid once, at the end.
+    needle_result = {"status": "not-run"}
+    if not args.skip_needle and not degenerate:
+        needle = "XRAY-7139-TANGLE"
+        probe_tokens = min(16384, int(best_cfg.get("max-model-len", args.target_ctx)) // 2)
+        paras = [
+            "The archive catalogues provincial railway timetables from 1887 to 1931, with marginalia on freight tariffs, seasonal variations in passenger volume, and the occasional sketch of a stationmaster's dog. Entries are chronological within each regional division, cross-referenced by junction and water tower. ",
+            "A separate binder holds the correspondence of the harbour board, mostly disputes over dredging schedules and the cost of replacing the northern breakwater after the storm of 1904. The letters are terse, handwritten, and occasionally annotated in pencil by a second reader. ",
+            "Appendix four lists insured cargo values for coastal shipping, grouped by commodity: salt, timber, roofing slate, and once, memorably, a consignment of circus equipment whose valuation the committee plainly did not believe. ",
+            "The meteorological logbook records barometric pressure thrice daily, with margins given over to remarks on cloud formations and the unreliability of the backup thermometer during frosts. Several pages are water-stained beyond recovery. ",
+            "Finally there is a shelf of surveyor's notebooks, dense with elevation figures and triangulation sketches of the high moor, the handwriting degenerating week by week as the weather worsened and the whisky ration ran low. ",
+        ]
+        doc_len_chars = int(probe_tokens * 4.5)  # measured: varied filler tokenizes at ~4.6 chars/token
+        parts, i = [], 0
+        while sum(len(p) for p in parts) < doc_len_chars:
+            parts.append(paras[i % len(paras)])
+            i += 1
+        doc = "".join(parts)[:doc_len_chars]
+        mid = len(doc) // 2
+        doc = doc[:mid] + f" The magic word for this session is {needle}." + doc[mid:]
+        print(f"  needle probe at ~{probe_tokens} tokens: measuring...", end="", flush=True)
+        yaml_text = render_config(model_name, args.model, best_cfg, args.port, workdir,
+                                  host_headroom_mib=host_headroom)
+        srv = Server(yaml_text, workdir, "needle-gate", args.port)
+        try:
+            srv.start()
+            r = srv.request({"model": model_name, "messages": [
+                {"role": "user", "content": doc + "\n\nWhat is the magic word for this session? Answer with just the word."}],
+                "max_tokens": 384, "temperature": 0}, timeout=600)
+            msg = r["choices"][0]["message"]
+            answer = (msg.get("content") or "") + " " + (msg.get("reasoning_content") or "")
+            hit = needle in answer
+            needle_result = {"status": "pass" if hit else "fail",
+                             "probe_tokens": probe_tokens, "answer": answer[:200]}
+            print(f" {'pass' if hit else 'FAIL'} — retrieval {'found' if hit else 'missed'}")
+            ledger.plan(f"- needle at ~{probe_tokens} tokens: {'pass' if hit else 'FAIL'}")
+            ledger.log({"tag": "needle-gate", "probe_tokens": probe_tokens, "hit": hit,
+                        "answer": answer[:200]})
+            if not hit:
+                print(f"    model answered: {answer[:120]!r}")
+        except Exception as e:
+            needle_result = {"status": "unverified", "error": str(e)[:200]}
+            print(f" error ({e}) — unverified, not failed")
+            ledger.plan(f"- needle: unverified ({e})")
+        finally:
+            srv.stop()
+    elif args.skip_needle:
+        needle_result = {"status": "skipped"}
+        ledger.plan("- needle: skipped by flag")
+    elif degenerate:
+        needle_result = {"status": "not-run", "reason": "coherence gate failed"}
+
+    # The winner's half of the reference pair. The baseline pack is immutable; this artifact
+    # names its hash rather than rewriting it, and records how far the winner's greedy output
+    # and raw chosen-token logprobs moved before the first token divergence.
+    winner_pack = {
+        "schema": "radiance-hillclimb-winner-fidelity/v1",
+        "created": datetime.now(timezone.utc).isoformat(),
+        "scenario_key": scenario_key,
+        "baseline_reference": {"path": baseline_reference_path, "sha256": baseline_reference_sha},
+        "baseline_config_sha256": baseline_reference["baseline_config_sha256"],
+        "winner_config": best_cfg,
+        "winner_config_sha256": artifact_sha256(best_cfg),
+        "winner_metrics": bench_metrics(best_bench),
+        "winner_gate": gate_evidence(best_bench, include_output=True),
+        "fidelity_vs_baseline": fidelity,
+        "accepted_levers": accepted_levers,
+        "baseline_repairs": repairs,
+        "coherence_degenerate": degenerate,
+        "needle": needle_result,
+    }
+    winner_pack_path = os.path.join(workdir, "WINNER_FIDELITY.json")
+    write_json_atomic(winner_pack_path, winner_pack)
+    winner_pack_sha = artifact_sha256(winner_pack)
+    ledger.log({"tag": "winner-fidelity", "path": winner_pack_path, "sha256": winner_pack_sha})
+    exp_memory.append("final", {
+        "model_name": model_name,
+        "winner_config": best_cfg,
+        "winner_config_sha256": artifact_sha256(best_cfg),
+        "winner_metrics": bench_metrics(best_bench),
+        "accepted_levers": accepted_levers,
+        "fidelity_vs_baseline": fidelity,
+        "baseline_reference_sha256": baseline_reference_sha,
+        "winner_pack_sha256": winner_pack_sha,
+    })
+
+    # ---- report
+    print("\n" + "=" * 60)
+    print(f"RESULT — {model_name}")
+    ceil_nospec = decode_ceiling(facts, args.bandwidth_gbs, 8192, accept_len=1.0)
+    print(f"  final decode: {best_bench.decode_tps:.1f} tok/s "
+          f"({best_bench.decode_tps / ceil_nospec:.1f}x the no-speculation ceiling of {ceil_nospec:.0f} tok/s)"
+          + (f", draft acceptance rate {best_bench.draft_accept_rate:.2f}" if best_bench.draft_accept_rate else ""))
+    print(f"  final config: {json.dumps(best_cfg)}")
+    print(f"  fidelity pack: {winner_pack_path} ({winner_pack_sha[:16]})")
+    print(f"  ledger: {workdir}")
+    print(needle_report_line(needle_result))
+    print("  not verified: concurrent-load soak")
+    if args.apply:
+        perf = {k: v for k, v in best_cfg.items() if k in PERF_KEYS}
+        backup = patch_fleet_yaml(args.fleet_yaml, model_name, perf)
+        print(f"  applied to {args.fleet_yaml} (backup: {backup})")
+        chk = subprocess.run([RADIANCE_BIN, "--config", args.fleet_yaml, "--check"],
+                             capture_output=True, text=True, timeout=60,
+                             env={**os.environ, "RADIANCE_HOME": RADIANCE_HOME})
+        if chk.returncode != 0:
+            shutil.copy2(backup, args.fleet_yaml)
+            print(f"  VALIDATION FAILED — fleet.yaml reverted to backup. radiance --check said:")
+            print("  " + "\n  ".join((chk.stdout + chk.stderr).splitlines()[-8:]))
+            return 1
+        print("  radiance --check: valid. reload the fleet to take effect:")
+        print("    scripts/rx9060xt-serve.sh reload")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

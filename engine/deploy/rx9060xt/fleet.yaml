@@ -1,0 +1,283 @@
+server:
+  host: 127.0.0.1
+  port: 8098
+  capabilities-cache: ${RADIANCE_STATE_DIR}/capabilities-cache.json
+  memory-url: http://127.0.0.1:18100
+  # the keyless local operator is the adjudicated posture (2026-12-18, post-migration
+  # reversal): single-user box, loopback-only bind — the keyring stays in the tree for
+  # LAN binds and non-mesh clients. the browser drive-by defense holds independently of it.
+  loopback-keyless: true
+  # ADR-0076: the mesh ingress — radcore's tunnel target. never keyless; scope comes only
+  # from pin attestation or bearer keys. mesh peers authenticate by handshake identity.
+  mesh-port: 8099
+
+memory:
+  gpu-headroom-mib: 96
+  host-headroom-mib: 6144
+
+scheduler:
+  load-timeout: 300s
+  drain-timeout: 30s
+  swap-hold: 60s
+  max-in-flight: 16
+  warm-up: true
+
+defaults:
+  preload: false
+  ttl: 20m
+  park: unload
+  sched-policy: throughput
+  sched-max-wait-ms: 60000
+  prefill-room-gate: on
+
+models:
+  qwen3.8-27b-iq3r-s-v4:
+    model: /home/mo/.local/share/empyrean/fast/qwen3.8-27b-iq3r-s-v4.rad
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i4r
+    vision-tower-placement: ram
+    checkpoint-slots: 16
+    checkpoint-dtype: bf16
+    checkpoint-draft-window: true
+    reasoning-effort: medium
+    reasoning-effort-map:
+      high: medium
+    reasoning-effort-budgets:
+      low: {min-tokens: 0, max-tokens: 1024}
+      medium: {min-tokens: 0, max-tokens: 4096}
+      xhigh: {min-tokens: 0, max-tokens: 8192}
+    metadata:
+      display_name: Qwen 3.8 27B (DFlash2)
+      role: primary
+      autotuned: true
+      arch: qwen35
+      autotune-kv-tokens: 131072
+      autotune-kv-mib: 2212
+    # nvme-resident copy (sha256-verified against the usb original, which stays as backup):
+    # cold load reads at 4.9 GB/s instead of the usb bridge's 266 MB/s — the difference
+    # between a 5-10s and a 50-60s cold start. weights are read O_DIRECT, so the page
+    # cache never accelerates repeat loads; fast storage is the only fix.
+    prefix-cache-mib: 3226
+    prefix-cache-save: ${RADIANCE_STATE_DIR}/qwen38-prefix.cache
+    aliases: ["default", "coding", "qwen38"]
+    priority: 10
+
+  minicpm5-2b-uncensored-iq8r:
+    model: /home/mo/.local/share/empyrean/fast/minicpm5-2b-uncensored-iq8r.rad
+    aliases: ["minicpm", "tiny-uncensored"]
+    priority: 3
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i8
+    metadata:
+      display_name: MiniCPM5 2B Uncensored (converted in-house, DSpark)
+      role: tiny-fast-uncensored
+
+  lfm3-1.7b-uncensored-iq8r:
+    model: /home/mo/.local/share/empyrean/fast/lfm3-1.7b-uncensored-iq8r.rad
+    aliases: ["lfm3", "lfm-uncensored"]
+    priority: 3
+    kv-cache-dtype: i8  # hillclimb-measured
+    max-model-len: 65536  # hillclimb-measured
+    max-num-seqs: 2  # hillclimb-measured
+    spec-ngram: 3  # hillclimb-measured
+    metadata:
+      display_name: LFM3 1.7B Uncensored (converted in-house)
+      role: tiny-fast-uncensored
+
+  nanbeige-3b-iq8r:
+    # Nanbeige4.3-3B — the measured-best delegation executor (3/3 probe coding vs the lfms' 2/3,
+    # zero reasoning waste in non-thinking mode: 2 tokens where minicpm burns 39). a LOOPED
+    # transformer: 22 physical layers applied twice, every loop its own KV slots, so the cache
+    # is the full 44 layers of it — the loop trades compute for weight bytes, never KV bytes.
+    # usb-resident: no nvme room. enable_thinking:false is mandatory or it burns 500+ tok/answer.
+    model: /mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-rad/nanbeige-3b-iq8r.rad
+    aliases: ["nanbeige", "executor"]
+    priority: 4
+    kv-cache-dtype: i8
+    max-model-len: 16384
+    max-num-seqs: 2
+    spec-ngram: 3  # hillclimb-accepted 2026-12-16: +8% on generic text, lossless; the
+                   # executor workload echoes prompt files — real acceptance measures higher
+    metadata:
+      display_name: Nanbeige4.3 3B Looped (converted in-house)
+      role: executor
+      arch: nanbeige
+
+  lfm3-coder-iq8r:
+    model: /home/mo/.local/share/empyrean/fast/lfm3-coder-iq8r.rad
+    aliases: ["lfm3-coder", "coder-tiny"]
+    priority: 3
+    kv-cache-dtype: i8  # anatomy identical to the uncensored conversion — same recipe
+    max-model-len: 65536
+    max-num-seqs: 2
+    spec-ngram: 3
+    metadata:
+      display_name: LFM3 1.7B Coder — Claude-distilled (converted in-house)
+      role: tiny-fast-coder
+
+  gemma4-e4b-uncensored-w4a8:
+    model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-uncensored-w4a8.rad
+    aliases: ["gemma4-uncensored"]
+    priority: 4
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i8
+    vision-tower-placement: ram
+    spec-ngram: 3
+    metadata:
+      display_name: Gemma 4 E4B Uncensored (converted in-house)
+      role: fast-uncensored
+
+  gemma4-e4b-w4a8:
+    model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-w4a8.rad
+    aliases: ["fast", "vision", "gemma4"]
+    priority: 5
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i8
+    metadata:
+      display_name: Gemma 4 E4B (Fast + Vision)
+      role: fast
+
+  qwen4-35b-a3b-iq6r-df2:
+    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-df2.rad
+    aliases: ["qwen4-df2", "moe"]
+    priority: 5
+    max-model-len: 65536
+    max-num-seqs: 1
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    weights-disk-tier: false
+    host-pool-mib: 14336
+    expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
+    expert-pin-top: 0.34
+    vision-tower-placement: ram
+    control-vector: off
+    checkpoint-slots: 8
+    checkpoint-dtype: bf16
+    metadata:
+      display_name: Qwen 4 35B MoE (DFlash2)
+      role: moe
+
+  qwen4-35b-a3b-iq6r:
+    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-mtp-ple8.rad
+    aliases: ["qwen4"]
+    priority: 5
+    max-model-len: 65536
+    max-num-seqs: 1
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    weights-disk-tier: false
+    host-pool-mib: 14336
+    vision-tower-placement: ram
+    control-vector: off
+    checkpoint-slots: 8
+    checkpoint-dtype: bf16
+    metadata:
+      display_name: Qwen 4 35B MoE (MTP)
+      role: moe
+
+  qwen4-35b-a3b-uncensored-iq4r-v4:
+    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-uncensored-iq4r-v4.rad
+    aliases: ["qwen4-uncensored"]
+    priority: 5
+    max-model-len: 65536
+    max-num-seqs: 1
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    weights-disk-tier: false
+    host-pool-mib: 14336
+    expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
+    expert-pin-top: 0.34
+    vision-tower-placement: vram
+    checkpoint-slots: 8
+    checkpoint-dtype: bf16
+    num-speculative-tokens: 2
+    metadata:
+      display_name: Qwen 4 35B Uncensored MoE
+      role: moe-uncensored
+
+  inkling-2-mini-iq4r-v4:
+    model: /home/mo/.local/share/empyrean/fast/inkling-2-mini-iq4r-v4.rad
+    max-model-len: 16384
+    max-num-seqs: 2
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    vision-tower-placement: ram
+    prefix-cache-mib: 450
+    prefix-cache-save: ${RADIANCE_STATE_DIR}/inkling-2-mini-iq4r-v4-prefix.cache
+    reasoning-effort: medium
+    reasoning-effort-budgets:
+      low: {min-tokens: 0, max-tokens: 1024}
+      medium: {min-tokens: 0, max-tokens: 4096}
+      xhigh: {min-tokens: 0, max-tokens: 8192}
+    metadata:
+      autotuned: true
+      arch: inkling2
+      autotune-kv-tokens: 32768
+      autotune-kv-mib: 830
+
+  ling-3.0-tiny-iq8r:
+    model: /home/mo/.local/share/empyrean/fast/ling-3.0-tiny-iq8r.rad
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i6r
+    prefix-cache-mib: 4096
+    prefix-cache-save: ${RADIANCE_STATE_DIR}/ling-3.0-tiny-iq8r-prefix.cache
+    metadata:
+      autotuned: true
+      arch: bailinghybrid
+      autotune-kv-tokens: 131072
+      autotune-kv-mib: 6636
+
+  ming3-tts-bf16:
+    model: /home/mo/.local/share/empyrean/fast/ming3-tts-bf16.rad
+    aliases: ["tts", "ming3"]
+    priority: 2
+    max-model-len: 8192
+    max-num-seqs: 1
+    kv-cache-dtype: bf16
+    metadata:
+      display_name: Ming 3.0 TTS 0.5B
+      role: tts
+
+  inkling-2-mini-abliterated-iq4r-v4:
+    model: /home/mo/.local/share/empyrean/fast/inkling-2-mini-abliterated-iq4r-v4.rad
+    max-model-len: 32768
+    max-num-seqs: 1
+    kv-cache-dtype: i8
+    vision-tower-placement: ram
+    prefix-cache-mib: 312
+    prefix-cache-save: ${RADIANCE_STATE_DIR}/inkling-2-mini-abliterated-iq4r-v4-prefix.cache
+    reasoning-effort: medium
+    reasoning-effort-budgets:
+      low: {min-tokens: 0, max-tokens: 1024}
+      medium: {min-tokens: 0, max-tokens: 4096}
+      xhigh: {min-tokens: 0, max-tokens: 8192}
+    metadata:
+      autotuned: true
+      arch: inkling2
+      autotune-kv-tokens: 32768
+      autotune-kv-mib: 830
+    aliases: ["inkling-ablit", "inkling-uncensored"]
+    placement: expert_tiered
+    weights-disk-tier: true
+    host-pool-mib: 10752
+    expert-pin-top: 0.45
+
+  nanbeige-3b-iq8r-df2:
+    model: /mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-rad/nanbeige-3b-iq8r-df2.rad
+    max-model-len: 65536
+    max-num-seqs: 2
+    kv-cache-dtype: i8
+    metadata:
+      autotuned: true
+      autotune-kv-tokens: 131072
+      autotune-kv-mib: 5914
+      arch: nanbeige
+
+groups:
+  gpu0-exclusive:
+    exclusive: [qwen3.8-27b-iq3r-s-v4, gemma4-e4b-w4a8, qwen4-35b-a3b-iq6r-df2, qwen4-35b-a3b-iq6r, inkling-2-mini-iq4r-v4, ling-3.0-tiny-iq8r, inkling-2-mini-abliterated-iq4r-v4, nanbeige-3b-iq8r-df2]

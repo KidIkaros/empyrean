@@ -1,0 +1,45 @@
+# StartLux-Decision v1.1 2B Instant — System One decision model, qwen3.5 trunk.
+# The fleet's routing brain: typed questions (noul/choice/score) about a state answered in
+# single forward passes, no text generation.
+model: startlux-models/StartLux-Decision-v1.1-2B-Instant
+role: system-one-router
+status: measured-serving
+
+card:
+  family: StartLux-Decision v1.1
+  trunk: qwen3.5 (Qwen3_5ForConditionalGeneration, hybrid linear+full attention)
+  training: stage-1 full-weight decision finetune (~2.7M examples), stage-2 bidirectional-prompt
+    attention adapter (~1.7M) merged; release is the uniform average of four seeds
+  format: lodestar-letter-readout-v1 — 26 letter logits at the final prompt position,
+    per-type temperatures (noul 1.3289, choice 1.2937, score 1.2902)
+  claimed_use: routing, branching, verification, triage — calibrated single-pass judgments
+  caveat: 2B Instant scores 59.14 on the vendor's Decision Index vs 72.8 for the 27B — weakest
+    tier of its family on pair accuracy (21.1). the operator prefers it over jev/laya regardless.
+
+serving:
+  engine_path: radiance readout arch (arch/readout_bf16 trunk) + core/server/adapters/readout_lodestar.cpp
+  conversion: in-house — letter rows 32-57 of the tied embedding extracted into a synthetic
+    readout.safetensors (lodestar_prep.py); decision_config.json rewritten to the radiance schema,
+    original preserved as decision_config.startlux.json
+  artifact: usb radiance-rad/startlux-2b-iq8r.rad (2.86 GiB, iq8r, mean quant err ~7e-3)
+  fleet_id: startlux-2b-iq8r (aliases: startlux, systemone)
+  not_served: wide-choice knockout rounds (>26 options are a 400); vision tower; thinking mode
+
+measured:
+  validation_date: probe pass 5/5 obvious-answer cases
+  calibration:
+    noul_obvious_yes: 0.991
+    noul_obvious_no: 0.003
+    choice_routing: billing at p=0.996, confidence 0.994
+    choice_bare_letters: correct at p=0.909 (hide-rule rendering path exercised)
+    score_calm: 0.08/2 for a polite message, confidence 0.877
+  latency_warm: 20-35ms for THREE questions in one round trip (multi-question batching works)
+  latency_class: matches the vendor's 24ms@256tok H200 figure, on the local 9060 XT
+  sanity_behavior: auth-module+new-dependency change judged risky 0.715, security reviewer,
+    complexity 1.33/2 — sensible calibrated gradations, not noise
+
+residency:
+  problem: qwen38 iq3r (13.9 GiB) + startlux (~3 GiB working set) exceed the card's ~14 GiB usable —
+    they cannot co-reside
+  implications: routing-by-decision-model implies either swapping (single-pass reads are fast but
+    a cold load is ~11s from usb), a smaller planner footprint, or a memory rethink
