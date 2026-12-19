@@ -616,3 +616,33 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
   priorities must be re-crowned in the same edit — it is part of the ceremony.
 - warm-up is a START-only self-loader that ignores what anyone actually wants —
   operator posture is `warm-up: false`; nothing may load unasked.
+
+## The choose contract — fleet-native atomic model selection (2026-12-20)
+
+- "Operator chooses a model" is a FLEET use case, not a client-side sequence:
+  POST /admin/models/<id>/choose atomically pins the target, clears other pins,
+  marks engine-owning others retiring, and demands the load — under one mutex.
+  It returns in milliseconds; the load completes asynchronously and inference
+  demand joins it in-flight. TUI/dashboard/hermes are thin gestures over this
+  endpoint — none may reimplement pin/unpin/evict ordering.
+- pin: true in fleet.yaml is the resting posture (disciplined carries it) —
+  a pinned model is immune to eviction AND ttl; only an explicit choose moves it.
+- The hermes side lives in a GENERAL plugin (empyrean-choice, vendored in
+  engine/integrations/hermes/) on the sanctioned pre_api_request seam — aux
+  traffic (vision/compression/titles) is structurally excluded upstream, and
+  only interactive platforms (cli/tui/acp/desktop) choose. The model-provider
+  plugin is pure wire semantics; lifecycle logic does not belong in it.
+- CONFIG FOSSILS BREAK PROVIDER RESOLUTION: a stale providers.empyrean yaml
+  section or model.base_url captures resolution as provider 'custom' BEFORE the
+  plugin is consulted, and the follower's provider gate then never passes.
+  Both machines were cleaned 2026-12-20; if the follower ever goes silent,
+  check resolution identity first, not the plugin.
+- hermes resolves context length by probing the engine's /v1/models payload —
+  never set model.context_length in config; the probe owns the truth so ceiling
+  changes propagate with zero edits (skygyard's 65536 fossil removed).
+- INCIDENT 2026-12-20: two fleet generations died MID-LOAD of disciplined
+  (one at 8/19.2 GiB read, one at load-completion) with no shutdown sequence —
+  externally-killed loader signature (OOM or queue wedge), kernel evidence
+  unavailable without sudo. Restarts were most plausibly the operator. The
+  margin documentation below applies: memory-tight operation manufactures
+  crash exposure. Fleet restored cleanly on the third attempt with 19 GiB free.
