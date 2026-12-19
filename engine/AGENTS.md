@@ -726,12 +726,13 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
   cold desktop pages can actually be reclaimed now; the margin coin-flip should
   quiet. If load failures continue at the same rate, the diagnosis shifts back
   toward the queue-wedge class — report what you see.
-- POST-REBOOT AUDIT 2026-12-20: only the zswap/swapfile half is live now. The
-  gpu-stability files are absent because the journal records an operator `sudo rm`
-  of them at 15:28 on 2026-12-19; their runtime values survived until the reboot,
-  then compact_unevictable_allowed and khugepaged defrag came back at 1. Runtime
-  swappiness is 10 because the older `/etc/sysctl.d/99-ods.conf` lexicographically
-  beats the script's `80-memory-tuning.conf` after boot, and the fleet's memlock
-  ceiling is still 3.89 GiB. Treat the package as PARTIAL until the operator
-  deliberately reapplies/adjudicates it and re-logins; do not assume the margin
-  improvement above.
+- POST-REBOOT AUDIT + REPAIR 2026-12-19: the gpu-stability files had been removed
+  by an operator `sudo rm` at 15:28 before the reboot, so compaction and
+  khugepaged defrag came back at 1; `99-ods.conf` also beat the script's original
+  `80-memory-tuning.conf`, leaving swappiness at 10. At 17:26 the mitigation was
+  reapplied through polkit: compaction/numa_balancing/khugepaged-defrag are live
+  and persistent at 0, and swappiness now persists from
+  `/etc/sysctl.d/99-z-memory-tuning.conf`, which sorts after `99-ods.conf`. The
+  remaining step is still login-time only: re-login, then restart the fleet so the
+  engine inherits unlimited memlock. Until then the current generation stays at
+  the 3.89 GiB ceiling.
