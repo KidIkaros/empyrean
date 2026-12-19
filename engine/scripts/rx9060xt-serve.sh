@@ -378,7 +378,7 @@ cmd_start() {
   local target="$1"
   shift
 
-  local host="127.0.0.1"
+  local host=""
   local port="8098"
   local ctx=""
   local kv=""
@@ -430,6 +430,15 @@ cmd_start() {
       fi
       ;;
   esac
+
+  # Precedence: explicit --host beats the yaml's server.host, which beats the
+  # conservative loopback default. Before this resolution the yaml key was dead
+  # config — the render overwrote it with the CLI default every time, so an
+  # operator editing host: in fleet.yaml was editing a lie.
+  if [[ -z "$host" && -n "$base_yaml" && -f "$base_yaml" ]]; then
+    host="$(sed -n 's/^  host:[[:space:]]*//p' "$base_yaml" | head -1 | tr -d '[:space:]')"
+  fi
+  : "${host:=127.0.0.1}"
 
   sync_tune_cache
 

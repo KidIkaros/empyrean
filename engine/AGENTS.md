@@ -112,6 +112,27 @@ each), so identical load attempts succeed or fail on noise. Consequences:
   the zswap/memlock package in ~/memory-tuning-setup.sh, fewer concurrent
   resident models.
 
+## LAN service posture (2026-12-19, operator directive — do not regress)
+
+The fleet is a network service, not a loopback toy: `host: 0.0.0.0` in fleet.yaml,
+and the systemd unit passes `--host 0.0.0.0` explicitly. Clients on the LAN configure
+the machine's LAN address directly and present a ring key — the keyless admit is
+PEER-scoped in the transport (`peer_is_loopback()` in http.cpp), so the wide bind
+opens nothing unauthenticated: loopback stays friction-free, everything else is keyed.
+The mesh ingress binds loopback always, whatever the operator port binds (hardcoded
+in http.cpp — tunnel traffic is local by the time the bridge hands it over).
+
+- serve-script precedence (fixed same day): explicit `--host` beats the yaml's
+  server.host, which beats the conservative loopback default. Before the fix the
+  render overwrote the yaml key with the CLI default every time — the yaml's host
+  was dead config and an operator editing it was editing a lie.
+- NEVER edit rx9060xt-serve.sh while a generation is mid-flight: bash reads the
+  script lazily by byte offset, an in-place rewrite shifts those offsets, and the
+  running interpreter parses garbage and dies — taking the unit down with it
+  (incident of this date: "Ready" printed, then a phantom syntax error at the
+  case statement). Edit before starting or after the run completes; `bash -n`
+  passing proves the file, not the running instance.
+
 ## Serve script operational notes
 
 - `start` regenerates /tmp/rx9060xt-radiance-active.yaml from fleet.yaml — edits to fleet.yaml never reach a running server until `reload` or restart. `reload` re-renders AND validates (refuses to push a broken config).

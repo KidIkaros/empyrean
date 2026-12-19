@@ -1,11 +1,15 @@
 server:
-  host: 127.0.0.1
+  # LAN bind (2026-12-19, operator directive): the fleet is a network service — clients
+  # configure the LAN address directly, no invisible indirection. Keyless admission is
+  # peer-scoped in the transport (loopback peers only), so this opens nothing unauthenticated:
+  # every non-loopback client presents a ring key, exactly what the keyring is for.
+  host: 0.0.0.0
   port: 8098
   capabilities-cache: ${RADIANCE_STATE_DIR}/capabilities-cache.json
   memory-url: http://127.0.0.1:18100
   # the keyless local operator is the adjudicated posture (2026-12-18, post-migration
-  # reversal): single-user box, loopback-only bind — the keyring stays in the tree for
-  # LAN binds and non-mesh clients. the browser drive-by defense holds independently of it.
+  # reversal): single-user box — loopback PEERS need no key, everything else does.
+  # the browser drive-by defense holds independently of either.
   loopback-keyless: true
   # ADR-0076: the mesh ingress — radcore's tunnel target. never keyless; scope comes only
   # from pin attestation or bearer keys. mesh peers authenticate by handshake identity.
