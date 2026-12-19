@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 360" font-family="ui-monospace, monospace" font-size="13">
+  <defs>
+    <style>
+      .box { fill: #161b22; stroke: #30363d; stroke-width: 1.5; rx: 8; }
+      .ember { stroke: #ff6b35; }
+      .aegis { stroke: #4c7ef3; }
+      .label { fill: #e6edf3; font-weight: bold; }
+      .sub { fill: #8b949e; font-size: 11px; }
+      .flow { stroke: #8b949e; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .flowe { stroke: #ff6b35; stroke-width: 1.4; fill: none; marker-end: url(#arr); }
+      .flowa { stroke: #4c7ef3; stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; marker-end: url(#arr); }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#8b949e"/>
+    </marker>
+  </defs>
+
+  <rect width="760" height="360" fill="#0d1117" rx="10"/>
+
+  <!-- operator surface -->
+  <rect x="40" y="40" width="240" height="120" class="box ember" rx="8"/>
+  <text x="160" y="68" text-anchor="middle" class="label">empyrean-tui</text>
+  <text x="160" y="90" text-anchor="middle" class="sub">wizard · control center · keys</text>
+  <text x="160" y="108" text-anchor="middle" class="sub">TypeScript + vercel-labs/tui</text>
+  <text x="160" y="140" text-anchor="middle" class="sub" fill="#ff6b35">first-run to first words, guided</text>
+
+  <!-- mesh -->
+  <rect x="40" y="210" width="240" height="100" class="box aegis" rx="8"/>
+  <text x="160" y="238" text-anchor="middle" class="label">empyrean-mesh</text>
+  <text x="160" y="260" text-anchor="middle" class="sub">post-quantum tunnel · LAN presence</text>
+  <text x="160" y="278" text-anchor="middle" class="sub">Rust · vallum-protocol 0x0007</text>
+  <text x="160" y="298" text-anchor="middle" class="sub" fill="#4c7ef3">attestation you can watch</text>
+
+  <!-- engine -->
+  <rect x="460" y="40" width="260" height="120" class="box ember" rx="8"/>
+  <text x="590" y="68" text-anchor="middle" class="label">empyrean engine</text>
+  <text x="590" y="90" text-anchor="middle" class="sub">C++20/HIP · one process · one port</text>
+  <text x="590" y="108" text-anchor="middle" class="sub">openai · anthropic · vllm apis</text>
+  <text x="590" y="140" text-anchor="middle" class="sub" fill="#ff6b35">built for the hardware they ignored</text>
+
+  <!-- dashboard -->
+  <rect x="460" y="210" width="260" height="100" class="box" rx="8"/>
+  <text x="590" y="238" text-anchor="middle" class="label">dashboard</text>
+  <text x="590" y="260" text-anchor="middle" class="sub">embedded in the engine binary</text>
+  <text x="590" y="278" text-anchor="middle" class="sub">ember/aegis design system</text>
+  <text x="590" y="298" text-anchor="middle" class="sub" fill="#4c7ef3">the aegis pulse, live</text>
+
+  <!-- flows -->
+  <path d="M 280 100 L 452 100" class="flowe"/>
+  <text x="366" y="92" text-anchor="middle" class="sub">operates</text>
+  <path d="M 280 260 L 452 250" class="flowa"/>
+  <text x="366" y="242" text-anchor="middle" class="sub">pq tunnel</text>
+  <path d="M 160 160 L 160 202" class="flow"/>
+  <text x="230" y="185" text-anchor="middle" class="sub">telemetry</text>
+  <path d="M 590 160 L 590 202" class="flow"/>
+  <text x="652" y="185" text-anchor="middle" class="sub">serves</text>
+</svg>
