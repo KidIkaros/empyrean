@@ -30,7 +30,6 @@
   {:name "renderModelsView", :namespace "views.models", :complexity 158, :coverage 79.8995, :crap 360.7378}
   {:name "cmdWatch", :namespace "cli", :complexity 19, :coverage 2.5641, :crap 352.9367}
   {:name "matchRecipeForHfRepo", :namespace "hf", :complexity 47, :coverage 48.3871, :crap 350.718}
-  {:name "probeGpu", :namespace "init.probe", :complexity 18, :coverage 2.6316, :crap 317.0881}
   {:name "launchVallumPairing", :namespace "views.network", :complexity 17, :coverage 1.5625, :crap 292.6637}
   {:name "cmdProxy", :namespace "cli", :complexity 17, :coverage 3.3333, :crap 278.0529}
   {:name "cmdFit", :namespace "cli", :complexity 39, :coverage 46.6667, :crap 269.7409}
@@ -98,6 +97,7 @@
   {:name "inspectHfRepo", :namespace "hf", :complexity 6, :coverage 4.1667, :crap 37.6849}
   {:name "renderCommandPalette", :namespace "views.palette", :complexity 29, :coverage 79.0698, :crap 36.7111}
   {:name "diagnoseServerStartFailure", :namespace "system", :complexity 6, :coverage 7.1429, :crap 34.8236}
+  {:name "probeGpu", :namespace "init.probe", :complexity 18, :coverage 63.1579, :crap 34.2024}
   {:name "parseFleetYamlModels", :namespace "system", :complexity 30, :coverage 88.0952, :crap 31.5185}
   {:name "humanizeModelTitle", :namespace "system", :complexity 28, :coverage 86.0465, :crap 30.1299}
   {:name "chapterCeremony", :namespace "init.wizard", :complexity 5, :coverage 0.0, :crap 30.0}
@@ -213,7 +213,6 @@
   {:name "getFilteredPaletteActions", :namespace "views.palette", :complexity 5, :coverage 100.0, :crap 5.0}
   {:name "mergeAiderConfig", :namespace "init.harnesses", :complexity 4, :coverage 66.6667, :crap 4.5926}
   {:name "formatShortVallumPin", :namespace "system", :complexity 4, :coverage 66.6667, :crap 4.5926}
-  {:name "tryExec", :namespace "init.probe", :complexity 2, :coverage 14.2857, :crap 4.519}
   {:name "createAppContext", :namespace "context", :complexity 3, :coverage 50.0, :crap 4.125}
   {:name "readLogTail", :namespace "system", :complexity 3, :coverage 50.0, :crap 4.125}
   {:name "createInitialDownloadState", :namespace "views.download", :complexity 3, :coverage 50.0, :crap 4.125}
@@ -246,6 +245,7 @@
   {:name "telemetryDetail", :namespace "views.settings", :complexity 3, :coverage 100.0, :crap 3.0}
   {:name "telemetryValue", :namespace "views.settings", :complexity 3, :coverage 100.0, :crap 3.0}
   {:name "sanitizeSlug", :namespace "hf", :complexity 2, :coverage 50.0, :crap 2.5}
+  {:name "tryExec", :namespace "init.probe", :complexity 2, :coverage 50.0, :crap 2.5}
   {:name "deriveLanSubnet", :namespace "system", :complexity 2, :coverage 50.0, :crap 2.5}
   {:name "getHubFitRows", :namespace "views.hub", :complexity 2, :coverage 50.0, :crap 2.5}
   {:name "fmtTime", :namespace "views.keyring", :complexity 2, :coverage 50.0, :crap 2.5}
