@@ -646,3 +646,33 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
   unavailable without sudo. Restarts were most plausibly the operator. The
   margin documentation below applies: memory-tight operation manufactures
   crash exposure. Fleet restored cleanly on the third attempt with 19 GiB free.
+
+## Refusal semantics — pinned_conflict vs insufficient_memory (2026-12-20)
+
+- Memory-verdict failures carry their KIND: pinned_conflict when a pinned keeper
+  causes the shortfall (deterministic-until-the-operator-acts — fails in seconds),
+  insufficient_memory for transient pressure (keeps the front's wait-and-hope —
+  memory genuinely frees as apps close, work finishes, or a choose transition
+  retires the outgoing resident). The front keys the wait EXACTLY on
+  insufficient_memory; any new memory-class code silently changes wait behavior.
+- Measured why this matters: before the kind existed, a demand on a pin-conflicted
+  model pended 4m50s and died unanswered; after, the same demand refuses in 3.66s
+  with HTTP 503, code pinned_conflict, and a message naming the chosen resident,
+  what it counts, and the remedy (choose deliberately / activate in the TUI).
+- unsupported is reserved for genuinely-unsupported containers (dtype/kernel/schema);
+  it was previously misapplied to memory verdicts, which also misread as permanent
+  in the retry logic.
+
+## Fleet supervision — empyrean-fleet.service (2026-12-20)
+
+- The fleet is systemd-owned: Type=forking on the sanctioned serve script,
+  Restart=on-failure, RestartSec=60, StartLimit 3-per-10min. The bounded discipline
+  is deliberate: the mid-load death class is externally-caused (memory pressure /
+  queue wedge) and naive restart AMPLIFIES it — two generations died in a row that
+  way. 3 strikes then honest failure for the operator.
+- empyrean-tui.service is ARCHIVED (empyrean-tui.service.archived-20261220): it was
+  the fleet unit in disguise (fleet lifecycle captive to a TUI process) and pointed
+  at the pre-monorepo scratch tree. A TUI is interactive, not a daemon.
+- empyrean-mesh.service repointed to the monorepo binary on both machines; wire
+  parity holds (both sides Dec-19 build). radcore compat symlink in ~/.local/bin
+  also repointed — it still referenced the scratch tree.
