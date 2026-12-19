@@ -8,5 +8,5 @@ radcore/target/
 *.gguf
 *.safetensors
 .DS_Store
-.metrics/
+coverage/
 coverage/

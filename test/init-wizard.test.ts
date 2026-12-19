@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { mergeAiderConfig, mergeHermesConfig, mergeOpencodeConfig } from "../src/init/harnesses.ts"
-import { scanForModels, sizeHintFromName } from "../src/init/probe.ts"
+import { probeGpu, scanForModels, sizeHintFromName } from "../src/init/probe.ts"
 import { isValidEndpoint, meshState, parseVallumLine, renderConnectUnit, renderServeUnit } from "../src/init/mesh.ts"
 import { CHAPTER_ORDER, loadState, markComplete, remainingChapters, saveState } from "../src/init/state.ts"
 
@@ -190,4 +190,36 @@ test("isValidEndpoint accepts seed endpoints and rejects shapeless input", () =>
   assert.ok(!isValidEndpoint("192.168.1.200"))
   assert.ok(!isValidEndpoint("192.168.1.200:99999"))
   assert.ok(!isValidEndpoint(":9443"))
+})
+
+test("probeGpu skips bridge functions and reports the real GPU — the regression that halved facts", () => {
+  /* one AMD card is several PCI functions — bridges, audio, the gpu itself — and only
+   * the true gpu carries mem_info_vram_total. the first probe returned on the first
+   * AMD function it saw, which was usually a bridge: vram read null and tuning math
+   * died downstream. the fixture sorts the bridge FIRST because readdir order is what
+   * made the original bug intermittent. */
+  const dir = mkdtempSync(join(tmpdir(), "wizard-sysfs-"))
+  const bridge = join(dir, "0000:03:00.0")
+  const gpu = join(dir, "0000:03:00.1")
+  const foreign = join(dir, "0000:00:01.0")
+  for (const d of [bridge, gpu, foreign]) mkdirSync(d, { recursive: true })
+  writeFileSync(join(bridge, "vendor"), "0x1002\n") // AMD bridge — no mem_info, must not win
+  writeFileSync(join(gpu, "vendor"), "0x1002\n")
+  writeFileSync(join(gpu, "mem_info_vram_total"), String(16 * 1024 ** 3) + "\n")
+  writeFileSync(join(foreign, "vendor"), "0x8086\n") // intel — never a candidate
+  writeFileSync(join(foreign, "mem_info_vram_total"), String(1024 ** 3) + "\n")
+
+  const fact = probeGpu(dir)
+  assert.equal(fact.present, true)
+  assert.equal(fact.vendor, "amd")
+  assert.equal(fact.vramGiB, 16, "vram math: bytes to GiB, one decimal")
+})
+
+test("probeGpu with no amd function carrying vram reports absent, not half-empty", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wizard-sysfs-empty-"))
+  const bridge = join(dir, "0000:03:00.0")
+  mkdirSync(bridge, { recursive: true })
+  writeFileSync(join(bridge, "vendor"), "0x1002\n")
+  const fact = probeGpu(dir)
+  assert.equal(fact.present, false)
 })

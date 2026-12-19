@@ -6,13 +6,13 @@
  * what verifiably completed. The aesthetic is the product's first impression: ember tokens,
  * flame dividers, in-place spinners — terminal-native motion, no web idioms. */
 
-import { execFileSync, spawn } from "node:child_process"
+import { spawn } from "node:child_process"
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { confirm, multiselect, select, spinner, text } from "tui/prompt"
 import { emptyFlame, fg, flameDivider, glyphs, tokens } from "../theme.ts"
-import { probeGpu, probeHarnesses, probeToolchain, probeDiskGiB, scanForModels, type DiscoveredModel, type GpuFact, type HarnessFact, type ToolchainFact } from "./probe.ts"
+import { probeGpu, probeHarnesses, probeToolchain, probeDiskGiB, scanForModels, tryExec, type DiscoveredModel, type GpuFact, type HarnessFact, type ToolchainFact } from "./probe.ts"
 import { harnessWriters, endpointCard, type FleetEndpoint } from "./harnesses.ts"
 import { CHAPTER_ORDER, loadState, markComplete, remainingChapters, saveState, type ChapterId, type WizardState } from "./state.ts"
 import { isValidEndpoint, meshState, parseVallumLine, renderConnectUnit, renderServeUnit } from "./mesh.ts"
@@ -67,14 +67,6 @@ function runLive(cmd: string, args: string[], opts: { cwd?: string } = {}): Prom
     child.on("close", (code) => resolve(code ?? 1))
     child.on("error", () => resolve(1))
   })
-}
-
-function tryExec(cmd: string, args: string[], timeout = 8000): string | null {
-  try {
-    return execFileSync(cmd, args, { timeout, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
-  } catch {
-    return null
-  }
 }
 
 /* ---------- chapter: preflight ---------- */

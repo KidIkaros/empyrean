@@ -17,7 +17,7 @@ export interface GpuFact {
   rocmVisible: boolean
 }
 
-function tryExec(cmd: string, args: string[], timeout = 6000): string | null {
+export function tryExec(cmd: string, args: string[], timeout = 6000): string | null {
   try {
     return execFileSync(cmd, args, { timeout, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
   } catch {

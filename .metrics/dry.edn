@@ -5,40 +5,4 @@
   :right {:file "src/views/settings.ts", :start-line 18, :end-line 24}
   :left-nodes 26
   :right-nodes 26}
- {:score 0.827586206897
-  :language "typescript"
-  :left {:file "src/views/hub.ts", :start-line 74, :end-line 79}
-  :right {:file "src/views/hub.ts", :start-line 81, :end-line 86}
-  :left-nodes 95
-  :right-nodes 96}
- {:score 0.827586206897
-  :language "typescript"
-  :left {:file "src/views/hub.ts", :start-line 74, :end-line 79}
-  :right {:file "src/views/hub.ts", :start-line 88, :end-line 93}
-  :left-nodes 95
-  :right-nodes 98}
- {:score 0.827586206897
-  :language "typescript"
-  :left {:file "src/views/hub.ts", :start-line 74, :end-line 79}
-  :right {:file "src/views/settings.ts", :start-line 34, :end-line 39}
-  :left-nodes 95
-  :right-nodes 94}
- {:score 0.827586206897
-  :language "typescript"
-  :left {:file "src/views/hub.ts", :start-line 81, :end-line 86}
-  :right {:file "src/views/hub.ts", :start-line 88, :end-line 93}
-  :left-nodes 96
-  :right-nodes 98}
- {:score 0.827586206897
-  :language "typescript"
-  :left {:file "src/views/hub.ts", :start-line 81, :end-line 86}
-  :right {:file "src/views/settings.ts", :start-line 34, :end-line 39}
-  :left-nodes 96
-  :right-nodes 94}
- {:score 0.827586206897
-  :language "typescript"
-  :left {:file "src/views/hub.ts", :start-line 88, :end-line 93}
-  :right {:file "src/views/settings.ts", :start-line 34, :end-line 39}
-  :left-nodes 98
-  :right-nodes 94}
 ]}

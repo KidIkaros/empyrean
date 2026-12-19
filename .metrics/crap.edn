@@ -1,17 +1,17 @@
 {:entries [
   {:name "runDoctorChecks", :namespace "system", :complexity 130, :coverage 5.2083, :crap 14524.535}
-  {:name "createAppActions", :namespace "app-actions", :complexity 265, :coverage 52.0, :crap 8031.3232}
+  {:name "createAppActions", :namespace "app-actions", :complexity 265, :coverage 51.7045, :crap 8175.6423}
   {:name "cmdStart", :namespace "cli", :complexity 70, :coverage 0.6211, :crap 4879.2642}
   {:name "renderDownloadView", :namespace "views.download", :complexity 108, :coverage 34.8485, :crap 3333.6762}
   {:name "cmdDownload", :namespace "cli", :complexity 54, :coverage 0.7463, :crap 2905.1997}
   {:name "renderConvertView", :namespace "views.convert", :complexity 122, :coverage 45.7143, :crap 2503.091}
   {:name "testRadianceApi", :namespace "system", :complexity 48, :coverage 0.4902, :crap 2318.2832}
+  {:name "renderNetworkView", :namespace "views.network", :complexity 112, :coverage 53.012, :crap 1413.3584}
   {:name "renderHubView", :namespace "views.hub", :complexity 106, :coverage 52.2727, :crap 1327.553}
+  {:name "renderNode", :namespace "genui.renderer", :complexity 94, :coverage 48.9583, :crap 1268.9817}
   {:name "cmdAutotune", :namespace "cli", :complexity 35, :coverage 1.4925, :crap 1205.9652}
   {:name "runCli", :namespace "index", :complexity 34, :coverage 0.0, :crap 1190.0}
-  {:name "renderNode", :namespace "genui.renderer", :complexity 94, :coverage 50.5155, :crap 1164.6888}
   {:name "cmdService", :namespace "cli", :complexity 33, :coverage 1.1494, :crap 1084.8791}
-  {:name "renderNetworkView", :namespace "views.network", :complexity 105, :coverage 55.6962, :crap 1063.7415}
   {:name "runDownloadAndAutoConvert", :namespace "hf", :complexity 31, :coverage 0.3731, :crap 981.2836}
   {:name "cmdStatus", :namespace "cli", :complexity 30, :coverage 1.5873, :crap 887.8196}
   {:name "cmdFleet", :namespace "cli", :complexity 30, :coverage 1.7241, :crap 884.2473}
@@ -21,28 +21,36 @@
   {:name "cmdTunnel", :namespace "cli", :complexity 28, :coverage 1.3699, :crap 780.2193}
   {:name "cmdHttps", :namespace "cli", :complexity 25, :coverage 2.9412, :crap 596.4586}
   {:name "runRadAutotune", :namespace "system", :complexity 24, :coverage 1.1111, :crap 581.0127}
-  {:name "pollTelemetry", :namespace "system", :complexity 72, :coverage 53.9683, :crap 577.6337}
   {:name "sendChatMessage", :namespace "views.chat", :complexity 23, :coverage 0.9709, :crap 536.7409}
+  {:name "pollTelemetry", :namespace "system", :complexity 72, :coverage 55.5556, :crap 527.1097}
   {:name "renderLogsBenchView", :namespace "views.logs", :complexity 84, :coverage 60.3175, :crap 524.9158}
+  {:name "runWizard", :namespace "init.wizard", :complexity 21, :coverage 0.0, :crap 462.0}
   {:name "mapHubRows", :namespace "hf", :complexity 19, :coverage 0.0, :crap 380.0}
+  {:name "chapterPreflight", :namespace "init.wizard", :complexity 19, :coverage 0.0, :crap 380.0}
   {:name "renderModelsView", :namespace "views.models", :complexity 158, :coverage 79.8995, :crap 360.7378}
   {:name "cmdWatch", :namespace "cli", :complexity 19, :coverage 2.5641, :crap 352.9367}
   {:name "matchRecipeForHfRepo", :namespace "hf", :complexity 47, :coverage 48.3871, :crap 350.718}
+  {:name "probeGpu", :namespace "init.probe", :complexity 18, :coverage 2.6316, :crap 317.0881}
   {:name "launchVallumPairing", :namespace "views.network", :complexity 17, :coverage 1.5625, :crap 292.6637}
-  {:name "radcorePayloadToTelemetry", :namespace "system", :complexity 17, :coverage 1.7241, :crap 291.3083}
   {:name "cmdProxy", :namespace "cli", :complexity 17, :coverage 3.3333, :crap 278.0529}
   {:name "cmdFit", :namespace "cli", :complexity 39, :coverage 46.6667, :crap 269.7409}
   {:name "readGgufHeaderMeta", :namespace "system", :complexity 26, :coverage 31.5789, :crap 242.5294}
   {:name "renderWatchSnapshot", :namespace "cli", :complexity 15, :coverage 0.0, :crap 240.0}
+  {:name "radcorePayloadToTelemetry", :namespace "system", :complexity 17, :coverage 9.0909, :crap 234.13}
+  {:name "chapterModels", :namespace "init.wizard", :complexity 14, :coverage 0.0, :crap 210.0}
   {:name "filterMatchingRecipes", :namespace "system", :complexity 26, :coverage 36.0, :crap 203.2093}
   {:name "renderAppFrame", :namespace "views.frame", :complexity 120, :coverage 82.3009, :crap 199.8392}
   {:name "cmdModels", :namespace "cli", :complexity 14, :coverage 2.0408, :crap 198.2433}
+  {:name "dispatchCliSubcommand", :namespace "cli", :complexity 38, :coverage 52.0, :crap 197.6948}
   {:name "cmdSearch", :namespace "cli", :complexity 14, :coverage 2.8571, :crap 193.6757}
+  {:name "chapterEngine", :namespace "init.wizard", :complexity 13, :coverage 0.0, :crap 182.0}
   {:name "startConversion", :namespace "views.convert", :complexity 13, :coverage 1.5152, :crap 174.4337}
   {:name "runRadConvertPlanCheck", :namespace "system", :complexity 13, :coverage 2.7027, :crap 168.6643}
   {:name "reloadFleetApi", :namespace "system", :complexity 13, :coverage 3.4483, :crap 165.1131}
   {:name "loadBenchScorecard", :namespace "system", :complexity 17, :coverage 21.0526, :crap 159.2038}
-  {:name "dispatchCliSubcommand", :namespace "cli", :complexity 34, :coverage 52.381, :crap 158.8242}
+  {:name "chapterConvert", :namespace "init.wizard", :complexity 12, :coverage 0.0, :crap 156.0}
+  {:name "chapterHarnesses", :namespace "init.wizard", :complexity 12, :coverage 0.0, :crap 156.0}
+  {:name "chapterIdentity", :namespace "init.wizard", :complexity 12, :coverage 0.0, :crap 156.0}
   {:name "runRadConvert", :namespace "system", :complexity 12, :coverage 1.7857, :crap 148.4227}
   {:name "startRadcoreWatch", :namespace "radcore", :complexity 12, :coverage 2.0408, :crap 147.3624}
   {:name "cmdUrl", :namespace "cli", :complexity 12, :coverage 3.3333, :crap 142.0748}
@@ -54,12 +62,16 @@
   {:name "discoverPresets", :namespace "system", :complexity 85, :coverage 86.7257, :crap 101.8995}
   {:name "buildUnifiedFitCatalog", :namespace "fit", :complexity 70, :coverage 82.716, :crap 95.3005}
   {:name "skipGgufValue", :namespace "system", :complexity 32, :coverage 60.7143, :crap 94.0874}
-  {:name "renderChatView", :namespace "views.chat", :complexity 34, :coverage 64.5161, :crap 85.6478}
+  {:name "renderChatView", :namespace "views.chat", :complexity 35, :coverage 63.6364, :crap 93.9029}
+  {:name "chapterTune", :namespace "init.wizard", :complexity 9, :coverage 0.0, :crap 90.0}
+  {:name "buildVallumBridgeCommand", :namespace "system", :complexity 12, :coverage 20.0, :crap 85.728}
   {:name "filterAndSortFitRows", :namespace "fit", :complexity 41, :coverage 70.5882, :crap 83.7693}
   {:name "discoverConvertSources", :namespace "system", :complexity 61, :coverage 82.7586, :crap 80.0712}
   {:name "fetchDynamicHfFeed", :namespace "hf", :complexity 9, :coverage 4.7619, :crap 78.9709}
   {:name "buildEndpointInfo", :namespace "system", :complexity 46, :coverage 75.5102, :crap 77.0793}
   {:name "scoreModelFit", :namespace "fit", :complexity 76, :coverage 98.3051, :crap 76.0281}
+  {:name "chapterFleet", :namespace "init.wizard", :complexity 8, :coverage 0.0, :crap 72.0}
+  {:name "postChatOnce", :namespace "init.wizard", :complexity 8, :coverage 0.0, :crap 72.0}
   {:name "submitQueryOrRepo", :namespace "views.download", :complexity 8, :coverage 3.2258, :crap 66.0041}
   {:name "cmdDoctor", :namespace "cli", :complexity 8, :coverage 3.3333, :crap 65.811}
   {:name "readGpuVramFromSysfs", :namespace "system", :complexity 10, :coverage 20.0, :crap 61.2}
@@ -68,6 +80,8 @@
   {:name "parseSimplePresetYaml", :namespace "system", :complexity 15, :coverage 42.8571, :crap 56.9826}
   {:name "classifyRepoFiles", :namespace "hf", :complexity 32, :coverage 71.1111, :crap 56.6884}
   {:name "findDownloadedRadFile", :namespace "hf", :complexity 7, :coverage 0.0, :crap 56.0}
+  {:name "chapterMesh", :namespace "init.wizard", :complexity 7, :coverage 0.0, :crap 56.0}
+  {:name "meshHostFlow", :namespace "init.wizard", :complexity 7, :coverage 0.0, :crap 56.0}
   {:name "getEffectiveQuantFlags", :namespace "views.convert", :complexity 9, :coverage 16.6667, :crap 55.8749}
   {:name "parseFleetStatus", :namespace "system", :complexity 24, :coverage 62.5, :crap 54.375}
   {:name "getVallumCopyCommand", :namespace "views.network", :complexity 13, :coverage 37.5, :crap 54.2598}
@@ -75,7 +89,6 @@
   {:name "manageFleetModel", :namespace "system", :complexity 14, :coverage 41.6667, :crap 52.905}
   {:name "loadDynamicFeed", :namespace "views.download", :complexity 7, :coverage 3.2258, :crap 51.4094}
   {:name "buildRadConvertCommandPreview", :namespace "fit", :complexity 25, :coverage 66.6667, :crap 48.1481}
-  {:name "buildVallumBridgeCommand", :namespace "system", :complexity 12, :coverage 37.5, :crap 47.1562}
   {:name "renderJsonRenderTuiSpec", :namespace "genui.renderer", :complexity 9, :coverage 25.0, :crap 43.1719}
   {:name "captureStartScript", :namespace "cli", :complexity 6, :coverage 0.0, :crap 42.0}
   {:name "parseRadianceStats", :namespace "system", :complexity 31, :coverage 78.5714, :crap 40.4559}
@@ -87,6 +100,9 @@
   {:name "diagnoseServerStartFailure", :namespace "system", :complexity 6, :coverage 7.1429, :crap 34.8236}
   {:name "parseFleetYamlModels", :namespace "system", :complexity 30, :coverage 88.0952, :crap 31.5185}
   {:name "humanizeModelTitle", :namespace "system", :complexity 28, :coverage 86.0465, :crap 30.1299}
+  {:name "chapterCeremony", :namespace "init.wizard", :complexity 5, :coverage 0.0, :crap 30.0}
+  {:name "meshJoinFlow", :namespace "init.wizard", :complexity 5, :coverage 0.0, :crap 30.0}
+  {:name "vallumLineValidate", :namespace "init.wizard", :complexity 5, :coverage 0.0, :crap 30.0}
   {:name "estimateTargetFormatFromRecipe", :namespace "fit", :complexity 18, :coverage 67.7419, :crap 28.8758}
   {:name "buildDownloadPlan", :namespace "hf", :complexity 28, :coverage 90.3226, :crap 28.7105}
   {:name "manageTailscaleHttps", :namespace "system", :complexity 5, :coverage 2.9412, :crap 27.8583}
@@ -106,29 +122,31 @@
   {:name "pickPresetInteractive", :namespace "cli", :complexity 4, :coverage 0.0, :crap 20.0}
   {:name "readPkgVersion", :namespace "cli", :complexity 4, :coverage 0.0, :crap 20.0}
   {:name "auditAgentAction", :namespace "index", :complexity 4, :coverage 0.0, :crap 20.0}
-  {:name "parseKeyInfo", :namespace "fleetkeys", :complexity 9, :coverage 50.0, :crap 19.125}
+  {:name "installMeshUnit", :namespace "init.wizard", :complexity 4, :coverage 0.0, :crap 20.0}
   {:name "searchHfModels", :namespace "hf", :complexity 4, :coverage 4.0, :crap 18.1558}
   {:name "inspectSelectedRepo", :namespace "views.download", :complexity 4, :coverage 4.7619, :crap 17.8214}
-  {:name "loadUserConfig", :namespace "config", :complexity 5, :coverage 20.0, :crap 17.8}
   {:name "generateSystemdUnit", :namespace "system", :complexity 5, :coverage 20.0, :crap 17.8}
   {:name "keySourceLabel", :namespace "views.settings", :complexity 5, :coverage 20.0, :crap 17.8}
   {:name "runRadcoreTelemetry", :namespace "radcore", :complexity 4, :coverage 5.2632, :crap 17.6043}
   {:name "startRadianceServer", :namespace "system", :complexity 11, :coverage 62.5, :crap 17.3809}
-  {:name "errorMessage", :namespace "fleetkeys", :complexity 6, :coverage 33.3333, :crap 16.6667}
   {:name "applyInspectionResult", :namespace "views.download", :complexity 6, :coverage 33.3333, :crap 16.6667}
+  {:name "probeToolchain", :namespace "init.probe", :complexity 4, :coverage 8.3333, :crap 16.3241}
+  {:name "walkModels", :namespace "init.probe", :complexity 16, :coverage 91.6667, :crap 16.1481}
   {:name "resolveElement", :namespace "genui.renderer", :complexity 7, :coverage 42.8571, :crap 16.1429}
   {:name "scanLocalRadFiles", :namespace "system", :complexity 16, :coverage 95.0, :crap 16.032}
   {:name "resolveDefaultRadDir", :namespace "config", :complexity 7, :coverage 44.4444, :crap 15.4019}
-  {:name "parseMemoryStatus", :namespace "system", :complexity 14, :coverage 80.9524, :crap 15.3545}
+  {:name "probeDiskGiB", :namespace "init.probe", :complexity 4, :coverage 11.1111, :crap 15.2373}
   {:name "parseTailscaleServeHttpsUrl", :namespace "system", :complexity 12, :coverage 73.3333, :crap 14.7307}
   {:name "verifyFleetHasModel", :namespace "system", :complexity 14, :coverage 85.7143, :crap 14.5714}
-  {:name "call", :namespace "fleetkeys", :complexity 14, :coverage 92.3077, :crap 14.0892}
+  {:name "parseMemoryStatus", :namespace "system", :complexity 14, :coverage 86.3636, :crap 14.497}
+  {:name "call", :namespace "fleetkeys", :complexity 14, :coverage 96.1538, :crap 14.0112}
   {:name "readEnvFileValue", :namespace "config", :complexity 13, :coverage 94.1176, :crap 13.0344}
   {:name "buildPresetPresentation", :namespace "system", :complexity 12, :coverage 82.3529, :crap 12.7914}
-  {:name "parseMinted", :namespace "fleetkeys", :complexity 5, :coverage 33.3333, :crap 12.4074}
+  {:name "loadUserConfig", :namespace "config", :complexity 5, :coverage 33.3333, :crap 12.4074}
   {:name "discoverRecipes", :namespace "system", :complexity 11, :coverage 78.5714, :crap 12.1906}
   {:name "runScriptCommand", :namespace "cli", :complexity 3, :coverage 0.0, :crap 12.0}
   {:name "renderGenUiSpec", :namespace "genui.renderer", :complexity 9, :coverage 66.6667, :crap 12.0}
+  {:name "findEngineBinary", :namespace "init.wizard", :complexity 3, :coverage 0.0, :crap 12.0}
   {:name "resolveRadianceApiKeyDetail", :namespace "config", :complexity 11, :coverage 81.8182, :crap 11.7273}
   {:name "canUseNativeFleetForPreset", :namespace "system", :complexity 11, :coverage 83.3333, :crap 11.5602}
   {:name "assessKvCapacity", :namespace "system", :complexity 11, :coverage 100.0, :crap 11.0}
@@ -139,9 +157,14 @@
   {:name "submitVallumPeerPin", :namespace "views.network", :complexity 3, :coverage 7.1429, :crap 10.2059}
   {:name "detectHardwareProfile", :namespace "fit", :complexity 10, :coverage 90.0, :crap 10.1}
   {:name "rotateKeyAction", :namespace "views.keyring", :complexity 3, :coverage 7.6923, :crap 10.0787}
+  {:name "flameDivider", :namespace "theme", :complexity 3, :coverage 8.3333, :crap 9.9323}
+  {:name "meshState", :namespace "init.mesh", :complexity 7, :coverage 62.5, :crap 9.584}
   {:name "fetchVallumTunnelStatus", :namespace "radcore", :complexity 3, :coverage 10.0, :crap 9.561}
   {:name "stopVallumTunnelDaemon", :namespace "radcore", :complexity 3, :coverage 10.0, :crap 9.561}
+  {:name "getDisplayHost", :namespace "system", :complexity 8, :coverage 71.4286, :crap 9.4927}
   {:name "buildConvertArgs", :namespace "system", :complexity 9, :coverage 83.3333, :crap 9.375}
+  {:name "scanForModels", :namespace "init.probe", :complexity 8, :coverage 72.7273, :crap 9.2983}
+  {:name "parseKeyInfo", :namespace "fleetkeys", :complexity 9, :coverage 92.3077, :crap 9.0369}
   {:name "matchShortcut", :namespace "keys", :complexity 9, :coverage 93.3333, :crap 9.024}
   {:name "humanizeFleetError", :namespace "system", :complexity 9, :coverage 100.0, :crap 9.0}
   {:name "matchFleetEntry", :namespace "views.models", :complexity 9, :coverage 100.0, :crap 9.0}
@@ -150,37 +173,47 @@
   {:name "renderSemanticButtonRow", :namespace "ui", :complexity 8, :coverage 77.7778, :crap 8.7023}
   {:name "stopRadianceServer", :namespace "system", :complexity 7, :coverage 71.4286, :crap 8.1429}
   {:name "findRadcoreBin", :namespace "radcore", :complexity 5, :coverage 50.0, :crap 8.125}
-  {:name "getDisplayHost", :namespace "system", :complexity 8, :coverage 87.5, :crap 8.125}
   {:name "revokeKeyAction", :namespace "views.keyring", :complexity 5, :coverage 50.0, :crap 8.125}
   {:name "renderSemanticButton", :namespace "ui", :complexity 8, :coverage 91.6667, :crap 8.037}
   {:name "footer", :namespace "keys.ActionRegistry", :complexity 8, :coverage 92.3077, :crap 8.0291}
   {:name "getActiveWorkspaceTab", :namespace "context", :complexity 8, :coverage 100.0, :crap 8.0}
   {:name "dispatch", :namespace "keys.ActionRegistry", :complexity 8, :coverage 100.0, :crap 8.0}
   {:name "parseBenchDecodeRangeMid", :namespace "fit", :complexity 7, :coverage 77.7778, :crap 7.5377}
+  {:name "parseVallumLine", :namespace "init.mesh", :complexity 7, :coverage 80.0, :crap 7.392}
   {:name "toneStyle", :namespace "genui.renderer", :complexity 6, :coverage 66.6667, :crap 7.3333}
   {:name "assessKvDrift", :namespace "system", :complexity 7, :coverage 100.0, :crap 7.0}
   {:name "isPidAlive", :namespace "system", :complexity 6, :coverage 71.4286, :crap 6.8396}
-  {:name "listKeys", :namespace "fleetkeys", :complexity 5, :coverage 60.0, :crap 6.6}
   {:name "statusPillStyle", :namespace "genui.renderer", :complexity 5, :coverage 60.0, :crap 6.6}
   {:name "buildOmhConfigSnippets", :namespace "system", :complexity 5, :coverage 60.0, :crap 6.6}
   {:name "syncSelectedConvertSource", :namespace "views.convert", :complexity 5, :coverage 60.0, :crap 6.6}
+  {:name "loadState", :namespace "init.state", :complexity 6, :coverage 75.0, :crap 6.5625}
   {:name "estimateParamsFromName", :namespace "fit", :complexity 6, :coverage 77.7778, :crap 6.3951}
+  {:name "mergeOpencodeConfig", :namespace "init.harnesses", :complexity 6, :coverage 80.0, :crap 6.288}
+  {:name "mergeHermesConfig", :namespace "init.harnesses", :complexity 6, :coverage 85.7143, :crap 6.105}
   {:name "colorize", :namespace "cli", :complexity 2, :coverage 0.0, :crap 6.0}
+  {:name "errorMessage", :namespace "fleetkeys", :complexity 6, :coverage 100.0, :crap 6.0}
   {:name "buildHfDownloadArgs", :namespace "hf", :complexity 6, :coverage 100.0, :crap 6.0}
   {:name "queryHfHubApi", :namespace "hf", :complexity 2, :coverage 0.0, :crap 6.0}
+  {:name "meshBinary", :namespace "init.wizard", :complexity 2, :coverage 0.0, :crap 6.0}
+  {:name "runLive", :namespace "init.wizard", :complexity 2, :coverage 0.0, :crap 6.0}
+  {:name "runMeshStandalone", :namespace "init.wizard", :complexity 2, :coverage 0.0, :crap 6.0}
   {:name "match", :namespace "keys.ActionRegistry", :complexity 6, :coverage 100.0, :crap 6.0}
   {:name "detectVramLeakSignature", :namespace "system", :complexity 6, :coverage 100.0, :crap 6.0}
   {:name "parseRadInfoOutput", :namespace "system", :complexity 6, :coverage 100.0, :crap 6.0}
   {:name "shouldActivateListValue", :namespace "ui", :complexity 6, :coverage 100.0, :crap 6.0}
   {:name "filterLogLines", :namespace "views.logs", :complexity 6, :coverage 100.0, :crap 6.0}
+  {:name "probeHarnesses", :namespace "init.probe", :complexity 2, :coverage 2.381, :crap 5.721}
   {:name "resolveDefaultHfDir", :namespace "config", :complexity 3, :coverage 33.3333, :crap 5.6667}
   {:name "analyzeFleetConfigHealth", :namespace "system", :complexity 5, :coverage 83.3333, :crap 5.1157}
+  {:name "parseMinted", :namespace "fleetkeys", :complexity 5, :coverage 85.7143, :crap 5.0729}
   {:name "isRecipeAvailableNow", :namespace "system", :complexity 5, :coverage 85.7143, :crap 5.0729}
+  {:name "listKeys", :namespace "fleetkeys", :complexity 5, :coverage 100.0, :crap 5.0}
   {:name "humanizeRoleLabel", :namespace "system", :complexity 5, :coverage 100.0, :crap 5.0}
   {:name "fitGlyph", :namespace "views.hub", :complexity 5, :coverage 100.0, :crap 5.0}
   {:name "getFilteredPaletteActions", :namespace "views.palette", :complexity 5, :coverage 100.0, :crap 5.0}
-  {:name "revokeKey", :namespace "fleetkeys", :complexity 4, :coverage 66.6667, :crap 4.5926}
+  {:name "mergeAiderConfig", :namespace "init.harnesses", :complexity 4, :coverage 66.6667, :crap 4.5926}
   {:name "formatShortVallumPin", :namespace "system", :complexity 4, :coverage 66.6667, :crap 4.5926}
+  {:name "tryExec", :namespace "init.probe", :complexity 2, :coverage 14.2857, :crap 4.519}
   {:name "createAppContext", :namespace "context", :complexity 3, :coverage 50.0, :crap 4.125}
   {:name "readLogTail", :namespace "system", :complexity 3, :coverage 50.0, :crap 4.125}
   {:name "createInitialDownloadState", :namespace "views.download", :complexity 3, :coverage 50.0, :crap 4.125}
@@ -189,6 +222,7 @@
   {:name "getVisiblePresets", :namespace "views.models", :complexity 4, :coverage 83.3333, :crap 4.0741}
   {:name "pendingConfirm", :namespace "keys.ActionRegistry", :complexity 4, :coverage 85.7143, :crap 4.0466}
   {:name "describeStorageCopies", :namespace "views.models", :complexity 4, :coverage 85.7143, :crap 4.0466}
+  {:name "revokeKey", :namespace "fleetkeys", :complexity 4, :coverage 100.0, :crap 4.0}
   {:name "createRadTuiApp", :namespace "index", :complexity 4, :coverage 100.0, :crap 4.0}
   {:name "runAction", :namespace "keys.ActionRegistry", :complexity 4, :coverage 100.0, :crap 4.0}
   {:name "getLocalProbeHost", :namespace "system", :complexity 4, :coverage 100.0, :crap 4.0}
@@ -201,6 +235,8 @@
   {:name "telemetryModeTimings", :namespace "config", :complexity 3, :coverage 100.0, :crap 3.0}
   {:name "computeDualFit", :namespace "fit", :complexity 3, :coverage 100.0, :crap 3.0}
   {:name "createGenUiStreamState", :namespace "genui.renderer", :complexity 3, :coverage 100.0, :crap 3.0}
+  {:name "isValidEndpoint", :namespace "init.mesh", :complexity 3, :coverage 100.0, :crap 3.0}
+  {:name "sizeHintFromName", :namespace "init.probe", :complexity 3, :coverage 100.0, :crap 3.0}
   {:name "canRun", :namespace "keys.ActionRegistry", :complexity 3, :coverage 100.0, :crap 3.0}
   {:name "pendingActionId", :namespace "keys.ActionRegistry", :complexity 3, :coverage 100.0, :crap 3.0}
   {:name "pendingArmedAt", :namespace "keys.ActionRegistry", :complexity 3, :coverage 100.0, :crap 3.0}
@@ -216,24 +252,44 @@
   {:name "run", :namespace "views.keyring", :complexity 2, :coverage 50.0, :crap 2.5}
   {:name "useKeyAsMine", :namespace "views.keyring", :complexity 2, :coverage 50.0, :crap 2.5}
   {:name "authHeaders", :namespace "fleetkeys", :complexity 2, :coverage 100.0, :crap 2.0}
+  {:name "aegis", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
+  {:name "banner", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
+  {:name "bold", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
+  {:name "chapterHead", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
+  {:name "crimson", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
+  {:name "ember", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
+  {:name "flame", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
+  {:name "gib", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
+  {:name "stone", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
+  {:name "verdant", :namespace "init.wizard", :complexity 1, :coverage 0.0, :crap 2.0}
   {:name "activate", :namespace "keys.ActionRegistry", :complexity 2, :coverage 100.0, :crap 2.0}
   {:name "registerAll", :namespace "keys.ActionRegistry", :complexity 2, :coverage 100.0, :crap 2.0}
   {:name "resolve", :namespace "keys.ActionRegistry", :complexity 2, :coverage 100.0, :crap 2.0}
   {:name "whichBin", :namespace "system", :complexity 2, :coverage 100.0, :crap 2.0}
-  {:name "cycleCategoryFilter", :namespace "views.hub", :complexity 1, :coverage 16.6667, :crap 1.5787}
+  {:name "endpointCard", :namespace "init.harnesses", :complexity 1, :coverage 14.2857, :crap 1.6297}
   {:name "cycleVallumMode", :namespace "views.network", :complexity 1, :coverage 16.6667, :crap 1.5787}
-  {:name "cycleAgentAccess", :namespace "views.settings", :complexity 1, :coverage 16.6667, :crap 1.5787}
   {:name "saveUserConfig", :namespace "config", :complexity 1, :coverage 25.0, :crap 1.4219}
+  {:name "cycleCategoryFilter", :namespace "views.hub", :complexity 1, :coverage 25.0, :crap 1.4219}
+  {:name "cycleAgentAccess", :namespace "views.settings", :complexity 1, :coverage 25.0, :crap 1.4219}
+  {:name "defaultStatePath", :namespace "init.state", :complexity 1, :coverage 33.3333, :crap 1.2963}
   {:name "formatGiB", :namespace "system", :complexity 1, :coverage 33.3333, :crap 1.2963}
+  {:name "pinprint", :namespace "theme", :complexity 1, :coverage 33.3333, :crap 1.2963}
   {:name "formatGuideText", :namespace "cli", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "formatHelpText", :namespace "cli", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "resolveRadianceApiKey", :namespace "config", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "mintKey", :namespace "fleetkeys", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "rotateKey", :namespace "fleetkeys", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "buildGenUiSystemPrompt", :namespace "genui.catalog", :complexity 1, :coverage 100.0, :crap 1.0}
+  {:name "renderConnectUnit", :namespace "init.mesh", :complexity 1, :coverage 100.0, :crap 1.0}
+  {:name "renderServeUnit", :namespace "init.mesh", :complexity 1, :coverage 100.0, :crap 1.0}
+  {:name "markComplete", :namespace "init.state", :complexity 1, :coverage 100.0, :crap 1.0}
+  {:name "remainingChapters", :namespace "init.state", :complexity 1, :coverage 100.0, :crap 1.0}
+  {:name "saveState", :namespace "init.state", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "cancelPending", :namespace "keys.ActionRegistry", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "isPortListening", :namespace "system", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "needsMediumReasoning", :namespace "system", :complexity 1, :coverage 100.0, :crap 1.0}
+  {:name "fg", :namespace "theme", :complexity 1, :coverage 100.0, :crap 1.0}
+  {:name "cycleInOrder", :namespace "ui", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "createInitialChatState", :namespace "views.chat", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "getLatestFrame", :namespace "views.frame", :complexity 1, :coverage 100.0, :crap 1.0}
   {:name "createInitialHubState", :namespace "views.hub", :complexity 1, :coverage 100.0, :crap 1.0}
