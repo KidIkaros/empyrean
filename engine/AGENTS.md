@@ -676,3 +676,18 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
 - empyrean-mesh.service repointed to the monorepo binary on both machines; wire
   parity holds (both sides Dec-19 build). radcore compat symlink in ~/.local/bin
   also repointed — it still referenced the scratch tree.
+
+## Mitigation package APPLIED (2026-12-20 — supersedes "unapplied" notes above)
+
+- memory-tuning-setup.sh + gpu-stability-setup.sh both ran clean: zswap zstd 20%
+  pool, 8G NVMe swapfile at priority 10 (the 1.9G partition swap was FULL — the box
+  had no reclamation machinery at all), swappiness 60, compaction/khugepaged-defrag
+  migration triggers off.
+- CAVEAT: memlock unlimited is login-time — the fleet keeps its degraded-capped
+  pinning until the operator's next login spawns a fresh session. No reboot needed,
+  just re-login (then `systemctl --user restart empyrean-fleet` to pick it up).
+- Expected effect, unverified by design (load cycles are crash exposure — daily
+  operation is the test): effective freeable memory during loads expands because
+  cold desktop pages can actually be reclaimed now; the margin coin-flip should
+  quiet. If load failures continue at the same rate, the diagnosis shifts back
+  toward the queue-wedge class — report what you see.
