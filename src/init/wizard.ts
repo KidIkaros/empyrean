@@ -51,6 +51,16 @@ interface ChapterResult {
 }
 
 /* run a child interactively — output streams straight through, so builds feel alive */
+/* The run context: state, repoRoot and yes are invariant across every chapter of one
+ * wizard run, so they travel as one object. This replaced positional `yes` flags on five
+ * chapter signatures — a flag arg is a function doing two things wearing a false name,
+ * and `chapterModels(state, true)` at a call site says nothing. */
+export interface WizardRun {
+  state: WizardState
+  repoRoot: string
+  yes: boolean
+}
+
 function runLive(cmd: string, args: string[], opts: { cwd?: string } = {}): Promise<number> {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { stdio: "inherit", cwd: opts.cwd })
@@ -69,7 +79,8 @@ function tryExec(cmd: string, args: string[], timeout = 8000): string | null {
 
 /* ---------- chapter: preflight ---------- */
 
-async function chapterPreflight(state: WizardState): Promise<ChapterResult> {
+async function chapterPreflight(ctx: WizardRun): Promise<ChapterResult> {
+  const { state } = ctx
   chapterHead("preflight", glyphs.pin + " preflight — reading the machine")
   const spin = spinner({ message: "scanning hardware, toolchain, and harnesses" })
   const gpu = probeGpu()
@@ -121,7 +132,8 @@ function findEngineBinary(repoRoot: string): string | null {
   return null
 }
 
-async function chapterEngine(state: WizardState, repoRoot: string, yes = false): Promise<ChapterResult> {
+async function chapterEngine(ctx: WizardRun): Promise<ChapterResult> {
+  const { state, repoRoot, yes } = ctx
   chapterHead("engine", glyphs.active + " engine — the inference server")
   const existing = findEngineBinary(repoRoot)
   if (existing) {
@@ -181,7 +193,8 @@ function gib(bytes: number): string {
   return (bytes / 1024 ** 3).toFixed(1)
 }
 
-async function chapterModels(state: WizardState, yes = false): Promise<ChapterResult & { chosen?: DiscoveredModel[] }> {
+async function chapterModels(ctx: WizardRun): Promise<ChapterResult & { chosen?: DiscoveredModel[] }> {
+  const { state, yes } = ctx
   chapterHead("models", glyphs.idle + " models — what do you already have")
   const spin = spinner({ message: "scanning drives for existing models" })
   const found = scanForModels([], undefined, 4)
@@ -240,7 +253,8 @@ async function chapterModels(state: WizardState, yes = false): Promise<ChapterRe
 
 /* ---------- chapter: convert ---------- */
 
-async function chapterConvert(chosen: DiscoveredModel[], repoRoot: string): Promise<ChapterResult> {
+async function chapterConvert(chosen: DiscoveredModel[], ctx: WizardRun): Promise<ChapterResult> {
+  const { repoRoot } = ctx
   chapterHead("convert", glyphs.connecting + " convert — packing weights into .rad")
   if (!chosen?.length) {
     console.log(stone("  nothing selected for conversion — skipping."))
@@ -285,7 +299,8 @@ async function chapterConvert(chosen: DiscoveredModel[], repoRoot: string): Prom
 
 /* ---------- chapter: tune ---------- */
 
-async function chapterTune(repoRoot: string, state: WizardState): Promise<ChapterResult & { tunedYaml?: string }> {
+async function chapterTune(ctx: WizardRun): Promise<ChapterResult & { tunedYaml?: string }> {
+  const { state, repoRoot } = ctx
   chapterHead("tune", glyphs.pin + " tune — fitting models to your hardware")
   const autotuneBin = join(repoRoot, "build", "bin", "rad-autotune")
   if (!existsSync(autotuneBin)) {
@@ -320,7 +335,8 @@ async function chapterTune(repoRoot: string, state: WizardState): Promise<Chapte
 
 /* ---------- chapter: fleet ---------- */
 
-async function chapterFleet(state: WizardState, tunedYaml: string | undefined): Promise<ChapterResult> {
+async function chapterFleet(ctx: WizardRun, tunedYaml: string | undefined): Promise<ChapterResult> {
+  const { state } = ctx
   chapterHead("fleet", glyphs.active + " fleet — the server configuration")
   const fleetDir = join(homedir(), ".config", "empyrean")
   mkdirSync(fleetDir, { recursive: true })
@@ -358,7 +374,8 @@ async function chapterFleet(state: WizardState, tunedYaml: string | undefined): 
 
 /* ---------- chapter: harnesses ---------- */
 
-async function chapterHarnesses(state: WizardState, yes = false): Promise<ChapterResult> {
+async function chapterHarnesses(ctx: WizardRun): Promise<ChapterResult> {
+  const { state, yes } = ctx
   chapterHead("harnesses", glyphs.pin + " harnesses — wiring your agents to the fleet")
   const harnesses = probeHarnesses().filter((h) => h.detected && h.configPath)
   if (!harnesses.length) {
@@ -402,7 +419,8 @@ function meshBinary(repoRoot: string): string {
 
 /* ---------- chapter: identity ---------- */
 
-async function chapterIdentity(repoRoot: string): Promise<ChapterResult> {
+async function chapterIdentity(ctx: WizardRun): Promise<ChapterResult> {
+  const { repoRoot } = ctx
   chapterHead("identity", aegis(glyphs.pin) + " identity — the mesh cryptographic self")
   const meshBin = meshBinary(repoRoot)
   const meshHome = join(homedir(), ".config", "empyrean", "mesh")
@@ -437,7 +455,8 @@ async function chapterIdentity(repoRoot: string): Promise<ChapterResult> {
  * because pairing unaided is a multi-kilobyte hex paste with no validation and no
  * forgiveness — exactly the kind of step a wizard is for. */
 
-async function chapterMesh(repoRoot: string, yes = false): Promise<ChapterResult> {
+async function chapterMesh(ctx: WizardRun): Promise<ChapterResult> {
+  const { repoRoot, yes } = ctx
   chapterHead("mesh", aegis(glyphs.connecting) + " mesh — a second machine reaches this fleet")
   const meshBin = meshBinary(repoRoot)
   const st = meshState()
@@ -465,65 +484,76 @@ async function chapterMesh(repoRoot: string, yes = false): Promise<ChapterResult
       { value: "join", label: "join — this machine borrows a fleet hosted elsewhere" },
     ],
   })
-  if (role === "standalone" || role === null) {
-    console.log(stone("  standalone it is — ") + ember("empyrean-tui mesh") + stone(" reopens this when a second machine arrives."))
-    return { ok: true, skipped: true }
-  }
+  if (role === "host") return meshHostFlow(meshBin, st)
+  if (role === "join") return meshJoinFlow(meshBin)
+  console.log(stone("  standalone it is — ") + ember("empyrean-tui mesh") + stone(" reopens this when a second machine arrives."))
+  return { ok: true, skipped: true }
+}
 
-  if (role === "host") {
-    /* host flow: authorize peers, write the serve unit, hand over an invite file.
-     * the public line is kilobytes of hex — nobody types it; the invite file is the
-     * transport, the pinprint is the human-verifiable receipt. */
-    const invitePath = join(st.meshHome, "invite.txt")
-    writeFileSync(invitePath, st.publicLine + "\n", { mode: 0o600 })
-    console.log()
-    console.log(`  ${aegis(glyphs.pin)} your invite line lives at ${bold(invitePath)}`)
-    console.log(stone("  copy that file to each machine that should join — scp, usb, however."))
-    console.log(stone("  it is a PUBLIC key line: sharing it is safe; it only lets peers prove they are talking to you."))
-    console.log()
-    let authorized = 0
-    for (;;) {
-      const paste = await text({
-        message: authorized ? "paste another peer's vallum1 line (empty to finish)" : "paste a peer's vallum1 line (empty if the peer is not ready yet)",
-        validate: (v) => {
-          if (!v.trim()) return null
-          const parsed = parseVallumLine(v)
-          if (!parsed) return "empty"
-          return parsed.valid ? null : (parsed.problem ?? "not a valid vallum1 line")
-        },
-      })
-      if (paste === null || !paste.trim()) break
-      const rc = await runLive(meshBin, ["tunnel", "allow", paste.trim()])
-      if (rc === 0) {
-        authorized++
-        console.log(`  ${verdant(glyphs.pass)} peer authorized`)
-      } else {
-        console.log(`  ${crimson(glyphs.error)} tunnel allow failed — the peer line may be malformed`)
-      }
-    }
-    if (!authorized) {
-      console.log(stone("  no peers authorized yet — the unit installs now; authorize later with:"))
-      console.log(stone("  empyrean-mesh tunnel allow <peer-line>"))
-    }
-    const unitDir = join(homedir(), ".config", "systemd", "user")
-    mkdirSync(unitDir, { recursive: true })
-    writeFileSync(join(unitDir, "empyrean-mesh.service"), renderServeUnit(meshBin, "0.0.0.0:9443", "127.0.0.1:8099"))
-    const spin = spinner({ message: "enabling empyrean-mesh.service" })
-    const enable = tryExec("systemctl", ["--user", "enable", "--now", "empyrean-mesh.service"], 10000)
-    const active = tryExec("systemctl", ["--user", "is-active", "empyrean-mesh.service"], 5000)
-    if (active?.trim() === "active") {
-      spin.stop("mesh service live")
-      console.log(`  ${verdant(glyphs.pass)} serving the fleet on 0.0.0.0:9443 — peers reach it by presence discovery`)
+/* unit installation was two near-identical copies in the host and join paths — the kind
+ * of duplication that drifts: one copy would get a fix the other missed. one function,
+ * and the flows pass only what differs. */
+async function installMeshUnit(unitContent: string, onLive: () => void): Promise<void> {
+  const unitDir = join(homedir(), ".config", "systemd", "user")
+  mkdirSync(unitDir, { recursive: true })
+  writeFileSync(join(unitDir, "empyrean-mesh.service"), unitContent)
+  const spin = spinner({ message: "enabling empyrean-mesh.service" })
+  const enable = tryExec("systemctl", ["--user", "enable", "--now", "empyrean-mesh.service"], 10000)
+  const active = tryExec("systemctl", ["--user", "is-active", "empyrean-mesh.service"], 5000)
+  if (active?.trim() === "active") {
+    spin.stop("mesh service live")
+    onLive()
+  } else {
+    spin.stop("service did not come up")
+    console.log(stone(`  systemctl said: ${(enable ?? "unknown").split("\n")[0]} — check: journalctl --user -u empyrean-mesh`))
+  }
+}
+
+const vallumLineValidate = (v: string): string | null => {
+  if (!v.trim()) return null
+  const parsed = parseVallumLine(v)
+  if (!parsed) return "empty"
+  return parsed.valid ? null : (parsed.problem ?? "not a valid vallum1 line")
+}
+
+async function meshHostFlow(meshBin: string, st: ReturnType<typeof meshState>): Promise<ChapterResult> {
+  /* the public line is kilobytes of hex — nobody types it; the invite file is the
+   * transport, the pinprint is the human-verifiable receipt. */
+  const invitePath = join(st.meshHome, "invite.txt")
+  writeFileSync(invitePath, st.publicLine + "\n", { mode: 0o600 })
+  console.log()
+  console.log(`  ${aegis(glyphs.pin)} your invite line lives at ${bold(invitePath)}`)
+  console.log(stone("  copy that file to each machine that should join — scp, usb, however."))
+  console.log(stone("  it is a PUBLIC key line: sharing it is safe; it only lets peers prove they are talking to you."))
+  console.log()
+  let authorized = 0
+  for (;;) {
+    const paste = await text({
+      message: authorized ? "paste another peer's vallum1 line (empty to finish)" : "paste a peer's vallum1 line (empty if the peer is not ready yet)",
+      validate: vallumLineValidate,
+    })
+    if (paste === null || !paste.trim()) break
+    const rc = await runLive(meshBin, ["tunnel", "allow", paste.trim()])
+    if (rc === 0) {
+      authorized++
+      console.log(`  ${verdant(glyphs.pass)} peer authorized`)
     } else {
-      spin.stop("service did not come up")
-      console.log(stone(`  systemctl said: ${(enable ?? "unknown").split("\n")[0]} — check: journalctl --user -u empyrean-mesh`))
+      console.log(`  ${crimson(glyphs.error)} tunnel allow failed — the peer line may be malformed`)
     }
-    return { ok: true }
   }
+  if (!authorized) {
+    console.log(stone("  no peers authorized yet — the unit installs now; authorize later with:"))
+    console.log(stone("  empyrean-mesh tunnel allow <peer-line>"))
+  }
+  await installMeshUnit(renderServeUnit(meshBin, "0.0.0.0:9443", "127.0.0.1:8099"), () => {
+    console.log(`  ${verdant(glyphs.pass)} serving the fleet on 0.0.0.0:9443 — peers reach it by presence discovery`)
+  })
+  return { ok: true }
+}
 
-  /* join flow: this machine borrows a fleet hosted elsewhere. the endpoint is only a
-   * seed — presence beacons take over discovery once the tunnel exists (VRL1), so a
-   * dhcp lease change on the host does not break the pairing. */
+async function meshJoinFlow(meshBin: string): Promise<ChapterResult> {
+  /* the endpoint is only a seed — presence beacons take over discovery once the tunnel
+   * exists (VRL1), so a dhcp lease change on the host does not break the pairing. */
   const endpoint = await text({
     message: "host endpoint (ip:port — usually port 9443)",
     validate: (v) => (isValidEndpoint(v) ? null : "shape: 192.168.x.x:9443"),
@@ -531,11 +561,7 @@ async function chapterMesh(repoRoot: string, yes = false): Promise<ChapterResult
   if (endpoint === null) return { ok: true, skipped: true }
   const hostLine = await text({
     message: "paste the host's vallum1 line (from its invite.txt)",
-    validate: (v) => {
-      const parsed = parseVallumLine(v)
-      if (!parsed) return "paste the line"
-      return parsed.valid ? null : (parsed.problem ?? "not a valid vallum1 line")
-    },
+    validate: vallumLineValidate,
   })
   if (hostLine === null) return { ok: true, skipped: true }
   const allowRc = await runLive(meshBin, ["tunnel", "allow", hostLine.trim()])
@@ -543,23 +569,13 @@ async function chapterMesh(repoRoot: string, yes = false): Promise<ChapterResult
     return { ok: false, note: "tunnel allow rejected the host line" }
   }
   console.log(`  ${verdant(glyphs.pass)} host authorized`)
-  const unitDir = join(homedir(), ".config", "systemd", "user")
-  mkdirSync(unitDir, { recursive: true })
-  writeFileSync(join(unitDir, "empyrean-mesh.service"), renderConnectUnit(meshBin, endpoint.trim(), hostLine.trim(), "127.0.0.1:8098"))
-  const spin = spinner({ message: "enabling empyrean-mesh.service" })
-  tryExec("systemctl", ["--user", "enable", "--now", "empyrean-mesh.service"], 10000)
-  const active = tryExec("systemctl", ["--user", "is-active", "empyrean-mesh.service"], 5000)
-  if (active?.trim() === "active") {
-    spin.stop("mesh service live")
+  await installMeshUnit(renderConnectUnit(meshBin, endpoint.trim(), hostLine.trim(), "127.0.0.1:8098"), () => {
     console.log()
     console.log(stone("  the tunnel listens on 127.0.0.1:8098 — the fleet of the host, in your loopback."))
     console.log(stone("  presence keys provision themselves through the first connection; within seconds"))
     console.log(stone("  endpoint discovery takes over and the seed ip stops mattering."))
     console.log(`  ${aegis(glyphs.pin)} verify with: empyrean-mesh tunnel pin-fingerprints`)
-  } else {
-    spin.stop("service did not come up")
-    console.log(stone("  check: journalctl --user -u empyrean-mesh -n 20"))
-  }
+  })
   return { ok: true }
 }
 
@@ -568,19 +584,47 @@ async function chapterMesh(repoRoot: string, yes = false): Promise<ChapterResult
  * so the standalone path skips state entirely and just runs the flow. */
 export async function runMeshStandalone(repoRoot: string): Promise<number> {
   banner()
-  const result = await chapterMesh(repoRoot, false)
+  const result = await chapterMesh({ state: { version: 1, completed: {}, facts: {} }, repoRoot, yes: false })
   console.log()
   return result.ok ? 0 : 1
 }
 
 /* ---------- chapter: ceremony ---------- */
 
-async function chapterCeremony(state: WizardState): Promise<ChapterResult> {
+/* one small boundary owned here instead of two curl subprocesses: the wizard speaks HTTP
+ * to its own fleet, and node has fetch. json bodies are json bodies — not serialized text
+ * threaded through argv. failures answer undefined: the ceremony degrades to guidance. */
+async function postChatOnce(endpoint: string, model: string, timeoutMs: number): Promise<string | undefined> {
+  try {
+    const res = await fetch(`${endpoint}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: "In one short sentence, announce that you are alive and running locally." }],
+        max_tokens: 60,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) return undefined
+    const body = await res.json() as { choices?: { message?: { content?: string } }[] }
+    return body.choices?.[0]?.message?.content?.trim() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function chapterCeremony(ctx: WizardRun): Promise<ChapterResult> {
+  const { state } = ctx
   chapterHead("ceremony", glyphs.active + " first inference")
   const endpoint = "http://127.0.0.1:8098"
   const spin = spinner({ message: "checking whether the fleet answers" })
-  const health = tryExec("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", `${endpoint}/health`, "--max-time", "5"], 8000)
-  if (health !== "200") {
+  let fleetUp = false
+  try {
+    const res = await fetch(`${endpoint}/health`, { signal: AbortSignal.timeout(5000) })
+    fleetUp = res.ok
+  } catch { /* unreachable reads exactly like unhealthy here — either way, not answering */ }
+  if (!fleetUp) {
     spin.stop("fleet not answering yet")
     console.log()
     console.log(stone("  start it when ready — ") + ember("empyrean-tui start") + stone(" — then the moment this was all for:"))
@@ -591,28 +635,15 @@ async function chapterCeremony(state: WizardState): Promise<ChapterResult> {
   }
   spin.stop("fleet is live")
   const ask = spinner({ message: "first inference — your gpu is thinking" })
-  const reply = tryExec("curl", [
-    "-s", `${endpoint}/v1/chat/completions`,
-    "-H", "Content-Type: application/json",
-    "-d", JSON.stringify({
-      model: state.facts.fleetModel ?? "default",
-      messages: [{ role: "user", content: "In one short sentence, announce that you are alive and running locally." }],
-      max_tokens: 60,
-    }),
-    "--max-time", "60",
-  ], 66000)
+  const words = await postChatOnce(endpoint, state.facts.fleetModel ?? "default", 60000)
   ask.stop("answered")
-  let words = ""
-  try {
-    words = JSON.parse(reply ?? "").choices?.[0]?.message?.content?.trim() ?? ""
-  } catch { /* fall through */ }
   console.log()
   flame("first words")
   console.log()
   if (words) {
     console.log(`  ${ember(words)}`)
   } else {
-    console.log(stone("  (the fleet answered but the reply did not parse — ask it yourself:)"))
+    console.log(stone("  (no reply this time — the fleet may still be warming. ask it yourself:)"))
   }
   console.log()
   flame()
@@ -635,34 +666,35 @@ export async function runWizard(opts: { resume?: boolean; yes?: boolean; repoRoo
     return 0
   }
   const persist = () => saveState(state, opts.statePath)
+  const ctx: WizardRun = { state, repoRoot: opts.repoRoot, yes: opts.yes ?? false }
   let chosen: DiscoveredModel[] = []
   let tunedYaml: string | undefined
 
   const run = async (id: ChapterId): Promise<boolean> => {
     let result: ChapterResult
     switch (id) {
-      case "preflight": result = await chapterPreflight(state); break
-      case "engine": result = await chapterEngine(state, opts.repoRoot, opts.yes); break
+      case "preflight": result = await chapterPreflight(ctx); break
+      case "engine": result = await chapterEngine(ctx); break
       case "models": {
-        const r = await chapterModels(state, opts.yes)
+        const r = await chapterModels(ctx)
         result = r; chosen = r.chosen ?? []
         break
       }
-      case "convert": result = await chapterConvert(chosen, opts.repoRoot); break
+      case "convert": result = await chapterConvert(chosen, ctx); break
       case "tune": {
-        const r = await chapterTune(opts.repoRoot, state)
+        const r = await chapterTune(ctx)
         result = r; tunedYaml = r.tunedYaml
         break
       }
-      case "fleet": result = await chapterFleet(state, tunedYaml); break
-      case "harnesses": result = await chapterHarnesses(state, opts.yes); break
-      case "identity": result = await chapterIdentity(opts.repoRoot); break
-      case "mesh": result = await chapterMesh(opts.repoRoot, opts.yes); break
-      case "ceremony": result = await chapterCeremony(state); break
+      case "fleet": result = await chapterFleet(ctx, tunedYaml); break
+      case "harnesses": result = await chapterHarnesses(ctx); break
+      case "identity": result = await chapterIdentity(ctx); break
+      case "mesh": result = await chapterMesh(ctx); break
+      case "ceremony": result = await chapterCeremony(ctx); break
       default: result = { ok: true }
     }
     if (result.ok) {
-      Object.assign(state, markComplete(state, id))
+      markComplete(state, id)
       persist()
       return true
     }
@@ -672,7 +704,7 @@ export async function runWizard(opts: { resume?: boolean; yes?: boolean; repoRoo
       console.log(stone("  fix the cause and re-run: empyrean-tui init --resume"))
       return false
     }
-    Object.assign(state, markComplete(state, id))
+    markComplete(state, id)
     persist()
     return true
   }

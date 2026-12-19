@@ -64,11 +64,13 @@ export function saveState(state: WizardState, path = defaultStatePath()): void {
   writeFileSync(path, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 })
 }
 
+/* mutation, in place, like every facts write in the chapters — the wizard once had both
+ * idioms fighting: this returned an immutable copy AND the caller Object.assigned it back
+ * onto the original. the returned reference exists so `state = markComplete(state, ...)`
+ * reads naturally at call sites that chain. */
 export function markComplete(state: WizardState, chapter: ChapterId): WizardState {
-  return {
-    ...state,
-    completed: { ...state.completed, [chapter]: new Date().toISOString() },
-  }
+  state.completed[chapter] = new Date().toISOString()
+  return state
 }
 
 /* the chapters a --resume run still owes the user, in canonical order */

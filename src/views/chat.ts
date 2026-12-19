@@ -264,7 +264,7 @@ export function renderChatView(
       const flameRows = transcriptRect.rows - 4
       if (flameRows >= emptyFlame.length + 2) {
         emptyFlame.forEach((line, i) => {
-          text(frame, flameX, flameY + i, line, { fg: tokens.ember } as never)
+          text(frame, flameX, flameY + i, line, { fg: tokens.ember })
         })
         text(
           frame,

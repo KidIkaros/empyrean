@@ -283,7 +283,7 @@ export function renderNetworkView(
             `Mesh Sessions: ${tel.tunnelSessionsTotal ?? 0} total · ${tel.tunnelSessionsActive ?? 0} active · last attested ◆${pinprint(tel.tunnelLastAttestedPin)}`,
             w,
           ),
-          sessionFresh ? pulseStyle : ({ fg: tokens.aegis } as never),
+          sessionFresh ? pulseStyle : ({ fg: tokens.aegis }),
         )
       }
       text(
