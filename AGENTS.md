@@ -495,3 +495,25 @@ Operational lessons:
   is correct behavior, not a bug.
 - Revocation is immediate per-request — deleting a pin kills its authority on the very
   next request, connections already open included.
+
+## API privacy posture (decided 2026-12-18, deployed — do not regress)
+
+Machine-local paths never cross the fleet API. /v1/models historically stuffed
+the .rad filesystem path into the OpenAI model-card `root` field — operator
+username and home layout in every reply. The field is gone; nothing consumed it
+(dashboard, TUI, hermes, OMH all audited). Any new surface must be checked for
+paths, usernames, LAN/tailscale topology, and machine names before it ships —
+the product trajectory is public release, and what the API leaks is what every
+operator's browser, tunnel peer, and LAN neighbor can read.
+
+/admin/fleet carries mesh_sessions (written by empyrean-mesh, read by the engine
+from ~/.config/empyrean/mesh/tunnel-sessions.json — XDG_CONFIG_HOME respected).
+The minimization is deliberate: counts and timing yes, the attested pin
+truncated to its 8-char pinprint, the protocol peer-hint NOT forwarded, no IPs.
+Fields appear only when there is something to say (the orphan-ledger semantic).
+
+Fleet restart operational truth (learned the hard way this deployment): the pid
+file can go stale with the real fleet still running — `stop` then reports stale
+and does nothing, and `start` refuses on VRAM. Verify with pgrep -fa bin/empyrean
+and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
+30-60s (prefix-cache persistence flushes on exit).
