@@ -199,6 +199,26 @@ models:
       display_name: Qwen 4 35B Uncensored MoE
       role: moe-uncensored
 
+  qwen4-35b-a3b-disciplined-i4r:
+    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-disciplined-i4r.rad
+    aliases: ["qwen4-disciplined"]
+    priority: 5
+    max-model-len: 65536
+    max-num-seqs: 1
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    weights-disk-tier: false
+    host-pool-mib: 10240
+    ngram-placement: disk
+    expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
+    expert-pin-top: 0.34
+    checkpoint-slots: 8
+    checkpoint-dtype: bf16
+    override-chat-template: ${RADIANCE_DEPLOY_DIR}/../chat-templates/qwen4.jinja
+    metadata:
+      display_name: Qwen 4 35B Disciplined MoE
+      role: moe
+
   inkling-2-mini-iq4r-v4:
     model: /home/mo/.local/share/empyrean/fast/inkling-2-mini-iq4r-v4.rad
     max-model-len: 16384

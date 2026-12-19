@@ -83,6 +83,17 @@ Inspected local GGUFs across external model drives (`<local-model-drive-1>` and 
 - `Qwen4-35B-A3B-abliterated-Mix-31G.gguf` (`qwen4exp`, `29G`): `ssm_out=Q8_0`, `output=Q6_K`.
 - `Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf` (`qwen4exp`, `23G`, `ssm_out=IQ4_XS`) & `Qwen4-35B-A3B-IQ2_XXS.gguf` (`qwen4exp`, `21G`, `ssm_out=Q4_K`): refused without re-quantising `ssm_out` because `blck=256 > dv=128` heads span half a 256-element block.
 
+### GSQ-RCO artifact class — decode wall found and fixed (2026-12-18)
+
+`Doomertapes/Qwen4-35B-A3B-Disciplined` (2-shard GSQ-RCO IQ3_XXS-Q8 GGUF) reached further than any audited sibling and exposed the real boundary: per-layer sensitivity mixing encodes the routed experts in `iq1_m`/`iq2_s`/`iq2_xs`/`iq3_s` alongside the supported `iq2_xxs`/`iq3_xxs`, and libquant had no dequantizers for the first four — conversion died at the first expert slice (`'blk.0.ffn_down_exps.weight[0]' is stored in a form that cannot be read as f32 (iq3_s)`). Fixed by porting the four decoders from llama.cpp into `libquant/lq_ggml_dequant.cpp` (bit-exact vs the python gguf oracle on real rows). Further truths of this artifact class, all enforced or discovered during the same conversion:
+
+- Multi-shard GGUFs have NO chaining anywhere in the reader stack — merge externally first. The merge must be *transforming* for qwen4exp: llama.cpp fuses `[qkv|gate]`, `[beta|alpha]` rows and the hc down/inject pairs (mainline `conversion/qwen4exp.py` documents the order), while the plugin reads the split names.
+- `per_layer_token_embd.weight` is exported padded to a 512-row multiple; the plugin's declared geometry is the prime-sum rounded to the divisor (128) — truncate the trailing padding rows in the merged file (they are never indexed: head offsets are unpadded cumulative primes).
+- Conversion recipes match LOGICAL tensor names, not physical: the pipeline explodes monolithic 3d expert tensors into per-expert `ffn_gate_up_exps.N`/`ffn_down_exps.N` and fuses qkv+gate into `ssm_inz`, alpha+beta into `ssm_ab`. Rules written against physical GGUF names silently match nothing, and an unmatched ggml-encoded linear fails declare — the catch-all `blk.*.weight` rule is load-bearing for a gguf source.
+- `--plan-only` validates all of this in minutes (declare included) before the hours-long encode.
+- The tokenizer pre-tokeniser name `qwen4` is not in the build's table: pass `--tokenizer tokenizer.json` (from `Qwen/Qwen4-35B-A3B`'s `tokenizer-compat/`).
+- The hc mixing matrices' scale group is geometry-bound, not recipe taste: the serve test refuses `fp8_e4m3*f32[1x80]` at declare ("does not read ... encoded ... (its host kernel cannot stand in)") because this family's lowrank is 256 and the up matrix needs exactly 4 scales a row — group 64, as the production iq4r recipe encodes. The ud recipe's group=80 is correct only for Flash-Next's lowrank 320. Copying recipes across model families means re-deriving every geometry literal. `--reuse` requantises just the changed rules in minutes — but write the output to fast storage: a reuse conversion is a full byte-copy of the container, and read+write on the same USB bridge halves the bridge.
+
 ---
 
 ## 6. Agentic Concurrency, Compaction & Checkpoint Tuning (`qwen3.8-27b-highctx.yaml`)
