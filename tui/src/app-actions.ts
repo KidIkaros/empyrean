@@ -9,7 +9,7 @@ import type { Frame } from "tui"
 import type { BindMode } from "./config.ts"
 import { PATHS, saveUserConfig } from "./config.ts"
 import { findRadcoreBin, runRadcorePreflight } from "./radcore.ts"
-import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, mergeEndpointRows, discoverPresets, getDisplayHost, manageFleetModel, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel,
+import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, mergeEndpointRows, discoverPresets, getDisplayHost, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel,
   mergeTelemetrySnapshot,
 } from "./system.ts"
 import { startSupervisedFleet } from "./fleet-control.ts"
@@ -154,7 +154,7 @@ export function createAppActions(
           ctx.models.busyMessage = ""
           void triggerTelemetryRefresh()
           if (v.found) {
-            notify(`${friendly} is live in the fleet — Enter warms it into VRAM.`)
+            notify(`${friendly} is live in the fleet — choose it in the Web Dashboard or: empyrean fleet choose ${v.entryId}`)
           } else if (!res.reloadOk && res.reloadDetail) {
             notify(`Added to fleet.yaml but NOT serving: fleet reload failed (${res.reloadDetail.split("\n")[0]})`)
           } else {
@@ -166,29 +166,25 @@ export function createAppActions(
     )
   }
 
-  const unloadResidentFleetModel = () => {
-    if (!ctx.telemetry.fleet) {
-      notify("Unload is only used in Fleet mode (use [x] to stop a single-model server).")
-      return
-    }
-    const resident = ctx.telemetry.fleet.models.find((m) => {
-      const s = m.state.toLowerCase()
-      return s === "resident" || s === "open"
-    })
-    if (!resident) {
-      notify("All Fleet models are already unloaded (0 GB standby).")
-      return
-    }
-    ctx.models.busyMessage = `Unloading ${resident.id} to standby...`
-    notify(`Unloading ${resident.id}...`)
-    void manageFleetModel(ctx.userConfig, ctx.telemetry, resident.id, "unload").then((res) => {
-      ctx.models.busyMessage = ""
-      void triggerTelemetryRefresh()
-      notify(res.ok ? `Unloaded ${resident.id} cleanly` : `Unload failed: ${res.message}`)
-    })
+  /* The one-plane law: model control (choose/unload/park/pin) lives in the web dashboard,
+   * mirrored by the stateless CLI one-shots. The TUI is the workshop — it observes fleet
+   * state and teaches the law, but never moves a model itself. Activation of a cold fleet
+   * model therefore copies the exact one-shot verb to the clipboard: the terminal-native
+   * deep-link. In headless harnesses there is no frame and the guidance still lands. */
+  const teachFleetControl = (fleetId: string, friendly: string) => {
+    const cmd = `empyrean fleet choose ${fleetId}`
+    deps.getFrame()?.copy(cmd)
+    notify(
+      deps.getFrame()
+        ? `Copied: ${cmd} — paste in a shell, or choose ${friendly} in the Web Dashboard`
+        : `${cmd} — or choose ${friendly} in the Web Dashboard`,
+    )
   }
 
-  const launchTargetModel = (targetId: string, friendly: string, autoWarmFleetId?: string) => {
+  /* The scratch dev-server launch path — workshop-only, for trying an artifact the fleet
+   * has never adopted. Fleet-native presets never reach it: their activation teaches the
+   * one-plane law instead of launching anything. */
+  const launchTargetModel = (targetId: string, friendly: string) => {
     const preset = effectivePresets().find((p) => p.id === targetId)
     const rawTarget =
       preset?.sourceType === "rad" &&
@@ -197,47 +193,18 @@ export function createAppActions(
         ? preset.radPath
         : targetId
     const displayHost = getDisplayHost(ctx.userConfig.bindMode, ctx.telemetry)
-    const effectiveTarget = autoWarmFleetId ? "fleet" : rawTarget
     const cleanProgress = (line: string) => line.replace(/\b0\.0\.0\.0\b/g, displayHost)
-    ctx.models.busyMessage = autoWarmFleetId
-      ? `Starting Empyrean & warming ${friendly} on ${displayHost}:${ctx.userConfig.port}...`
-      : `Starting ${friendly} on ${displayHost}:${ctx.userConfig.port} (~35–95s)...`
+    ctx.models.busyMessage = `Starting ${friendly} on ${displayHost}:${ctx.userConfig.port} (~35–95s)...`
     notify(`Starting ${friendly}...`)
-    const startServer = autoWarmFleetId
-      ? startSupervisedFleet
-      : (onOutput: (line: string) => void, onDone: (code: number) => void) =>
-          startRadianceServer(effectiveTarget, ctx.userConfig, ctx.telemetry, onOutput, onDone)
-    startServer(
+    startRadianceServer(
+      rawTarget,
+      ctx.userConfig,
+      ctx.telemetry,
       (line) => {
         ctx.models.busyMessage = cleanProgress(line)
         hooks?.redraw?.()
       },
       (code) => {
-        if (code === 0 && autoWarmFleetId) {
-          ctx.models.busyMessage = `Warming ${friendly} into VRAM...`
-          hooks?.redraw?.()
-          const warmTel = {
-            ...ctx.telemetry,
-            serverRunning: true,
-            serverHost: resolveBindHost(ctx.userConfig.bindMode, ctx.telemetry),
-            serverPort: ctx.userConfig.port,
-          }
-          void manageFleetModel(ctx.userConfig, warmTel, autoWarmFleetId, "choose").then((res) => {
-            ctx.models.busyMessage = res.ok ? "" : `Warm failed: ${res.message}`
-            if (res.ok) {
-              if (ctx.models.returnToNetworkAfterStart) {
-                ctx.models.returnToNetworkAfterStart = false
-                ctx.screen = "network"
-              } else {
-                notify(`${friendly} is live on http://${displayHost}:${ctx.userConfig.port}/v1!`)
-              }
-            } else {
-              notify(`Could not warm ${friendly}: ${res.message}`)
-            }
-            void triggerTelemetryRefresh()
-          })
-          return
-        }
         if (code !== 0) {
           /* the exit code alone is a dead end — surface the engine's own fatal line */
           notify(`Could not start: ${diagnoseServerStartFailure()}`)
@@ -254,55 +221,6 @@ export function createAppActions(
         void triggerTelemetryRefresh()
       },
     )
-  }
-
-  const reloadFleetAndWarm = (preset: { id: string; radPath?: string; friendlyName?: string }) => {
-    const friendly = preset.friendlyName || preset.id
-    ctx.models.busyMessage = `Reloading fleet.yaml into the server...`
-    notify(`Reloading the fleet so ${friendly} can serve...`)
-    hooks?.redraw?.()
-    void (async () => {
-      const { execFile } = await import("node:child_process")
-      const { promisify } = await import("node:util")
-      const execFileAsync = promisify(execFile)
-      let reloadOk = false
-      let detail = ""
-      try {
-        const r = await execFileAsync("bash", [PATHS.serveScript, "reload"], { timeout: 15000 })
-        reloadOk = true
-        detail = [r.stdout, r.stderr].filter(Boolean).join("\n").trim()
-      } catch (err) {
-        const e = err as { stdout?: string; stderr?: string; message?: string }
-        detail = [e.stdout, e.stderr, e.message].filter(Boolean).join("\n").trim()
-      }
-      if (!reloadOk) {
-        ctx.models.busyMessage = ""
-        notify(`Fleet reload failed: ${detail.split("\n")[0] || "unknown"} — restart with 'rx9060xt-serve.sh start fleet'`)
-        hooks?.redraw?.()
-        return
-      }
-      if (!preset.radPath) {
-        ctx.models.busyMessage = ""
-        notify(`Fleet reloaded.`)
-        void triggerTelemetryRefresh()
-        hooks?.redraw?.()
-        return
-      }
-      const v = await verifyFleetHasModel(ctx.userConfig, ctx.telemetry, PATHS.fleetYaml, preset.radPath)
-      ctx.models.busyMessage = ""
-      void triggerTelemetryRefresh()
-      if (v.found) {
-        ctx.models.busyMessage = `Warming ${friendly} into VRAM...`
-        hooks?.redraw?.()
-        const res = await manageFleetModel(ctx.userConfig, ctx.telemetry, v.entryId, "choose")
-        ctx.models.busyMessage = ""
-        void triggerTelemetryRefresh()
-        notify(res.ok ? `${friendly} is live!` : `Could not warm ${friendly}: ${res.message}`)
-      } else {
-        notify(`Reloaded, but ${friendly} is still not served — restart with 'rx9060xt-serve.sh start fleet'`)
-      }
-      hooks?.redraw?.()
-    })()
   }
 
   const startModelById = (targetId: string) => {
@@ -355,27 +273,79 @@ export function createAppActions(
           notify(`${friendly} is still loading into VRAM...`)
           return
         }
-        ctx.models.busyMessage = `Choosing ${friendly} — cold load ~1 min...`
-        notify(`Choosing ${friendly} — yours alone once resident, nothing evicts it`)
-        void manageFleetModel(ctx.userConfig, ctx.telemetry, fm.id, "choose").then((res) => {
-          ctx.models.busyMessage = res.ok ? "" : `Choose failed: ${res.message}`
-          void triggerTelemetryRefresh()
-          notify(res.ok ? `${friendly} is live — pinned as your choice` : `Could not choose ${friendly}: ${res.message}`)
-        })
+        /* cold/standby/parked: the one-plane law — activation teaches, never chooses. */
+        teachFleetControl(fm.id, friendly)
         return
       }
       if (preset?.radPath) {
         /* A model already configured in fleet.yaml must not be re-tuned — its tuned values
-         * are the config. The correct move is pushing the yaml into the running server and
-         * verifying the outcome; re-tuning is only for containers the fleet has never seen. */
+         * are the config. Re-tuning is only for containers the fleet has never seen. When
+         * the yaml names it but the server does not serve it, adoption is config-ops:
+         * the CLI reload one-shot, never a TUI warm. */
         if (preset.inFleet) {
-          reloadFleetAndWarm(preset)
+          const cmd = "empyrean fleet reload"
+          deps.getFrame()?.copy(cmd)
+          notify(
+            deps.getFrame()
+              ? `fleet.yaml names ${friendly} but the server does not serve it — copied: ${cmd}`
+              : `fleet.yaml names ${friendly} but the server does not serve it — run: ${cmd}`,
+          )
           return
         }
         autotuneModelById(targetId)
         return
       }
-      notify("Select any .rad model to wake or auto-tune.")
+      notify("Select any .rad model to inspect or auto-tune.")
+      return
+    }
+
+    /* Fleet-native rows never touch the scratch-server machinery: when the fleet is down
+     * or invisible, activation teaches the recovery sequence instead of launching/warming.
+     * Process supervision is host territory — the systemd unit is the fleet's one authority. */
+    if (canNativeAutoSwitch) {
+      if (!ctx.telemetry.serverRunning) {
+        const chooseCmd = `empyrean fleet choose ${preset?.fleetId}`
+        deps.getFrame()?.copy(chooseCmd)
+        ctx.models.busyMessage = `Starting the fleet (systemd, cold)...`
+        notify(`Starting the fleet — it comes up cold: nothing loads until you choose`)
+        startSupervisedFleet(
+          (line) => {
+            ctx.models.busyMessage = line
+            hooks?.redraw?.()
+          },
+          (code) => {
+            ctx.models.busyMessage = ""
+            if (code === 0) {
+              if (ctx.models.returnToNetworkAfterStart) {
+                /* the onboarding flow borrowed the activation to bring the fleet up —
+                 * hand the operator back to the access surface they were configuring */
+                ctx.models.returnToNetworkAfterStart = false
+                ctx.screen = "network"
+              }
+              notify(
+                deps.getFrame()
+                  ? `Fleet is up — nothing loaded yet. Copied: ${chooseCmd} · or choose ${friendly} in the Web Dashboard`
+                  : `Fleet is up — nothing loaded yet. Choose ${friendly} in the dashboard or: ${chooseCmd}`,
+              )
+            } else {
+              notify(`Could not start the fleet — journalctl --user -u empyrean-fleet.service has the why`)
+            }
+            void triggerTelemetryRefresh()
+          },
+        )
+        return
+      }
+      /* A server is running but the fleet is invisible. What activation may say depends on
+       * what is KNOWN, never on what is guessed — the fleet-killer invariant applies to words
+       * as much as to actions: an unidentified server is never presumed scratch. */
+      const identified = Boolean(ctx.telemetry.serverTarget || ctx.telemetry.loadedModelId)
+      if (identified) {
+        notify(`A scratch server occupies the port — stop it with [x], then: empyrean start · and choose ${friendly} in the dashboard.`)
+      } else if (ctx.telemetry.authRequired) {
+        notify("The fleet may be running but the API key is missing or unauthorized — fix it in Settings; fleet state stays invisible until then.")
+      } else {
+        notify("A server process is alive but unidentified and its API does not answer — investigate the Logs tab before touching anything; the TUI never guesses.")
+      }
       return
     }
 
@@ -417,12 +387,12 @@ export function createAppActions(
           hooks?.redraw?.()
         },
         () => {
-          launchTargetModel(targetId, friendly, canNativeAutoSwitch ? preset?.fleetId : undefined)
+          launchTargetModel(targetId, friendly)
         },
       )
       return
     }
-    launchTargetModel(targetId, friendly, canNativeAutoSwitch ? preset?.fleetId : undefined)
+    launchTargetModel(targetId, friendly)
   }
 
   const rebindRunningServer = (targetMode: BindMode) => {
@@ -506,7 +476,7 @@ export function createAppActions(
       const keylessHint = choice !== "localhost" && !ctx.userConfig.apiKey
         ? " — no API password set: anyone on the network can use it ([k] in Share adds one)"
         : ""
-      notify(`${label} saved — press Enter on a model to start serving!${keylessHint}`)
+      notify(`${label} saved — Enter on a model brings the fleet up; choosing lives in the dashboard${keylessHint}`)
       return
     }
     const desiredHost = resolveBindHost(choice, ctx.telemetry)
@@ -786,9 +756,7 @@ export function createAppActions(
     setHubMode,
     startDownloadAndRefresh,
     autotuneModelById,
-    unloadResidentFleetModel,
     launchTargetModel,
-    reloadFleetAndWarm,
     startModelById,
     rebindRunningServer,
     stopActiveServer,

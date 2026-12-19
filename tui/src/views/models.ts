@@ -93,7 +93,6 @@ export interface AdvancedDialogActions {
   onCycleKv: () => void
   onAutotune: () => void
   onRescan: () => void
-  onUnload: () => void
   onStop: () => void
   /** forward a key into the app's action registry — the dialog traps keys while open,
    * so without this the cheat-sheet keys it documents would be dead inside it */
@@ -336,13 +335,17 @@ export function renderModelsView(
           ? "Press [r] to rescan local PC & SSD drives for .rad containers."
           : !fleetEntry
             ? preset.inFleet
-              ? `In fleet.yaml but this server does not serve it — Enter = Reload fleet & warm.`
-              : `Found on disk (${preset.driveLabel || "local"}) — Enter = Auto-Tune & Load into VRAM.`
+              ? `In fleet.yaml but not served — Enter copies: empyrean fleet reload`
+              : `Found on disk (${preset.driveLabel || "local"}) — Enter = Auto-Tune & register in the fleet.`
             : isFleetResident
-              ? `● LIVE now · Enter = Open Chat · [u] = Unload VRAM to standby · [x] = Stop server`
+              ? `● LIVE now · Enter = Open Chat · [x] = Stop server`
               : isFleetLoading
                 ? `◐ Loading into VRAM (${fleetEntry.loadPhase || "preparing"})...`
-                : `○ Standby · Enter = Load & Hot-Swap · [t] = Auto-Tune`
+                : `○ cold · Enter copies: empyrean fleet choose ${fleetEntry.id} · or the Web Dashboard`
+        : preset?.inFleet
+          ? tel.serverRunning
+            ? `⚠ a server runs but the fleet API is not visible — Enter names the conflict`
+            : `○ the fleet is down — Enter = start it cold (systemd) · choosing happens in the dashboard`
         : isThisRunning
           ? `● LIVE now · Enter = Open Chat · [x] = Stop server (press twice)`
           : tel.serverRunning
@@ -359,11 +362,15 @@ export function renderModelsView(
     : tel.fleet
       ? !fleetEntry
         ? preset.inFleet
-          ? "Reload Fleet & Load"
-          : "Auto-Tune & Load"
+          ? "Copy Fleet Reload Command"
+          : "Auto-Tune into the Fleet"
         : isFleetResident
           ? "Open Chat"
-          : "Load & Hot-Swap"
+          : "Copy Choose Command"
+      : preset?.inFleet
+        ? tel.serverRunning
+          ? "Explain the Conflict"
+          : "Start the Fleet (cold)"
       : isThisRunning
         ? "Open Chat"
         : tel.serverRunning
@@ -423,6 +430,9 @@ export function renderModelsView(
                  * the control-plane identity of this model is always visible beside it —
                  * the same string hermes configs and `empyrean fleet choose` name */
                 { key: preset.inFleet ? "Fleet ID" : "Container", value: preset.modelId },
+                ...(fleetEntry && !isFleetResident
+                  ? [{ key: "Serve Control", value: `empyrean fleet choose ${fleetEntry.id} · or the Web Dashboard` }]
+                  : []),
                 { key: "GPU Fit", value: preset.vramNote },
                 ...(describeStorageCopies(preset)
                   ? [{ key: "Storage Copies", value: describeStorageCopies(preset)! }]
@@ -466,7 +476,7 @@ export function renderModelsView(
       "action-banner": {
         type: "AlertBanner",
         props: {
-          title: kvStarved ? "KV Cache Starved" : isThisRunning ? "Live Now" : tel.fleet ? "Instant Switch" : "How to Start",
+          title: kvStarved ? "KV Cache Starved" : isThisRunning ? "Live Now" : tel.fleet ? "Fleet State" : "How to Start",
           message: actionHint,
           severity: kvStarved ? "error" : kvTight ? "warning" : st.busyMessage ? "warning" : isThisRunning ? "success" : "info",
         },
@@ -603,7 +613,6 @@ export function renderModelsView(
             actionLine(2, "models-kv", "k kv cache", `: ${cfg.kvOverride || "Preset default"}`)
             actionLine(3, "models-autotune", "t autotune", ": run native rad-autotune & register for switching")
             actionLine(4, "models-rescan", "r rescan", ": scan PC & SSDs for new .rad containers")
-            actionLine(5, "models-unload", "u unload", ": unload active model to 0 GB standby")
             actionLine(6, "models-stop", "x stop", ": press twice to cleanly shut down server", true)
             if (r.rows > 8) {
               text(frame, r.x + 1, r.y + 8, truncate(`API Host Now: ${buildEndpointInfo(cfg, tel).openAiBaseUrl}`, r.columns - 2), frame.theme.muted)

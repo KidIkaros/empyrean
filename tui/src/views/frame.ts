@@ -58,7 +58,6 @@ export function renderAppFrame(frame: Frame, ctx: RadTuiAppContext, actions: Act
     setHubMode,
     startDownloadAndRefresh,
     autotuneModelById,
-    unloadResidentFleetModel,
     startModelById,
     stopActiveServer,
     persistConfig,
@@ -157,7 +156,6 @@ export function renderAppFrame(frame: Frame, ctx: RadTuiAppContext, actions: Act
                 void triggerTelemetryRefresh()
                 notify(`Rescanned PC & SSDs (${ctx.models.presets.length} entries)`)
               },
-              onUnload: unloadResidentFleetModel,
               onStop: () => stopActiveServer(false),
               onDialogKey: (key) => {
                 const r = registry.dispatch(key as never, currentScope(), ctx)

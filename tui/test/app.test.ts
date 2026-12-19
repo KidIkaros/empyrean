@@ -329,7 +329,7 @@ test("6-Tab Workspace navigation, Ctrl+K palette, Vallum PQC, Settings, and ? he
   const step2Screen = app.screen().join("\n")
   assert.ok(step2Screen.includes("Step 2 of 2: Pick a Model"), `Expected Step 2 title in:\n${step2Screen}`)
   assert.ok(
-    step2Screen.includes("Tailscale") && step2Screen.includes("(http://100.64.0.10:8098/v1)"),
+    step2Screen.includes("Tailscale") && step2Screen.includes("100.64.0.10"),
     `Expected tailnet target in:\n${step2Screen}`,
   )
 
@@ -1411,31 +1411,36 @@ test("activating a model never stops an unidentified server (the fleet-killer re
   app.settle()
 
   const text = app.screen().join("\n")
+  /* the one-plane law made this invariant structural: a fleet-native row has no destructive
+   * path at all — activation only teaches. The pin is the strongest form: the control-plane
+   * log stays EMPTY, no stop and no start, whatever the auth state. */
   assert.ok(
-    text.includes("Refusing to stop an unidentified server"),
-    `auth-blind activation must refuse rather than stop the server, got:\n${text}`,
+    text.includes("API key is missing or unauthorized"),
+    `auth-blind activation must name the key problem, got:\n${text}`,
   )
   assert.equal(
-    readStubLog().includes("stop"),
-    false,
-    `no stop may reach the control plane for an unidentified server, stub log: ${readStubLog()}`,
+    readStubLog(),
+    "",
+    `nothing may reach the control plane for an unidentified server, stub log: ${readStubLog()}`,
   )
 
-  /* control case: an identified single-model server (empyrean-tui started it — serverTarget set)
-   * keeps the switch behavior; the guard must not blanket-disable switching. */
+  /* even when the running server is identified as a scratch server, a fleet-native row never
+   * auto-stops it: production recovery is the deliberate sequence, taught — not performed. */
   resetStubLog()
   ctx.telemetry.serverTarget = "someothermodel"
   ctx.models.selectedId = preset.id
   app.settle()
   app.press("s")
-  /* the switch is asynchronous: stop fires first, the start after it completes */
-  for (let i = 0; i < 40 && !readStubLog().includes("stop"); i++) {
-    await new Promise((r) => setTimeout(r, 100))
-    app.settle()
-  }
+  app.settle()
+  const identified = app.screen().join("\n")
   assert.ok(
-    readStubLog().includes("stop"),
-    `an identified server must remain switchable, stub log: ${readStubLog()}`,
+    identified.includes("scratch server occupies the port"),
+    `an identified scratch server must be named truthfully, got:\n${identified}`,
+  )
+  assert.equal(
+    readStubLog(),
+    "",
+    `fleet-native rows never auto-stop even an identified scratch server, stub log: ${readStubLog()}`,
   )
 })
 
@@ -1508,6 +1513,9 @@ test("fleet-native activation with no server starts the systemd fleet, never the
 })
 
 test("blind-stop guard: unidentified server with dead API (no auth involved) also refuses", () => {
+  /* the guard's remaining teeth live in the scratch-row path: rows the fleet has never
+   * adopted still travel the dev-server switch logic, where an unidentified server means
+   * refuse, never stop. Fleet-native rows are covered by the structural pin above. */
   resetStubLog()
   const { ctx, app } = appWithTelemetry((c) => {
     c.telemetry.serverRunning = true
@@ -1517,7 +1525,12 @@ test("blind-stop guard: unidentified server with dead API (no auth involved) als
     c.telemetry.loadedModelId = ""
     c.telemetry.fleet = null
   })
-  selectAndStart(ctx, app)
+  const scratch = ctx.models.presets.find((p) => p.id === "lfm3-coder-iq8r")
+  assert.ok(scratch && !scratch.inFleet, "fixture must carry the non-fleet lfm3-coder row")
+  ctx.models.selectedId = scratch!.id
+  app.settle()
+  app.press("s")
+  app.settle()
   const text = app.screen().join("\n")
   assert.ok(text.includes("Refusing to stop an unidentified server"), `expected refusal, got:\n${text}`)
   assert.ok(text.includes("API is not answering"), `the no-auth variant must explain itself differently, got:\n${text}`)
@@ -1525,6 +1538,9 @@ test("blind-stop guard: unidentified server with dead API (no auth involved) als
 })
 
 test("blind-stop guard: server identified only by its API answer (loadedModelId) remains switchable", async () => {
+  /* scratch rows — artifacts the fleet has never adopted — keep the dev-server switch:
+   * stopping an identified scratch server to try another artifact is workshop scratching,
+   * not fleet control. The row choice is the pin: lfm3-coder is never in the fleet fixture. */
   resetStubLog()
   const { ctx, app } = appWithTelemetry((c) => {
     c.telemetry.serverRunning = true
@@ -1534,14 +1550,18 @@ test("blind-stop guard: server identified only by its API answer (loadedModelId)
     c.telemetry.loadedModelId = "some-resident-model"
     c.telemetry.fleet = null
   })
-  selectAndStart(ctx, app)
+  const scratch = ctx.models.presets.find((p) => p.id === "lfm3-coder-iq8r")
+  assert.ok(scratch && !scratch.inFleet, "fixture must carry the non-fleet lfm3-coder row")
+  ctx.models.selectedId = scratch!.id
+  app.settle()
+  app.press("s")
   for (let i = 0; i < 30 && !readStubLog().includes("stop"); i++) {
     await new Promise((r) => setTimeout(r, 100))
     app.settle()
   }
   assert.ok(
     readStubLog().includes("stop"),
-    `a server identified through its working API must remain switchable, stub: ${readStubLog()}`,
+    `a server identified through its working API must remain switchable for scratch rows, stub: ${readStubLog()}`,
   )
 })
 
@@ -1556,12 +1576,18 @@ test("blind-stop guard: fleet-visible telemetry never enters the single-model sw
       models: [{ id: "qwen3.8-27b-iq3r-s-v4", state: "cold", aliases: ["qwen38"], inFlight: 0 } as never],
     } as never
   })
-  /* the model IS in the fleet and cold — activation must issue a fleet load, never a server stop */
+  /* the model IS in the fleet and cold — the one-plane law: activation teaches the choose
+   * verb and copies it, but nothing reaches the control plane from the TUI at all */
   selectAndStart(ctx, app)
+  const taught = app.screen().join("\n")
+  assert.ok(
+    taught.includes("empyrean fleet choose qwen3.8-27b-iq3r-s-v4"),
+    `cold fleet-row activation must teach the exact one-shot verb, got:\n${taught}`,
+  )
   assert.equal(
-    readStubLog().includes("stop"),
-    false,
-    `fleet-mode activation must never stop the server, stub: ${readStubLog()}`,
+    readStubLog(),
+    "",
+    `fleet-mode activation must never touch the control plane, stub: ${readStubLog()}`,
   )
 })
 
@@ -1621,8 +1647,8 @@ test("typeahead never hijacks registry letters: s on a list containing an s-row 
   )
   const text = app.screen().join("\n")
   assert.ok(
-    text.includes("Refusing to stop an unidentified server"),
-    `the s action must reach startModelById — the refusal proves it fired, got:\n${text}`,
+    text.includes("API key is missing or unauthorized"),
+    `the s action must reach startModelById — the key-blind teaching proves it fired, got:\n${text}`,
   )
 })
 

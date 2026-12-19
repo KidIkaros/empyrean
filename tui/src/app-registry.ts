@@ -33,7 +33,6 @@ export function createAppRegistry(
     setHubMode,
     startDownloadAndRefresh,
     autotuneModelById,
-    unloadResidentFleetModel,
     startModelById,
     stopActiveServer,
     persistConfig,
@@ -84,9 +83,6 @@ export function createAppRegistry(
       cycleKv()
       notify(`KV cache mode: ${ctx.userConfig.kvOverride || "Preset default"}`)
     } },
-    { id: "models-unload", keys: ["u"], scope: "models", label: "unload", footerPriority: 15,
-      when: () => Boolean(ctx.telemetry.fleet),
-      run: () => unloadResidentFleetModel() },
     { id: "models-stop", keys: ["x"], scope: "models", label: "stop", footerPriority: 90,
       when: () => ctx.telemetry.serverRunning,
       danger: { confirm: "server stop: press x again to confirm (any other key cancels)" },
@@ -444,12 +440,9 @@ export function createAppRegistry(
     ...ctx.models.presets.slice(0, 6).map((p) => ({
       id: `start-${p.id}`,
       category: "Serve",
-      label: `Start ${p.friendlyName}${p.inFleet ? " (auto-switch)" : ""}`,
+      label: `Activate ${p.friendlyName}`,
       run: () => startModelById(p.id),
     })),
-    { id: "unload-vram", category: "Serve", label: "Unload Active Model to 0 GB Standby",
-      danger: "Unload the resident model to 0 GB standby? In-flight sessions drop.",
-      run: () => unloadResidentFleetModel() },
     { id: "stop-server", category: "Serve", label: "Stop Background Server (Free VRAM)",
       danger: "Stop the running server and free VRAM? In-flight sessions drop.",
       run: () => stopActiveServer(false) },

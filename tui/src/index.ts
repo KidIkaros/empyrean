@@ -36,7 +36,6 @@ import {
   discoverRecipes,
   getDisplayHost,
   loadBenchScorecard,
-  manageFleetModel,
   pollTelemetry,
   probePortlessUrl,
   radcorePayloadToTelemetry,

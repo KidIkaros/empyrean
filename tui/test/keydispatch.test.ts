@@ -167,7 +167,7 @@ test("palette serve entries are generated from the real library, not hardcoded n
   const screen = app.screen().join("\n")
   /* the environment's top-priority fleet model appears by its curated display name;
    * the old hardcoded "(Recommended)" editorializing is gone */
-  assert.ok(screen.includes("Start Qwen 3.8 27B"), `expected dynamic serve entry in:\n${screen}`)
+  assert.ok(screen.includes("Activate Qwen 3.8 27B"), `expected dynamic serve entry in:\n${screen}`)
   assert.ok(!screen.includes("(Recommended)"), "no hardcoded editorializing")
   app.press("escape")
   app.settle()
