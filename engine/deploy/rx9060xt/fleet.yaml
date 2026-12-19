@@ -207,7 +207,7 @@ models:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-disciplined-i4r.rad
     aliases: ["qwen4-disciplined"]
     priority: 10   # the crown 2026-12-19: eviction-rank king — stale background traffic cannot evict what the operator actually uses
-    max-model-len: 65536
+    max-model-len: 131072
     max-num-seqs: 1
     kv-cache-dtype: i8
     placement: expert_tiered
