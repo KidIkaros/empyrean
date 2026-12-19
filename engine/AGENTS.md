@@ -77,6 +77,28 @@
 - bootstrap's tombstone means the pre-keyring static fleet.env material can never
   be re-imported — do not resurrect it from backups; mint a replacement instead.
 
+## Host-pin margin — the flagship's loadability is a coin flip (measured 2026-12-19)
+
+disciplined's host pin sits at the edge of what the box can ever free:
+pin 10.6-11.1 GiB (host-pool 9216 MiB + prefix-cache tier + tables/embedding)
+vs "at most ~10.6-10.9 GiB could ever be made free above the host floor" —
+the estimate moves ±300 MiB with desktop load (zen, gnome-software are ~0.7 GiB
+each), so identical load attempts succeed or fail on noise. Consequences:
+
+- failed loads are not free: the eviction/pin attempt closes kept compute
+  queues (the gfx1200 MES exposure) — memory-tight operation multiplies the
+  crash-risk unit. Three failed loads in a row preceded the 2026-12-19 crash.
+- priority inversion protects a RESIDENT model but cannot help an EMPTY fleet:
+  demand loads whatever fits first, and a failed disciplined load leaves the
+  door open for smaller models to take the memory.
+- the pin is dominated by host-pool-mib — shrinking it buys margin at decode
+  cost (unmeasured — the ceiling-ceremony experiment). prefix-cache-mib is
+  part of the pin: 512 MiB is the measured size that fits the harness system
+  prefix (485.7 MiB content) AND the margin; 1024 broke loadability.
+- operator-side margin levers: closing heavy desktop apps before fleet use,
+  the zswap/memlock package in ~/memory-tuning-setup.sh, fewer concurrent
+  resident models.
+
 ## Serve script operational notes
 
 - `start` regenerates /tmp/rx9060xt-radiance-active.yaml from fleet.yaml — edits to fleet.yaml never reach a running server until `reload` or restart. `reload` re-renders AND validates (refuses to push a broken config).
