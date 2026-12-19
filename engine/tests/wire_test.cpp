@@ -509,10 +509,10 @@ TEST(the_model_entry_carries_the_capabilities_it_was_given) {
     CHECK(!m["capabilities"].value("image", true));
 }
 
-TEST(the_model_entry_names_the_file_behind_the_served_name) {
+TEST(the_model_entry_never_names_the_file_behind_the_served_name) {
     ModelCard c = card("q38-flashnext", 1700000000);
     c.root = "/models/qwen3.8-next-flash-fp8-iq4r-moe.rad";
-    CHECK_EQ(parsed(model_body(c)).value("root", std::string()), c.root);
+    CHECK(!parsed(model_body(c)).contains("root"));
 }
 
 TEST(the_model_list_reports_the_context_the_server_runs_with) {

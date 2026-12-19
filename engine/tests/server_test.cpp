@@ -3185,8 +3185,7 @@ TEST(an_adapter_in_use_drains_on_unload_and_frees_itself_when_its_last_request_e
 TEST(the_model_entry_carries_the_context_length_the_server_was_started_with) {
     /* Both routes a client sizes its window from: the list, and the entry it fetches by id. */
     Fixture f(true, 262144, "/models/m.rad");
-    CHECK_EQ(json::parse(f.get("/v1/models/test-model").body).value("root", std::string()),
-             std::string("/models/m.rad"));
+    CHECK(!json::parse(f.get("/v1/models/test-model").body).contains("root"));
     HttpResponse list = f.get("/v1/models");
     CHECK_EQ(list.status, 200);
     CHECK_EQ(json::parse(list.body)["data"][0].value("max_model_len", (int64_t)0), (int64_t)262144);
@@ -3197,10 +3196,9 @@ TEST(the_model_entry_carries_the_context_length_the_server_was_started_with) {
     CHECK(!json::parse(unknown.get("/v1/models").body)["data"][0].contains("max_model_len"));
 }
 
-/* `root` names where the model sits on the server's disk. Keyless it is the operator's own
- * information -- the rule /diagnostics follows -- and with a key it travels with the key: the
- * gate admitted the caller, so the card is theirs. */
-TEST(the_models_root_path_follows_the_key) {
+/* `root` names where the model sits on the server's disk. That is machine-local information
+ * and never crosses the fleet API, whoever asks: remote, loopback, operator, or service. */
+TEST(the_models_root_path_never_leaves_the_server) {
     Fixture f(true, 262144, "/models/m.rad");
     HttpRequest remote;
     remote.path = "/v1/models";
@@ -3208,8 +3206,6 @@ TEST(the_models_root_path_follows_the_key) {
     remote.raw_peer = remote.peer;
     remote.headers["Host"] = "box.example:8000";
     CHECK(!json::parse(f.srv->router().dispatch(remote).body)["data"][0].contains("root"));
-    /* The rebinding page: a loopback socket, an attacker's Origin and Host -- the pair the
-     * loopback predicate exists for, and no path to the disk path. */
     HttpRequest rebinding;
     rebinding.path = "/v1/models";
     rebinding.peer = "127.0.0.1:50122";
@@ -3222,12 +3218,7 @@ TEST(the_models_root_path_follows_the_key) {
     local.peer = "127.0.0.1:50122";
     local.raw_peer = local.peer;
     local.headers["Host"] = "localhost:8000";
-    CHECK_EQ(json::parse(f.srv->router().dispatch(local).body)["data"][0]
-                 .value("root", std::string()),
-             std::string("/models/m.rad"));
-    /* Keyed: the gate's verdict travels as the scope, so in-process dispatch carries what the
-     * bridge would have set. An operator keyholder reads the path wherever they dialled from;
-     * a service key does not — where the model sits on disk is operator information. */
+    CHECK(!json::parse(f.srv->router().dispatch(local).body)["data"][0].contains("root"));
     Fixture k(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
         o.model_path = "/models/m.rad";
         o.api_key = "k";
@@ -3235,9 +3226,7 @@ TEST(the_models_root_path_follows_the_key) {
     HttpRequest op = remote;
     op.authenticated = true;
     op.auth_scope = server::KeyScope::operator_;
-    CHECK_EQ(json::parse(k.srv->router().dispatch(op).body)["data"][0]
-                 .value("root", std::string()),
-             std::string("/models/m.rad"));
+    CHECK(!json::parse(k.srv->router().dispatch(op).body)["data"][0].contains("root"));
     HttpRequest svc = remote;
     svc.authenticated = true;
     svc.auth_scope = server::KeyScope::service;
