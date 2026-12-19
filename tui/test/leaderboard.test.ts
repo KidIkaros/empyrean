@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import {
   bestPerKey,
   buildSubmission,
+  isDegenerateCompletion,
   contentId,
   fetchBoard,
   keyOf,
@@ -127,4 +128,30 @@ test("fetchBoard degrades to empty offline and tolerates malformed entries", asy
   }) as never
   const reports = await fetchBoard(fakeFetch)
   assert.equal(reports.length, 1, "one valid entry survives broken siblings and non-json files")
+})
+
+/* the degeneration screen: pathology detection, not prose judgment */
+test("isDegenerateCompletion catches word-loop collapse", () => {
+  const looped = Array(40).fill("the").join(" ")
+  assert.equal(isDegenerateCompletion(looped), true)
+})
+
+test("isDegenerateCompletion catches character collapse", () => {
+  assert.equal(isDegenerateCompletion("a".repeat(200)), true)
+  assert.equal(isDegenerateCompletion("-".repeat(150)), true)
+})
+
+test("isDegenerateCompletion passes healthy prose — even repetitive-structure prose", () => {
+  const healthy = "Trees transport water through xylem vessels. Photosynthesis occurs in the leaves. Ring formation records each year of growth, and the cambium layer produces new cells as the seasons turn from spring into summer and back again."
+  assert.equal(isDegenerateCompletion(healthy), false)
+})
+
+test("isDegenerateCompletion passes short content — the screen only judges evidence it has", () => {
+  assert.equal(isDegenerateCompletion("the the the"), false)
+  assert.equal(isDegenerateCompletion(""), false)
+})
+
+test("isDegenerateCompletion passes lists and structured output with repeated keywords", () => {
+  const structured = Array.from({ length: 25 }, (_, i) => `step ${i}: check the configuration`).join("\n")
+  assert.equal(isDegenerateCompletion(structured), false)
 })

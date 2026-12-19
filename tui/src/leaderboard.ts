@@ -196,7 +196,7 @@ export function buildSubmission(input: {
       decode_tok_s: { median: Math.round(median * 10) / 10, samples: input.decode },
       ...(input.ttftMs?.length ? { ttft_ms: { median: input.ttftMs[0], samples: input.ttftMs } } : {}),
       ...(input.vramPeakGiB ? { vram_peak_gib: input.vramPeakGiB } : {}),
-      correctness: { gate: "pass" as const, detail: input.correctnessDetail ?? "fixed-prompt greedy gate matched" },
+      correctness: { gate: "pass" as const, detail: input.correctnessDetail ?? "UNSPECIFIED GATE — caller must state what actually ran" },
     },
     environment: {
       gpu_model: input.gpuModel,
@@ -251,6 +251,33 @@ export interface DecodeMeasurement {
    * it even when the request named an alias, which is the only honest key for the
    * board when the caller measured "default" */
   servedModel: string
+  /* the degeneration screen: a fast answer from a broken conversion is worthless
+   * and must never reach the board. true when any visible completion collapsed
+   * into repetition pathology; screenedRuns counts completions that had visible
+   * content to screen (reasoning models can absorb the whole budget invisibly). */
+  degenerate: boolean
+  screenedRuns: number
+}
+
+/* repetition pathology detector: conservative on purpose — it exists to catch
+ * conversions that decode garbage at speed, never to judge prose style. word
+ * dominance catches "the the the the"; char dominance catches "aaaa" / "----". */
+export function isDegenerateCompletion(content: string): boolean {
+  const words = content.trim().split(/\s+/).filter(Boolean)
+  if (words.length >= 20) {
+    const freq = new Map<string, number>()
+    for (const w of words) freq.set(w, (freq.get(w) ?? 0) + 1)
+    const top = Math.max(...freq.values())
+    if (top / words.length > 0.6) return true
+  }
+  const chars = content.replace(/\s/g, "")
+  if (chars.length >= 100) {
+    const cf = new Map<string, number>()
+    for (const c of chars) cf.set(c, (cf.get(c) ?? 0) + 1)
+    const top = Math.max(...cf.values())
+    if (top / chars.length > 0.7) return true
+  }
+  return false
 }
 
 export async function measureDecodeSeries(input: {
@@ -274,6 +301,7 @@ export async function measureDecodeSeries(input: {
   })
   const samples: number[] = []
   const ttftMs: number[] = []
+  const contents: string[] = []
   let servedModel = input.model
   for (let i = 0; i <= runs; i++) {
     try {
@@ -288,17 +316,27 @@ export async function measureDecodeSeries(input: {
        * reasoning models: their visible content can be empty while a full budget of
        * reasoning tokens was genuinely decoded. rejecting empty content misreads a
        * perfect measurement as a failure — proven live against production qwen38. */
-      if (tokens < maxTokens * 0.5) return samples.length >= 2 ? { samples, ttftMs, model: input.model, servedModel } : null
+      if (tokens < maxTokens * 0.5) return samples.length >= 2 ? finish(samples, ttftMs, input.model, servedModel, contents) : null
+      const visible = parsed.choices?.[0]?.message?.content ?? ""
+      if (i > 0 && visible.trim()) contents.push(visible)
       if (i > 0) {
         samples.push(Math.round((tokens / elapsed) * 10) / 10)
         /* ttft stays unmeasured: non-streaming calls cannot observe it, and a
          * back-calculated estimate is circular arithmetic, not measurement. */
       }
     } catch {
-      return samples.length >= 2 ? { samples, ttftMs, model: input.model, servedModel } : null
+      return samples.length >= 2 ? finish(samples, ttftMs, input.model, servedModel, contents) : null
     }
   }
-  return samples.length >= 2 ? { samples, ttftMs, model: input.model, servedModel } : null
+  return samples.length >= 2 ? finish(samples, ttftMs, input.model, servedModel, contents) : null
+}
+
+function finish(samples: number[], ttftMs: number[], model: string, servedModel: string, contents: string[]): DecodeMeasurement {
+  return {
+    samples, ttftMs, model, servedModel,
+    degenerate: contents.some(isDegenerateCompletion),
+    screenedRuns: contents.length,
+  }
 }
 
 /* ---- prompt dedupe: a key asked about stays asked about ---- */

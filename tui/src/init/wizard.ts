@@ -682,6 +682,13 @@ async function leaderboardMoment(ctx: WizardRun, fleetModel: string): Promise<vo
     return
   }
   spin.stop(`measured ${medianOf(measured.samples).toFixed(1)} tok/s median over ${measured.samples.length} runs`)
+  /* a degenerate model at speed is a broken conversion, not a record. say so in
+   * words and never offer the board — speed means nothing when output collapsed. */
+  if (measured.degenerate) {
+    console.log(crimson("  the output collapsed into repetition — this configuration decodes garbage at speed."))
+    console.log(stone("  that is a conversion or quantization problem, not a record. nothing reaches the board."))
+    return
+  }
   const arch = probeGfxArch()
   if (!arch) {
     console.log(stone("  gpu arch unknown (no rocminfo) — the board comparison cannot key this machine"))
@@ -733,6 +740,7 @@ async function leaderboardMoment(ctx: WizardRun, fleetModel: string): Promise<vo
     decode: measured.samples,
     handle,
     harnessLabel: "empyrean-tui wizard ceremony — fixed-prompt greedy series",
+    correctnessDetail: `degeneration screen clean over ${measured.screenedRuns} visible completion(s) — word/char dominance test, fixed-prompt greedy`,
   })
   if (privacyProblems.length) {
     console.log(crimson(`  privacy scan refused the submission: ${privacyProblems[0]} — report the bug, this should never happen`))
