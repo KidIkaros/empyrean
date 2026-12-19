@@ -1,0 +1,107 @@
+# disciplined-gguf-mtp.recipe -- Qwen4-35B-A3B-Disciplined GSQ-RCO, trunk + MTP draft head,
+# from the transform-merged GGUF. Two-stage conversion, both halves measured working
+# 2026-12-19 (serve-tested, acceptance 75-85% deterministic workloads, 2.19x decode):
+#
+#   stage 1, trunk:  gguf_transform_merge.py writes disciplined-trunk.gguf (shards merged,
+#       llama.cpp fusion layout split to physical gguf-mode names, blk.40 dropped), then
+#       rad-convert as below. stage 2, head:  gguf_mtp_merge.py writes disciplined-mtp.gguf
+#       (trunk verbatim + blk.40/nextn rewritten to the HF spellings the plugin's MTP
+#       declare probes: eh_proj column-split embedding-first, indexer q/k row fusion,
+#       expert explosion, lm_head duplicated, norm values PASSED THROUGH VERBATIM --
+#       the f32-passthrough rule, see engine/AGENTS.md), then:
+#
+#   rad-convert disciplined-mtp.gguf --recipe disciplined-gguf-mtp.recipe \
+#       --home <radiance_home> --set quantization_config.quant_method= \
+#       --set mtp_num_hidden_layers=1 --set text_config.mtp_num_hidden_layers=1 \
+#       --max-ctx 65536 --max-seqs 1 --kv-cache-dtype i8 \
+#       --reuse --in-place qwen4-35b-a3b-disciplined-i4r.rad --replace 'blk.*.qsa_qk.weight'
+#
+#   (the --replace re-encodes the trunk indexer projections from bf16 source to plain bf16,
+#   production-faithful; everything else copies forward byte-exact in minutes, not hours)
+#
+# Rules match the conversion's LOGICAL tensor names, not the GGUF's physical ones: the
+# pipeline explodes the monolithic 3d expert tensors into per-expert gate_up-fused logical
+# weights and fuses the delta net's qkv+gate into ssm_inz, alpha+beta into ssm_ab (verified
+# against qwen4exp-w4nl64-i8-hc8m.recipe, the production-proven structure this file follows).
+#
+# Honesty constraint of a GGUF-source conversion: no calibration is possible (there is no
+# bf16 checkpoint to run a corpus through), so every rule is rtn re-encoding of an exactly
+# decoded source tensor. What the source does not carry cannot be recovered. RTN error on
+# the i4 experts measures ~1.0e-01 rel. Frobenius additive to the publisher's own GSQ-RCO
+# quantization; the u2 draft head measures 5.2e-01, tolerated by design (2-bit coarse
+# proposer, rescored exactly -- acceptance rates above are the empirical vindication).
+#
+# IMPORTANT for a GGUF source: nothing may fall through to "as the checkpoint holds it"
+# unless that holding is plain bf16/f32 -- the ggml quant encodings are not servable, and
+# declare refuses them. The catch-all at the bottom is load-bearing, not convenience.
+
+# --- the routed experts: monolithic IQ1_M..IQ3_S sources decoded exactly, re-encoded to the
+# rotated four-bit grid the grouped GEMM reads (i4*bf16[1x128]/fwht128 is explicitly servable).
+# One wildcard covers the logical gate_up fusion and down alike.
+blk.*.ffn_*_exps.*.weight            rtn  codes=i4 group=128 scale=bf16 transform=fwht128 rule=search
+
+# --- the shared expert, int8 rotated as the trunk
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# --- every connection's two mixing matrices as E4M3 rows with an f32 scale a group of each
+# row, exactly as both proven recipes encode them: a 128x128 block cannot cover them
+# (lowrank 320 = 2.5 blocks); down takes a scale every 128 columns, up every 80.
+# The declare-time pairing constraint (both matrices one format) is satisfied by construction.
+*_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=64 scale=f32
+*_hc_inject.weight                   cast dtype=bf16
+
+# --- the trunk's block linears as rotated int8, a scale per 128 columns of a row searched
+# for least error. ssm_inz is the logical qkv+gate fusion; attn_qg carries the full-attention
+# output gate in the same projection by architecture design.
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# --- tensors the graph reads as bf16 by design (proven recipes agree): the delta net's
+# alpha+beta projection and convolution, the router logits, the PLE convolution.
+# The QSA indexer's projections keep their checkpoint encoding deliberately: its top-k is a
+# hard choice between blocks, they are already bf16, and bf16 is what LinearQ reads plain.
+blk.*.ssm_ab.weight                  cast dtype=bf16
+blk.*.ssm_conv1d.weight              cast dtype=bf16
+blk.*.ffn_gate_inp.weight            cast dtype=bf16
+blk.*.ple_conv.weight                cast dtype=bf16
+
+# --- the vocabulary edges. token_embd is already bf16 in this artifact (the cast is a no-op
+# kept for intent); the lm_head is int8 (at E4M3 it costs top-1 on its own, per the w4nl64
+# recipe's measurement).
+token_embd.weight                    cast dtype=bf16
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# --- the PLE table (physically per_layer_token_embd.weight, IQ4_NL decoded exactly):
+# E4M3 with ONE fixed scale for all rows -- an absmax over the whole table cannot be taken a
+# block of rows at a time, and the table streams. 2.9754638672e-03 is bf16-representable and
+# measured for THIS artifact: a 12,000-row gguf-dequantize sample of the table gives absmax
+# 1.331314 with a tight tail (p99 row absmax 0.9869), and the scale clears absmax/448 with no
+# headroom to spare. It differs from both reference values in the tree (ud's 1.99e-4 for the
+# Flash-Next table, production's 8.7e-3) -- the measurement is this artifact's own truth.
+per_layer_token_embd.weight          rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=2.9754638672e-03
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=2.9754638672e-03
+
+# --- the MTP draft head (blk.40/nextn, appended with --reuse --in-place; the declare probes
+# HF spellings only). The 2-bit coarse head is the arch-proven encoding (qwen4exp recipes
+# agree exactly); the fc pair stays bf16 as production mtp-ple8 carries them, the safest
+# quality posture for the hidden-state formation of every draft round.
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16
+mtp.fc_hidden.weight                 cast dtype=bf16
+mtp.fc_embedding.weight              cast dtype=bf16
+
+# --- the QSA indexer projections as plain bf16, production-faithful: production keeps them
+# checkpoint-bf16 ("its top-k is a hard choice between blocks") while the trunk pass let the
+# catch-all rotate them to i8. This rule covers the trunk's ten as well as the head's one --
+# the reuse pass re-encodes the trunk's to match, a free corrective.
+blk.*.qsa_qk.weight                  cast dtype=bf16
+
+# --- the safety net, LOAD-BEARING for a gguf source: anything linear still unmatched leaves
+# its ggml encoding unservable at declare. int8 rotated is the trunk's serving grid; rtn
+# declines rank-1 tensors, so the norm gains and biases keep their checkpoint encoding.
+blk.*.weight                         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search

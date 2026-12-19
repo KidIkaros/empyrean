@@ -1,0 +1,38 @@
+id: qwen4-35b-a3b-disciplined-i4r
+measured:
+  workup_date: '2026-12-19'
+  fleet_alias: qwen4-disciplined
+  coding:
+    passed: 3
+    of: 3
+    tasks:
+    - task: merge_sorted
+      pass: true
+      latency_s: 3.2
+      completion_tokens: 102
+      content_chars: 315
+    - task: fix_bug
+      pass: true
+      latency_s: 3.6
+      completion_tokens: 61
+      content_chars: 199
+    - task: snake_to_camel
+      pass: true
+      latency_s: 1.7
+      completion_tokens: 50
+      content_chars: 149
+    avg_latency_s: 2.8
+  tool_use:
+    correct_call: true
+    latency_s: 1.6
+    finish: tool_calls
+  instruction_following:
+    exact_compliance: true
+    tokens_spent: 4
+    output: ORANGE
+  throughput:
+    completion_tokens: 400
+    latency_s: 5.6
+    approx_tok_per_s: 71.8
+role:
+  confidence: measured

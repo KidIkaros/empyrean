@@ -141,6 +141,9 @@ models:
       display_name: Gemma 4 E4B (Fast + Vision)
       role: fast
 
+  # BLOCKED upstream #1389: trellis-encoded experts have no gfx12xx device kernels in 2.10.1
+  # (fails at startup with 'device bands resolved to no kernel'). sizing below is correct for
+  # this box's host-floor once the kernel lands; disciplined-i4r serves because its recipe used plain i4.
   qwen4-35b-a3b-iq6r-df2:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-df2.rad
     aliases: ["qwen4-df2", "moe"]
@@ -188,10 +191,11 @@ models:
     kv-cache-dtype: i8
     placement: expert_tiered
     weights-disk-tier: false
-    host-pool-mib: 14336
+    host-pool-mib: 10240
+    ngram-placement: disk
     expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
     expert-pin-top: 0.34
-    vision-tower-placement: vram
+    vision-tower-placement: ram
     checkpoint-slots: 8
     checkpoint-dtype: bf16
     num-speculative-tokens: 2
@@ -208,11 +212,11 @@ models:
     kv-cache-dtype: i8
     placement: expert_tiered
     weights-disk-tier: false
-    host-pool-mib: 10240
+    host-pool-mib: 9216
     ngram-placement: disk
     expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
     expert-pin-top: 0.34
-    checkpoint-slots: 8
+    checkpoint-slots: 4
     checkpoint-dtype: bf16
     override-chat-template: ${RADIANCE_DEPLOY_DIR}/../chat-templates/qwen4.jinja
     metadata:

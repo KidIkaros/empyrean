@@ -165,6 +165,33 @@ Operational consequences for this fork:
 
 ## Conversion pipeline truths (measured 2026-12-16, do not re-derive)
 
+- GGUF-SOURCE NORM TRAP — RESOLVED EMPIRICALLY 2026-12-19 (theory inverted, do
+  not re-attempt the subtraction fix): llama.cpp's conversion adds +1 to every HF
+  `*norm.weight` except `linear_attn.norm`, and production HF-sourced containers
+  indeed hold zero-centered bf16 values with the kernel re-adding 1 via `wadd`.
+  BUT a gguf-sourced conversion passes norms through as f32 checkpoint bytes, and
+  in that encoding the engine consumes them VERBATIM — subtracting 1.0 to match
+  production's bf16 convention GARBAGES generation completely (verified by exact
+  reversal: one-centered restores coherence; drafted+undrafted outputs then go
+  byte-identical). Operational rule: **f32-passthrough norms stay GGUF-verbatim;
+  the zero-centered convention belongs to the bf16-storage path only.** The
+  precise wadd-vs-dtype mechanism is unmapped — what matters is the f32 rule is
+  serve-tested. Cost of getting it wrong: trunk output is pure token soup
+  ("irstirstirst" repetition), and an MTP head with off-by-one norms drafts
+  semantically wrong — correct trunk output but ZERO acceptance, pure overhead.
+- MTP DRAFT HEAD CONVERSION FROM GGUF SHARDS (qwen4exp, working end-to-end
+  2026-12-19, disciplined-i4r): blk.40 + nextn tensors convert with
+  `--reuse --in-place` past-end extension of the trunk container. The plugin's
+  declare is HF-spelling-only (nm.ckpt is pure formatting), so the merge renames
+  to `mtp.layers.0.*` spellings; key transforms: eh_proj columns split
+  embedding-first [0,2048) / hidden [2048,4096) per-row (Q4_K block-exact,
+  production-verified 0.05-0.07 rel. distance vs noise floor 1.15); indexer
+  q_proj rows then k_proj rows fused into index_qk_proj; hc down_inject 260-row
+  split as trunk; expert monoliths explode per-expert; lm_head duplicated for
+  the u2 draft head; `--set text_config.mtp_num_hidden_layers=1` AND
+  `--set mtp_num_hidden_layers=1` both required. Verified: 85% acceptance on
+  deterministic code, 28% on temp-0.9 creative writing, output byte-identical
+  to undrafted, **156 tok/s vs 71.5 undrafted on the same container — 2.19x**.
 - hf CLI downloads leak memory at multiple GB per large repo (6.5 GB on a 55 GB
   pull, xet or no xet). Always `HF_HUB_DISABLE_XET=1`, and never run big downloads
   concurrently with big GPU jobs — the combination OOM-killed the engine twice.
