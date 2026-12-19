@@ -732,7 +732,10 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
   `80-memory-tuning.conf`, leaving swappiness at 10. At 17:26 the mitigation was
   reapplied through polkit: compaction/numa_balancing/khugepaged-defrag are live
   and persistent at 0, and swappiness now persists from
-  `/etc/sysctl.d/99-z-memory-tuning.conf`, which sorts after `99-ods.conf`. The
-  remaining step is still login-time only: re-login, then restart the fleet so the
-  engine inherits unlimited memlock. Until then the current generation stays at
-  the 3.89 GiB ceiling.
+  `/etc/sysctl.d/99-z-memory-tuning.conf`, which sorts after `99-ods.conf`.
+  Linger keeps `systemd --user` alive across ordinary logout, so a full reboot was
+  used; post-reboot verification at 17:35 shows user manager and fleet memlock
+  unlimited, no engine memlock warning, VmLck 12.8 GiB with VmSwap 0, zero memory
+  pressure, 9 auto checkpoint slots, the persisted cache loading 7680 entries in
+  0.5s, and the sidecar saving the new generation in about a second. The package
+  is now fully live; judge future load failures against this baseline.
