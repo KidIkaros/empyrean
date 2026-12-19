@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic Empyrean resident prefix-cache insurance saves
+PartOf=empyrean-fleet.service
+
+[Timer]
+Unit=empyrean-prefix-cache-save.service
+OnActiveSec=5min
+OnUnitActiveSec=15min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

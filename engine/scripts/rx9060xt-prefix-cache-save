@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Insurance-save resident fleet prefix caches when they change."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
+
+
+def default_state_path():
+    root = os.environ.get("EMPYREAN_STATE_DIR") or os.environ.get("RADIANCE_STATE_DIR")
+    if root:
+        return Path(root) / "prefix-cache-save-watch.json"
+    xdg = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return xdg / "empyrean" / "rx9060xt" / "prefix-cache-save-watch.json"
+
+
+def read_api_key():
+    for name in ("EMPYREAN_API_KEY", "RADIANCE_API_KEY"):
+        if os.environ.get(name):
+            return os.environ[name]
+    for path in (
+        Path.home() / ".config" / "empyrean" / "fleet.env",
+        Path.home() / ".config" / "radiance" / "fleet.env",
+    ):
+        try:
+            for line in path.read_text().splitlines():
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                for name in ("EMPYREAN_API_KEY", "RADIANCE_API_KEY"):
+                    if line.startswith(name + "="):
+                        return line.split("=", 1)[1].strip().strip('"').strip("'")
+        except OSError:
+            pass
+    return ""
+
+
+class HttpFailure(Exception):
+    def __init__(self, status, body):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.body = body
+
+
+def read_body_error(exc):
+    try:
+        return exc.read().decode(errors="replace")[:400]
+    except Exception:
+        return ""
+
+
+def request_json(base, path, key, method="GET", payload=None, timeout=10):
+    headers = {"Accept": "application/json"}
+    data = None
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(
+        base.rstrip("/") + path, data=data, headers=headers, method=method
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            body = res.read()
+    except urllib.error.HTTPError as e:
+        raise HttpFailure(e.code, read_body_error(e)) from e
+    if not body:
+        return {}
+    return json.loads(body)
+
+
+def request_text(base, path, key, timeout=10):
+    headers = {}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(base.rstrip("/") + path, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return res.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        raise HttpFailure(e.code, read_body_error(e)) from e
+
+
+def labels_of(blob):
+    out = {}
+    for match in LABEL_RE.finditer(blob):
+        raw = match.group(2)
+        try:
+            out[match.group(1)] = json.loads('"' + raw + '"')
+        except Exception:
+            out[match.group(1)] = raw
+    return out
+
+
+def metric_by_model(text, name):
+    out = {}
+    for line in text.splitlines():
+        if not line.startswith(name) or line.startswith("#"):
+            continue
+        if len(line) > len(name) and line[len(name)] not in "{ ":
+            continue
+        try:
+            head, value = line.rsplit(" ", 1)
+            number = float(value)
+        except ValueError:
+            continue
+        model = ""
+        if "{" in head and head.endswith("}"):
+            model = labels_of(head[head.index("{") + 1 : -1]).get("model_name", "")
+        if model:
+            out[model] = out.get(model, 0.0) + number
+    return out
+
+
+def load_state(path):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {"models": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
+        return {"models": {}}
+    return data
+
+
+def write_state(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
+def generation_of(model):
+    created = model.get("created")
+    if created:
+        return "created:" + str(created)
+    return "loads:" + str(model.get("loads", 0))
+
+
+def save_due(row, query_count, generation, now, min_interval, force=False):
+    if force:
+        return True
+    if not row:
+        return True
+    if generation != row.get("generation"):
+        return True
+    if row.get("unsupported"):
+        return False
+    if query_count == 0:
+        return False
+    changed = query_count != float(row.get("queries", -1.0))
+    old_enough = now - float(row.get("saved_at", 0.0)) >= min_interval
+    return changed and old_enough
+
+
+def resident_models(models_doc):
+    return [
+        m for m in models_doc.get("data", [])
+        if m.get("state") == "resident" and m.get("id")
+    ]
+
+
+def remember_saved(rows, mid, generation, query_count, now, saved):
+    rows[mid] = {
+        "generation": generation,
+        "queries": query_count,
+        "saved_at": now,
+        "entries": saved.get("entries", 0),
+        "snapshots": saved.get("snapshots", 0),
+        "sessions": saved.get("sessions", 0),
+        "bytes": saved.get("bytes", 0),
+    }
+
+
+def remember_unsupported(rows, mid, generation, query_count, now, status):
+    rows[mid] = {
+        "generation": generation,
+        "queries": query_count,
+        "saved_at": now,
+        "unsupported": status,
+    }
+
+
+def report_saved(saved, mid):
+    print(json.dumps({
+        "saved": mid,
+        "entries": saved.get("entries", 0),
+        "tokens": saved.get("tokens", 0),
+        "snapshots": saved.get("snapshots", 0),
+        "sessions": saved.get("sessions", 0),
+        "bytes": saved.get("bytes", 0),
+    }, sort_keys=True))
+
+
+def save_one(args, key, model, row, rows, query_count, busy, now):
+    mid = model["id"]
+    generation = generation_of(model)
+    if busy:
+        if args.verbose:
+            print(f"{mid}: serving; save deferred")
+        return 0
+    if not save_due(row, query_count, generation, now, args.min_interval, args.force):
+        if args.verbose:
+            print(f"{mid}: unchanged")
+        return 0
+    try:
+        saved = request_json(
+            args.url,
+            "/admin/prefix-cache/save",
+            key,
+            method="POST",
+            payload={"model": mid},
+            timeout=args.save_timeout,
+        )
+    except urllib.error.URLError as e:
+        print(f"{mid}: save request failed: {e.reason}", file=sys.stderr)
+        return 2
+    except HttpFailure as e:
+        if e.status == 409:
+            if args.verbose:
+                print(f"{mid}: model closed before the save")
+            return 0
+        if e.status in (400, 501):
+            remember_unsupported(rows, mid, generation, query_count, now, e.status)
+            write_state(args.state, {"models": rows})
+        print(f"{mid}: save refused: HTTP {e.status} {e.body}", file=sys.stderr)
+        return 2
+    remember_saved(rows, mid, generation, query_count, now, saved)
+    write_state(args.state, {"models": rows})
+    report_saved(saved, mid)
+    return 0
+
+
+def fleet_documents(args, key):
+    try:
+        models_doc = request_json(args.url, "/v1/models", key, timeout=args.probe_timeout)
+    except urllib.error.URLError as e:
+        if args.verbose:
+            print(f"fleet unreachable: {e.reason}; nothing to do")
+        return None, None, 0
+    try:
+        metrics = request_text(args.url, "/metrics", key, timeout=args.probe_timeout)
+    except urllib.error.URLError as e:
+        print(f"fleet metrics unreachable: {e.reason}", file=sys.stderr)
+        return None, None, 2
+    return models_doc, metrics, None
+
+
+def run(args):
+    key = read_api_key()
+    models_doc, metrics, early = fleet_documents(args, key)
+    if early is not None:
+        return early
+    resident = resident_models(models_doc)
+    if not resident:
+        if args.verbose:
+            print("no resident models; nothing to do")
+        return 0
+
+    queries = metric_by_model(metrics, "vllm:prefix_cache_queries_total")
+    running = metric_by_model(metrics, "vllm:num_requests_running")
+    waiting = metric_by_model(metrics, "vllm:num_requests_waiting")
+    state = load_state(args.state)
+    rows = state["models"]
+    now = time.time()
+    rc = 0
+    for model in resident:
+        mid = model["id"]
+        row = rows.get(mid, {}) if isinstance(rows.get(mid), dict) else {}
+        busy = running.get(mid, 0.0) + waiting.get(mid, 0.0) > 0
+        step = save_one(
+            args, key, model, row, rows, queries.get(mid, 0.0), busy, now
+        )
+        rc = rc or step
+    return rc
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://127.0.0.1:8098")
+    parser.add_argument("--state", type=Path, default=default_state_path())
+    parser.add_argument("--min-interval", type=float, default=1800.0,
+                        help="seconds between activity-triggered saves of one model")
+    parser.add_argument("--probe-timeout", type=float, default=5.0)
+    parser.add_argument("--save-timeout", type=float, default=120.0)
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+
+    args.state.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = args.state.with_suffix(".lock")
+    with open(lock_path, "a") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        try:
+            return run(args)
+        except HttpFailure as e:
+            print(f"fleet probe refused: HTTP {e.status} {e.body}", file=sys.stderr)
+            return 2
+        except json.JSONDecodeError as e:
+            print(f"fleet returned invalid JSON: {e}", file=sys.stderr)
+            return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

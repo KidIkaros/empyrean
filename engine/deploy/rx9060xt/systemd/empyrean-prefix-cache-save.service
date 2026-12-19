@@ -1,0 +1,8 @@
+[Unit]
+Description=Empyrean resident prefix-cache insurance save
+After=network-online.target empyrean-fleet.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/projects/empyrean/engine/scripts/rx9060xt-prefix-cache-save --url http://127.0.0.1:8098 --min-interval 1800
+TimeoutStartSec=150

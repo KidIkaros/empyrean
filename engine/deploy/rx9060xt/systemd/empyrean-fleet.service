@@ -1,0 +1,22 @@
+[Unit]
+Description=Empyrean fleet — RX 9060 XT inference server
+After=network-online.target
+Wants=empyrean-prefix-cache-save.timer
+# Bounded restart discipline (2026-12-20): the mid-load death class is externally-caused
+# (memory pressure / queue wedge) and naive restart AMPLIFIES it — two generations died in
+# a row that way. 60s settle + 3 strikes per 10 minutes, then honest failure for the operator.
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=forking
+PIDFile=/tmp/rx9060xt-radiance.pid
+ExecStart=%h/projects/empyrean/engine/scripts/rx9060xt-serve.sh start fleet --host 0.0.0.0
+ExecStop=%h/projects/empyrean/engine/scripts/rx9060xt-serve.sh stop
+TimeoutStartSec=240
+TimeoutStopSec=150
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target
