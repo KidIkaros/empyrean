@@ -164,6 +164,12 @@ export function formatGuideText(): string {
    empyrean url                        Endpoint wiring info
    empyrean tunnel status              Mesh health and identity
    skygyard reaches the fleet through its own loopback tunnel — same commands, same truth.
+
+6. Your phone is a client already — zero setup
+   On the home wifi, open http://192.168.1.200:8098/dashboard in the phone browser:
+   the full control plane, no key, no app. Inference works the same way — any
+   OpenAI-compatible chat app pointed at http://192.168.1.200:8098/v1 just works.
+   (The trusted-subnet posture is operator-adjudicated: anyone on the wifi is you.)
 `
 }
 
@@ -403,6 +409,9 @@ export async function cmdUrl(cfg: RadTuiUserConfig): Promise<number> {
   }
   console.log(`  Anthropic Base    : ${info.anthropicBaseUrl}  (/v1/messages -> ${info.anthropicMessagesUrl})`)
   console.log(`  Web Dashboard     : ${info.dashboardUrl}`)
+  if (tel.serverRunning && (tel.serverHost === "0.0.0.0" || tel.serverHost === "::") && tel.lanIp && tel.lanIp !== "127.0.0.1") {
+    console.log(`  Phone / LAN       : http://${tel.lanIp}:${info.port}/dashboard  (keyless from the home subnet)`)
+  }
   console.log(`  Active Model ID   : ${info.modelId}`)
   const posture = tel.serverRunning ? await fetchAccessPosture(info.port, info.apiKey || cfg.apiKey || "") : null
   console.log(`  Auth              : ${formatAuthTeaching(posture)}`)

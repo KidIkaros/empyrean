@@ -34,6 +34,14 @@ resident it posts a desktop notification ("loading — first tokens in a minute 
 two") and spawns one bounded daemon watcher per model that reports the OUTCOME —
 warm-and-serving, or the host-pin coin-flip failure with its remedy (close heavy
 desktop apps, send again). Steady state (model already resident) notifies nothing.
+Choice-contention visibility (added 2026-12-20): a deliberate dashboard choice is
+silently overridden when the next interactive message re-fires choose for a different
+model — correct by design ("your active conversation is your choice") but invisible,
+which reads as "the dashboard doesn't work". The follower now reads the pin holder
+before firing and, when the fire moves it, says so: "choice moved X \u2192 Y — your
+active conversation took the pin". Steady state (conversation and pin already agree)
+is silent.
+
 Opt out with EMPYREAN_CHOICE_NOTIFY=0; headless sessions (no display/session bus)
 skip automatically. All of it is best-effort: inference is never the price of
 visibility, every failure here is silent by design.
@@ -122,6 +130,22 @@ def _model_state(fleet_body, model: str):
     return None
 
 
+def _pinned_model(fleet_body):
+    """Which model currently holds the pin (the choose), or None. The pin is the
+    fleet's record of the operator's deliberate selection — a choose that moves it
+    IS a contention event the operator deserves to see."""
+    if not isinstance(fleet_body, dict):
+        return None
+    models = fleet_body.get("models")
+    if not isinstance(models, list):
+        return None
+    for entry in models:
+        if isinstance(entry, dict) and entry.get("pinned") is True:
+            mid = entry.get("id")
+            return mid if isinstance(mid, str) else None
+    return None
+
+
 def _session_has_desktop() -> bool:
     return bool(
         os.environ.get("DISPLAY")
@@ -183,12 +207,12 @@ def _ensure_watcher(root: str, model: str) -> None:
         _watchers.pop(model, None)
 
 
-def _after_choose_visibility(base_url: str, model: str) -> None:
+def _after_choose_visibility(base_url: str, model: str, fleet_body=None) -> None:
     """One fleet read after a successful choose: already-resident is the steady state
     and stays silent; anything else is a wait the operator deserves explained."""
     try:
         root = _fleet_root(base_url)
-        state = _model_state(_fetch_fleet(root), model)
+        state = _model_state(fleet_body if fleet_body is not None else _fetch_fleet(root), model)
         if state is None or state == "resident":
             return
         _notify("Empyrean", f"{model} loading — first tokens in a minute or two.")
@@ -213,11 +237,23 @@ def _on_pre_api_request(model="", provider="", platform="", base_url="", **_payl
         return
     if now < _choice_failures.get(model, 0.0):
         return
+    # One projection read BEFORE the fire: the pin holder at this moment is the
+    # operator's standing choice — if this fire moves it, that is the contention
+    # event (dashboard pick silently overridden by the next message) and it must
+    # not be silent. A failed read never blocks the fire: inference first.
+    pre_fire_fleet = _fetch_fleet(_fleet_root(endpoint))
     if _fire_choose(endpoint, model):
         _choice_state["model"] = model
         _choice_state["fired_at"] = now
         _choice_failures.pop(model, None)
-        _after_choose_visibility(endpoint, model)
+        pinned = _pinned_model(pre_fire_fleet)
+        if pinned and pinned != model:
+            _notify(
+                "Empyrean choice moved",
+                f"{pinned} \u2192 {model} — your active conversation took the pin. "
+                "Choose in the dashboard to move it back.",
+            )
+        _after_choose_visibility(endpoint, model, pre_fire_fleet)
     else:
         _choice_failures[model] = now + _CHOICE_FAIL_COOLDOWN_S
 

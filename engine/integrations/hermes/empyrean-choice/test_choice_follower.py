@@ -27,6 +27,7 @@ class StubFleet:
         self.chosen = []
         self._lock = threading.Lock()
 
+        self.pinned = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -34,12 +35,16 @@ class StubFleet:
                 pass
 
             def do_GET(self):
+                if self.path == "/admin/fleet" and getattr(outer, "fleet_broken", False):
+                    self.send_response(500)
+                    self.end_headers()
+                    return
                 if self.path == "/admin/fleet":
                     with outer._lock:
                         body = {
                             "version": "test",
                             "models": [
-                                {"id": mid, "state": st, "in_flight": 0, "waiting": 0}
+                                {"id": mid, "state": st, "in_flight": 0, "waiting": 0, "pinned": mid == outer.pinned}
                                 for mid, st in outer.models.items()
                             ],
                         }
@@ -266,6 +271,62 @@ class ColdLoadVisibility(DesktopEnvMixin, unittest.TestCase):
         with NotifyCapture() as cap:
             follower._after_choose_visibility("http://127.0.0.1:1/v1", "m")
             self.assertEqual(cap.calls, [])
+
+
+class ChoiceContention(DesktopEnvMixin, unittest.TestCase):
+    def test_moving_the_pin_notifies_the_override(self):
+        fleet = StubFleet(["disciplined-x", "inkling-y"])
+        fleet.pinned = "inkling-y"  # the operator's dashboard pick
+        fleet.set_state("inkling-y", "resident")
+        try:
+            with NotifyCapture() as cap:
+                follower._on_pre_api_request(
+                    model="disciplined-x", provider="empyrean", platform="cli", base_url=fleet.base_url
+                )
+                summaries = cap.summaries()
+                self.assertIn("Empyrean choice moved", summaries)
+                bodies = cap.bodies()
+                override = [b for b in bodies if "inkling-y" in b and "disciplined-x" in b]
+                self.assertTrue(override, f"the override must name both models: {bodies}")
+                self.assertIn("dashboard", override[0])
+        finally:
+            fleet.close()
+
+    def test_pin_already_on_the_wanted_model_is_silent(self):
+        fleet = StubFleet(["disciplined-x"])
+        fleet.pinned = "disciplined-x"
+        fleet.set_state("disciplined-x", "resident")
+        try:
+            with NotifyCapture() as cap:
+                follower._on_pre_api_request(
+                    model="disciplined-x", provider="empyrean", platform="cli", base_url=fleet.base_url
+                )
+                self.assertNotIn("Empyrean choice moved", cap.summaries())
+        finally:
+            fleet.close()
+
+    def test_no_pin_means_no_contention(self):
+        fleet = StubFleet(["disciplined-x"])
+        fleet.set_state("disciplined-x", "resident")
+        try:
+            with NotifyCapture() as cap:
+                follower._on_pre_api_request(
+                    model="disciplined-x", provider="empyrean", platform="cli", base_url=fleet.base_url
+                )
+                self.assertNotIn("Empyrean choice moved", cap.summaries())
+        finally:
+            fleet.close()
+
+    def test_broken_projection_never_blocks_the_fire(self):
+        fleet = StubFleet(["m"])
+        fleet.fleet_broken = True  # projection 500s, choose endpoint still healthy
+        try:
+            with NotifyCapture() as cap:
+                follower._on_pre_api_request(model="m", provider="empyrean", platform="cli", base_url=fleet.base_url)
+                self.assertEqual(fleet.chosen, ["m"], "inference is never the price of visibility")
+                self.assertNotIn("Empyrean choice moved", cap.summaries())
+        finally:
+            fleet.close()
 
 
 if __name__ == "__main__":
