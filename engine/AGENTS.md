@@ -66,10 +66,11 @@
 
 ## Keyring production posture (migrated 2026-12-18, commit 21c91b87)
 
-- loopback-keyless is FALSE in production. Every caller presents a ring key:
-  local tooling resolves fleet.env (workstation-tooling, operator scope —
-  telemetry needs admin reads), browsers get the key via the serve script's
-  dashboard handoff, mesh peers present their own minted keys through the tunnel.
+- SUPERSEDED, kept as history: this section's migration-day first bullet said
+  loopback-keyless is FALSE in production and every caller presents a ring key.
+  The keyed-loopback state was REVERTED the same day by operator decision —
+  the adjudicated section below ("loopback-keyless is ON") is the truth, and
+  mesh peers authenticate by pin attestation, not minted keys. Read that one.
 - loopback-keyless is STARTUP-TIME posture: `reload` re-renders the config but
   does not move the auth wiring. Flipping it needs a restart. Verified live:
   post-reload keyless still answered 200 until the restart.
@@ -121,9 +122,10 @@ each), so identical load attempts succeed or fail on noise. Consequences:
 
 The fleet is a network service, not a loopback toy: `host: 0.0.0.0` in fleet.yaml,
 and the systemd unit passes `--host 0.0.0.0` explicitly. Clients on the LAN configure
-the machine's LAN address directly and present a ring key — the keyless admit is
-PEER-scoped in the transport (`peer_is_loopback()` in http.cpp), so the wide bind
-opens nothing unauthenticated: loopback stays friction-free, everything else is keyed.
+the machine's LAN address directly. The keyless admit is PEER-scoped in the transport
+(socket peer, never the attributed one) — since 2026-12-20 the home subnet is inside
+it (see the trusted-subnet section); tailnet-direct, docker bridges and every other
+network stay keyed, exactly what the keyring is for.
 The mesh ingress binds loopback always, whatever the operator port binds (hardcoded
 in http.cpp — tunnel traffic is local by the time the bridge hands it over).
 
@@ -370,6 +372,32 @@ The reasoning, recorded so no future session re-closes the gate "helpfully":
   widens to the LAN, for non-mesh clients, and for future peers that are not the
   operator's own machines. It stays in the tree, tested, dormant — do not remove it,
   do not re-enable keyed loopback without an explicit operator instruction.
+
+## Trusted-subnet keyless posture (2026-12-20, operator directive — commit 3f4f1751)
+
+`--keyless-subnet` / `server.keyless-subnet` widens the one keyless admit: peers inside a
+configured network count as the local operator under the same three legs as loopback
+(no foreign Origin; a Host naming the box — an IP literal inside a keyless subnet passes,
+which is how the box's own LAN address passes). Production carries `192.168.1.0/24`.
+
+- The operator's words: keys optional on the subnet — "I dont think anyone on my network
+  would do anything malicious, and that would be the easisest way to connect" — while
+  tailnet/vallum keep auth. Anyone who joins the home wifi IS a full operator under this
+  posture; that is the accepted risk, do not re-litigate it.
+- What it does NOT change, verified live: tailnet-direct stays keyed (100.64.0.0/10 is not
+  listed — keyless 401, keyed 200), the docker bridge stays keyed, foreign-Origin and
+  rebinding-Host are refused on every network, and the mesh ingress never reads the list —
+  socket identity grants nothing there whatever it carries.
+- The pairing rule is fail-fast: keyless-subnet without loopback-keyless refuses at startup.
+  A subnet-only admit is no boundary — a local user dials the box's LAN address and becomes
+  a subnet peer at will (source-address selection makes local delivery present the interface
+  address, not loopback — the same reason the box reaching itself by its LAN IP is a subnet
+  peer, and needs the subnets to be admitted).
+- v4-mapped v6 sockets read as the v4 peer they are; families must agree in both legs.
+  The end-to-end pin is transport_test's keyless_subnet_admits_the_lan_socket... —
+  the neighbor-/32 control discriminates the peer's identity, trust no test without it.
+- STARTUP-TIME, same as loopback-keyless: OperatorView is constructor-built, so changing
+  the list needs a fleet restart; reload does not move it.
 
 ## Agent operations key (added 2026-12-18)
 

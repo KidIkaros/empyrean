@@ -23,8 +23,9 @@
   Never put behavior, rendering, or key logic back into it.
 - `src/context.ts` — the state vocabulary (RadTuiAppContext, tab ids, createAppContext).
   Dependency direction is one-way: context <- app-actions <- app-registry <- views/keys.
-- `src/app-actions.ts` — createAppActions: the ~27 behavior closures (the model lifecycle
-  state machine lives here, CC 262 — the known next refactor target). They capture each
+- `src/app-actions.ts` — createAppActions: the behavior closures (the scratch-server
+  lifecycle lives here; fleet-model control was stripped 2026-12-20, see the one-plane
+  law below). They capture each
   other mutually inside one factory on purpose; split single closures out only when one
   exceeds ~CC 15. Frame access injects through deps.getFrame.
 - `src/app-registry.ts` — createAppRegistry: the 64-entry action table + dispatch helpers.
@@ -37,6 +38,14 @@
   the compiler is the capture-analysis oracle — let it list what a moved block references.
 
 ## Architecture invariants (do not regress)
+
+- THE ONE-PLANE LAW (2026-12-20, umbrella AGENTS.md is the full text): the TUI is the
+  workshop, NOT a control plane. Fleet-model control (choose/load/unload/pin/warm) was
+  stripped in 2eec1344 and must never return to this surface — the dashboard owns it.
+  Fleet rows are observability plus teaching: Enter on a cold fleet-native row copies
+  the exact `empyrean fleet choose <id>` command. What stays deliberately: process
+  supervision (fleet start/stop is machine-ops), scratch dev-servers (the workshop's
+  own universe), and the keyring as the documented root-of-trust recovery path.
 
 - `src/keys.ts` is the single source of truth for activation semantics: key dispatch,
   footer rendering, and semantic mouse buttons all use it. Never add key/mouse handling

@@ -8,6 +8,41 @@ operational truth — read it before working there:
 - `tui/AGENTS.md` — test isolation rules (fleet-killer class), architecture
   invariants, telemetry auth, mutation/metrics tooling, mesh operations.
 
+## The one-plane law (2026-12-20, operator adjudication — do not regress)
+
+"having the tui and web ui be two seperate plains has been the most confusing
+experience" — the operator's complaint, and the remedy they approved: the web
+dashboard is THE control plane; every other surface is shaped around it.
+
+- **The fleet API is the only control authority.** The dashboard is embedded in
+  the engine process itself, reachable from every machine including the phone —
+  the strict-superset plane, served by the same process that owns the state, so
+  it cannot drift from engine truth. It owns the full control vocabulary
+  (choose/park/unload/pin/load) and the keyring surface.
+- **The TUI is the workshop, not a control plane.** Download/convert/fit/autotune/
+  mesh/onboarding — asset-pipeline and machine-setup work — plus READ-ONLY fleet
+  observability. Model control was stripped (2eec1344): no load/unload/hot-swap/
+  choose gestures survive. Two deliberate exceptions: process supervision (fleet
+  start/stop is machine-ops, not model control — [x] and cold-fleet Enter stay),
+  and the keyring surface — the root-of-trust recovery path for when browser
+  storage is lost or a rotation strands the operator (95.1% mutation kill;
+  deleting it buys zero clarity and destroys the best-tested surface).
+- **The TUI teaches rather than controls.** Enter on a fleet-native row copies the
+  exact `empyrean fleet choose <id>` command and explains — the terminal-native
+  deep link. CLI verbs are one-shot stateless gestures over the same API, not a
+  plane. Hermes is the choose-follower: interactive main-turn requests fire the
+  atomic choose; background and auxiliary traffic never does.
+- **The naming law:** `Display Name · canonical-id` — display name primary, the
+  canonical id always beside it, the same arrangement on every surface, nothing
+  invented anywhere. The fleet API serves metadata.display_name (7cd3a9dc) and
+  every plane renders it; the TUI's humanizeModelTitle invention is dead (it had
+  turned inkling-2-mini-iq4r-v4 into "Inkling Mini", dropping even the version).
+- **The incident that proves the law:** 2026-12-19 17:55 — operator restart raced
+  systemd's silent auto-retry while the VRAM gate reported spurious failure; two
+  control authorities with no mutual awareness killed a healthy generation 2s
+  after Ready. The gate now polls through a dying generation's driver-side release
+  lag (706f1fd0) instead of hard-refusing.
+
 ## Monorepo mechanics (do not re-derive)
 
 - The engine arrived by `git subtree add --prefix=engine` — its history is
