@@ -2,9 +2,15 @@
 
 What makes empyrean different from a generic OpenAI-compatible endpoint:
 
-* **Keyless by design.** The fleet's operator posture is loopback-keyless (the
-  socket test is the boundary); mesh peers authenticate by vallum handshake
-  identity, not bearer keys. No credential is needed, ever, on any machine.
+* **Keyless where the operator actually connects.** The fleet's posture is
+  operator-adjudicated: loopback peers need no credential, the home subnet
+  (``keyless-subnet`` in fleet.yaml) counts as the same local operator under
+  the same three-leg guard, and mesh peers authenticate by vallum pin
+  attestation at the tunnel — invisible to clients. So on the workstation,
+  on every mesh member, and on any home-LAN machine no key is ever needed.
+  What is NOT keyless: tailnet-direct and any network outside the trusted
+  subnet — there EMPYREAN_API_KEY must carry a minted key, which is what the
+  keyring is for.
 * **One endpoint everywhere in the mesh.** Locally the fleet serves
   127.0.0.1:8098 directly; on every other mesh member the radcore tunnel
   exposes the same 127.0.0.1:8098. One configuration travels unchanged —
@@ -14,13 +20,13 @@ What makes empyrean different from a generic OpenAI-compatible endpoint:
   OpenAI-compat wire set — the engine's accepted surface, verified in
   production probes (``none`` included, for the reasoning-token-consuming
   models where a short probe must not come back empty).
-* **The picker shows models, not routing aliases.** The fleet's /v1/models
-  lists canonical models plus routing aliases (``default``/``coding``/``fast``
-  …) as sibling entries — correct for the API, chaos for a model picker.
-  Aliases carry a ``parent`` pointing at their canonical model; fetch_models
-  drops them so the picker reflects what the fleet actually IS, updating itself
-  as the fleet gains or loses models. Aliases stay valid inference targets —
-  they just never belonged in a list of models.
+* **The picker shows exactly what the fleet serves.** The fleet publishes
+  canonical model ids ONLY — the routing-alias layer was removed by operator
+  decision (2026-12-19: "I want to run what I choose to run"), and a request
+  naming a retired alias fails honestly with the real catalog listed.
+  fetch_models still drops any entry carrying ``parent`` as defense in depth,
+  and on failure returns the empty list rather than None: None would fall
+  back to a static list, the exact hardcoding this profile exists to avoid.
 """
 
 from typing import Any
@@ -40,7 +46,7 @@ def normalize_empyrean_base_url(base_url: str) -> str:
 
 
 class EmpyreanProfile(ProviderProfile):
-    """Empyrean mesh fleet: keyless, mesh-invariant endpoint, wire-effort reasoning."""
+    """Empyrean mesh fleet: keyless inside the mesh, one endpoint, wire-effort reasoning."""
 
     def runtime_base_url(self, *, api_key: str, default: str, env_url: str) -> str:
         return normalize_empyrean_base_url(env_url if env_url else default)
@@ -76,13 +82,12 @@ class EmpyreanProfile(ProviderProfile):
         base_url: str | None = None,
         timeout: float = 8.0,
     ) -> list[str] | None:
-        """Canonical models only — routing aliases carry ``parent`` and are dropped.
+        """Canonical models only — anything carrying ``parent`` is dropped.
 
-        The fleet serves aliases and canonical ids alike (they are valid inference
-        targets and stay usable in config), but a picker that mixes ``coding`` into
-        a list of checkpoints reads as clutter, and a newly added model drowns in it.
-        Returning None here would fall back to a static list — the exact hardcoding
-        this profile exists to avoid — so failures return the empty list instead."""
+        The alias layer that motivated the filter is gone (removed 2026-12-19);
+        the drop stays as defense in depth against its return. Returning None here
+        would fall back to a static list — the exact hardcoding this profile exists
+        to avoid — so failures return the empty list instead."""
         import json
         import urllib.request
 
@@ -112,7 +117,7 @@ class EmpyreanProfile(ProviderProfile):
 register_provider(EmpyreanProfile(
     name="empyrean",
     display_name="Empyrean",
-    description="Empyrean mesh fleet (keyless local inference, one endpoint on every machine)",
+    description="Empyrean mesh fleet (keyless inside the mesh, one endpoint on every machine)",
     env_vars=("EMPYREAN_API_KEY", "EMPYREAN_BASE_URL"),
     base_url="http://127.0.0.1:8098/v1",
 ))
