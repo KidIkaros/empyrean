@@ -40,6 +40,24 @@ static bool send_all(int fd, const std::string& s) {
     return true;
 }
 
+/* The same connection to a stated IPv4 address -- the LAN-dial cases, where loopback is
+ * exactly what the test must not produce. */
+static int dial_addr(const std::string& addr, int port, int timeout_s) {
+    in_addr a4{};
+    if (inet_pton(AF_INET, addr.c_str(), &a4) != 1) return -1;
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    timeval tv{};
+    tv.tv_sec = timeout_s;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr = a4;
+    if (::connect(fd, (const sockaddr*)&a, sizeof a) < 0) { ::close(fd); return -1; }
+    return fd;
+}
+
 /* The status line of the response on `fd`, or "" if none arrived before the read timeout. */
 static std::string status_line(int fd) {
     std::string got;
@@ -1338,4 +1356,67 @@ TEST(the_operators_port_has_no_prelude_reader_at_all) {
     const int fd = s.open("VALLUM-ATTEST " + kMeshPin + " " + kMeshToken + "\r\n" + kMeshProbe);
     REQUIRE(fd >= 0);
     CHECK(!has(status_line(fd), " 200 "));
+}
+
+/* --keyless-subnet over a real socket: the server bound wide, the client dialling the box's own
+ * LAN address -- local delivery presents the interface address as the peer, exactly what a laptop
+ * on the home subnet looks like. The subnet is that one address's /32, so no topology is assumed
+ * beyond having a LAN address at all. The neighbor-/32 server is the discriminating control:
+ * were the peer really loopback, its admit would fire there too and the 401 would never come --
+ * so the pair pins both that the subnet admit fires AND that the socket peer is what it must be. */
+TEST(keyless_subnet_admits_the_lan_socket_and_the_wrong_subnet_refuses_it) {
+    const std::vector<std::string> lan = server::lan_addresses();
+    if (lan.empty()) {
+        fprintf(stderr, "keyless_subnet socket test skipped: no LAN address on this box\n");
+        return;
+    }
+    const std::string addr = lan.front();
+    const size_t dot = addr.rfind('.');
+    const int last = atoi(addr.c_str() + dot + 1);
+    const std::string neighbor = addr.substr(0, dot + 1) + std::to_string(last % 254 + 1);
+    REQUIRE(neighbor != addr);
+
+    auto probe_lan = [&](int port, const char* extra = "") -> int {
+        const int fd = dial_addr(addr, port, 3);
+        if (fd < 0) return -1;
+        const std::string req = "GET /v1/models HTTP/1.1\r\nHost: " + addr + ":" +
+                                std::to_string(port) + "\r\nConnection: close\r\n" + extra + "\r\n";
+        if (!send_all(fd, req)) { ::close(fd); return -1; }
+        const std::string line = status_line(fd);
+        ::close(fd);
+        return has(line, " 200 ") ? 200 : has(line, " 401 ") ? 401 : 0;
+    };
+
+    /* The keyed world, posture on, the /32 of exactly this address: a keyless request over the
+     * LAN socket authenticates -- and the foreign-Origin leg still refuses the browser deputy. */
+    {
+        const std::string cidr = addr + "/32";
+        LiveServer a(4, 1, [&](ServerOptions& o) {
+            o.host = "0.0.0.0";
+            o.api_key = "test-static-key";
+            o.loopback_keyless = true;
+            o.keyless_subnets = { cidr };
+        });
+        REQUIRE(a.srv->port() > 0);
+        CHECK_EQ(probe_lan(a.srv->port()), 200);
+        CHECK_EQ(probe_lan(a.srv->port(), "Origin: http://evil.test\r\n"), 401);
+    }
+
+    /* The control: same posture, one host over in the same network. The same socket must now be
+     * refused -- and were the peer secretly loopback the admit would fire here too. */
+    {
+        const std::string cidr = neighbor + "/32";
+        LiveServer b(4, 1, [&](ServerOptions& o) {
+            o.host = "0.0.0.0";
+            o.api_key = "test-static-key";
+            o.loopback_keyless = true;
+            o.keyless_subnets = { cidr };
+        });
+        REQUIRE(b.srv->port() > 0);
+        CHECK_EQ(probe_lan(b.srv->port()), 401);
+        /* Posture sanity on the same server: the loopback admit itself never needed the list. */
+        const int lfd = b.open(kMeshProbe);
+        REQUIRE(lfd >= 0);
+        CHECK(has(status_line(lfd), " 200 "));
+    }
 }

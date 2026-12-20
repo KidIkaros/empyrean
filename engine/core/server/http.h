@@ -77,6 +77,10 @@ struct HttpRequest {
      * in-process request). Reads the socket, never the attributed peer: a proxy an operator
      * vouched for can name any caller it likes; that changes the log line, not the guard. */
     bool        peer_is_loopback() const;
+    /* True when the socket peer falls inside one of `cidrs` -- the same socket-only read as
+     * peer_is_loopback, with an IPv4-mapped socket read as the v4 peer it is (a server bound
+     * to :: presents one family for both, and the network an operator writes down is v4). */
+    bool        peer_in_cidrs(const std::vector<std::string>& cidrs) const;
     /* True when the request comes from a browser on another origin: an `Origin` header whose
      * authority differs from `Host`. Scripts send no Origin, so this never fires for curl or an
      * SDK. Through a proxy that rewrites Host, every browser reads as cross-origin -- which is
@@ -91,6 +95,11 @@ struct HttpRequest {
      * peer — only the Host still says what page asked for it. An absent Host reads as local for
      * an in-process dispatch and as remote for a socket, which always carries one. */
     bool        host_is_loopback() const;
+    /* True when the Host is a numeric IP literal inside one of `cidrs` -- the way the box's own
+     * LAN address passes the Host leg for a subnet client that typed the address. Only ever an
+     * IP literal: a DNS-rebinding page cannot make a browser send one, so this opens nothing a
+     * hostile page can reach. */
+    bool        host_in_cidrs(const std::vector<std::string>& cidrs) const;
 };
 
 /* Whether `cidr` is in the one form --trusted-proxy takes: numeric "addr/prefix", prefix within
@@ -110,9 +119,13 @@ bool ip_in_cidr(const std::string& addr, const std::string& cidr);
  * switch, never together with an API key) drops the loopback socket and loopback Host legs for
  * read-only (GET/HEAD) dashboard and status routes only. Mutating routes (POST/PUT/DELETE) still
  * require loopback (or an API key), and the foreign-Origin leg stays on every route so a hostile
- * page in a LAN user's browser cannot read or drive these routes. */
+ * page in a LAN user's browser cannot read or drive these routes.
+ * `keyless_subnets` (--keyless-subnet) widens the socket leg to peers inside the listed networks
+ * and the Host leg to IP literals inside them — the trusted-subnet posture, in which a client on
+ * the home LAN is the operator exactly as a loopback one is. The mesh ingress never passes it. */
 bool local_operator(const HttpRequest& req, const std::string& bind_host,
-                    const std::vector<std::string>& local_hosts, bool keyless_remote_access);
+                    const std::vector<std::string>& local_hosts, bool keyless_remote_access,
+                    const std::vector<std::string>& keyless_subnets = {});
 
 /* The warning block logged whenever the keyless remote switch is on: what is open, to whom, and
  * the concrete risks. `host` is the bind address, `port` the one actually bound. */
@@ -289,6 +302,10 @@ struct TransportOptions {
      * as the local operator even with an api_key set. */
     bool        loopback_keyless = false;
     std::vector<std::string> local_hosts;
+    /* --keyless-subnet, repeatable: networks whose peers count as the local operator under the
+     * same three legs as loopback. The mesh ingress never reads it — socket identity grants
+     * nothing there whatever this carries. Empty widens nothing. */
+    std::vector<std::string> keyless_subnets;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for their caller through
      * X-Forwarded-For. Empty: no socket vouches for anything and peer always equals raw_peer.
      * Attribution rewrites the logged caller, never an authority -- see HttpRequest::peer. */

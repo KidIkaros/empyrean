@@ -46,6 +46,7 @@ const char* const kServerKeys[] = {
     "read-timeout", "write-timeout", "keep-alive-timeout", "max-body-mib", "retry-after", "no-cors",
     "DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey",
     "loopback-keyless",
+    "keyless-subnet",
     "mesh-port",
     "live", "radiance-home", "kernels", "download-dir", "proceed-with-incompatible-configuration",
     "debug-accept-reference-kernels",
@@ -66,7 +67,8 @@ const Replaced kReplaced[] = {
 };
 
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
-const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy", "keep-token" };
+const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy", "keyless-subnet",
+                                    "keep-token" };
 
 /* The fleet's own keys on a model. `defaults:` may carry every one but aliases, capabilities,
  * pool, balance, cards, metadata and plugin-options (read_model_keys). */

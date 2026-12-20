@@ -172,6 +172,27 @@ TEST(trusted_proxy_repeats_and_refuses_anything_but_a_cidr) {
     CHECK(c.trusted_proxies[0] == "127.0.0.0/8" && c.trusted_proxies[1] == "::1/128");
 }
 
+/* --keyless-subnet repeats with the same CIDR strictness, and the pairing rule is fail-fast:
+ * the subnets widen the one keyless admit --loopback-keyless switches on, so the list without
+ * the flag is a misunderstanding, refused at startup rather than live-config-that-does-nothing.
+ * (The reverse reading is no boundary either: a local user pivots through the LAN address.) */
+TEST(keyless_subnet_repeats_validates_and_requires_loopback_keyless) {
+    CHECK_EQ(parse_fresh({ "--loopback-keyless", "--keyless-subnet", "192.168.1.1" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--loopback-keyless", "--keyless-subnet", "192.168.1.0/33" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--loopback-keyless", "--keyless-subnet", "lan.internal/24" }), RAD_E_INVAL);
+    /* The pairing: subnets alone are refused, with the flag the same list parses. */
+    CHECK_EQ(parse_fresh({ "--keyless-subnet", "192.168.1.0/24" }), RAD_E_INVAL);
+    Config c;
+    CHECK_EQ(parse({ "--loopback-keyless", "--keyless-subnet", "192.168.1.0/24",
+                     "--keyless-subnet", "fd00::/64" }, &c), 0);
+    REQUIRE(c.keyless_subnets.size() == 2);
+    CHECK(c.keyless_subnets[0] == "192.168.1.0/24" && c.keyless_subnets[1] == "fd00::/64");
+    /* The flag alone is yesterday's posture: no subnets, nothing widened. */
+    Config d;
+    CHECK_EQ(parse({ "--loopback-keyless" }, &d), 0);
+    CHECK(d.keyless_subnets.empty());
+}
+
 /* A flag written last with no argument is refused rather than reading past argv. */
 TEST(a_flag_missing_its_argument_is_refused_rather_than_read_past) {
     Config c;
@@ -740,6 +761,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--allow-host", { "box" } },
         { "--keep-token", { "<td>" } },
         { "--trusted-proxy", { "127.0.0.0/8" } },
+        { "--keyless-subnet", { "192.168.1.0/24", "--loopback-keyless" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--control-vector", { "off" } },
         { "--control-vector-file", { "/v/mine.gguf" } },

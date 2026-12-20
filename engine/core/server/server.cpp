@@ -133,7 +133,8 @@ bool Server::operator_admitted(const HttpRequest& req) const {
 bool Server::local_operator(const HttpRequest& req) const {
     /* The three-leg rule itself lives beside the request it reads (server::local_operator,
      * http.cpp) so the fleet's front applies the very same one. */
-    return server::local_operator(req, opt_.host, opt_.local_hosts, opt_.keyless_remote_access);
+    return server::local_operator(req, opt_.host, opt_.local_hosts, opt_.keyless_remote_access,
+                                  opt_.keyless_subnets);
 }
 
 Server::~Server() { stop(); }
@@ -361,6 +362,7 @@ int Server::run() {
     t.cors = opt_.cors;
     t.keyless_remote_access = opt_.keyless_remote_access;
     t.loopback_keyless = opt_.loopback_keyless;
+    t.keyless_subnets = opt_.keyless_subnets;
     t.local_hosts = opt_.local_hosts;
     t.read_timeout_s = opt_.read_timeout_s;
     t.write_timeout_s = opt_.write_timeout_s;

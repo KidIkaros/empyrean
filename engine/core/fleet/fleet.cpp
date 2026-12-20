@@ -93,6 +93,7 @@ server::TransportOptions transport_options(const FleetConfig& fc,
     t.cors = c.cors;
     t.keyless_remote_access = c.keyless_remote_access;
     t.loopback_keyless = c.loopback_keyless;
+    t.keyless_subnets = c.keyless_subnets;
     t.local_hosts = c.allow_hosts;
     t.read_timeout_s = c.http_read_timeout_s;
     t.write_timeout_s = c.http_write_timeout_s;
@@ -769,6 +770,7 @@ private:
         std::vector<std::string> allow_hosts;
         bool                     keyless_remote_access = false;
         bool                     loopback_keyless = false;
+        std::vector<std::string> keyless_subnets;
     };
     struct View {
         std::vector<Group> groups;
@@ -843,7 +845,7 @@ Fleet::Fleet(FleetConfig fc)
       op_{ fc_.models.front().cfg.host, fc_.models.front().cfg.api_key,
            fc_.models.front().cfg.port,
            fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access,
-           fc_.models.front().cfg.loopback_keyless },
+           fc_.models.front().cfg.loopback_keyless, fc_.models.front().cfg.keyless_subnets },
       caps_cache_(fc_.capabilities_cache),
       card_headroom_mib_(fc_.card_headroom_mib),
       host_floor_(fc_.host_floor_mib * kMiB),
@@ -4481,7 +4483,8 @@ bool Fleet::operator_ok(const server::HttpRequest& q) const {
     const bool keyed = !op_.api_key.empty() || (keyring_ && keyring_->size() > 0);
     if (keyed)
         return q.auth_scope == server::KeyScope::operator_ || q.raw_peer.empty();
-    return server::local_operator(q, op_.host, op_.allow_hosts, op_.keyless_remote_access);
+    return server::local_operator(q, op_.host, op_.allow_hosts, op_.keyless_remote_access,
+                                  op_.keyless_subnets);
 }
 
 void Fleet::add_routes() {
@@ -4556,6 +4559,8 @@ void Fleet::add_routes() {
         const auto lan = server::lan_addresses();
         json lan_arr = json::array();
         for (const std::string& a : lan) lan_arr.push_back(a);
+        json subnets_arr = json::array();
+        for (const std::string& s : op_.keyless_subnets) subnets_arr.push_back(s);
         const bool wildcard = access_host_wildcard(op_.host);
         json body = {
             { "bind_host", op_.host },
@@ -4563,6 +4568,7 @@ void Fleet::add_routes() {
             { "keyed", keyed },
             { "keyless_remote_access", op_.keyless_remote_access },
             { "loopback_keyless", op_.loopback_keyless },
+            { "keyless_subnets", subnets_arr },
             { "wildcard", wildcard },
             { "lan_addresses", lan_arr },
             { "reach", access_reach(op_.host) },

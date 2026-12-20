@@ -50,21 +50,53 @@ std::string HttpRequest::param(const std::string& k, const std::string& def) con
     return q == query.end() ? def : q->second;
 }
 
-bool HttpRequest::peer_is_loopback() const {
-    /* The socket, never the attributed peer: `peer` is whatever a vouched proxy said, and a
-     * guard that read it would let a proxy hand out loopback to the world. */
-    if (raw_peer.empty()) return true;
-    /* "addr:port", where an IPv6 address carries colons of its own: the port is after the last. */
+/* The socket peer's address alone: "addr:port" carries the port after the last colon (an IPv6
+ * address has colons of its own, and its bracketed form strips), and the in-process request —
+ * no socket at all — has none. */
+static std::string socket_addr(const std::string& raw_peer) {
     const size_t colon = raw_peer.rfind(':');
     std::string addr = colon == std::string::npos ? raw_peer : raw_peer.substr(0, colon);
     if (addr.size() >= 2 && addr.front() == '[' && addr.back() == ']')
         addr = addr.substr(1, addr.size() - 2);
+    return addr;
+}
+
+bool HttpRequest::peer_is_loopback() const {
+    /* The socket, never the attributed peer: `peer` is whatever a vouched proxy said, and a
+     * guard that read it would let a proxy hand out loopback to the world. */
+    if (raw_peer.empty()) return true;
+    const std::string addr = socket_addr(raw_peer);
     in_addr v4{};
     if (inet_pton(AF_INET, addr.c_str(), &v4) == 1) return (ntohl(v4.s_addr) >> 24) == 127;
     in6_addr v6{};
     if (inet_pton(AF_INET6, addr.c_str(), &v6) != 1) return false;
     if (IN6_IS_ADDR_LOOPBACK(&v6)) return true;
     return IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127;
+}
+
+bool HttpRequest::peer_in_cidrs(const std::vector<std::string>& cidrs) const {
+    if (raw_peer.empty()) return false;   /* the in-process request is loopback's case, not a net's */
+    std::string addr = socket_addr(raw_peer);
+    /* A server bound to :: presents v4 clients as v4-mapped v6 sockets; read the v4 peer it is,
+     * so the operator's v4 network matches whichever family the socket arrived in. */
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, addr.c_str(), &v6) == 1 && IN6_IS_ADDR_V4MAPPED(&v6)) {
+        char buf[INET_ADDRSTRLEN];
+        in_addr v4{};
+        std::memcpy(&v4, v6.s6_addr + 12, 4);
+        if (inet_ntop(AF_INET, &v4, buf, sizeof(buf))) addr = buf;
+    }
+    for (const std::string& c : cidrs)
+        if (ip_in_cidr(addr, c)) return true;
+    return false;
+}
+
+bool HttpRequest::host_in_cidrs(const std::vector<std::string>& cidrs) const {
+    const std::string h = host_authority();
+    if (h.empty()) return false;
+    for (const std::string& c : cidrs)
+        if (ip_in_cidr(h, c)) return true;
+    return false;
 }
 
 std::vector<std::string> lan_addresses() {
@@ -696,13 +728,20 @@ bool HttpRequest::host_is_loopback() const {
  * form; the fleet's front calls this one directly (fleet.cpp).
  * With `keyless_remote_access` the socket and Host legs are skipped for read-only (GET/HEAD)
  * dashboard and status routes only (a trusted LAN, no key): mutating endpoints (POST/PUT/DELETE)
- * still require loopback or an API key, and the foreign-Origin refusal is kept on every route. */
+ * still require loopback or an API key, and the foreign-Origin refusal is kept on every route.
+ * With `keyless_subnets` the socket leg also passes a peer inside one of the listed networks and
+ * the Host leg also passes a numeric literal inside one — a client on the trusted subnet is the
+ * operator exactly as a loopback one is, under the same foreign-Origin refusal. */
 bool local_operator(const HttpRequest& req, const std::string& bind_host,
-                    const std::vector<std::string>& local_hosts, bool keyless_remote_access) {
+                    const std::vector<std::string>& local_hosts, bool keyless_remote_access,
+                    const std::vector<std::string>& keyless_subnets) {
     if (req.is_cross_origin()) return false;
     if (keyless_remote_access && (req.method == "GET" || req.method == "HEAD")) return true;
-    if (!req.peer_is_loopback()) return false;
+    if (!req.peer_is_loopback() && !req.peer_in_cidrs(keyless_subnets)) return false;
     if (req.host_is_loopback()) return true;
+    /* The subnet client's own Host leg: the box reached by its LAN address literal. Only a
+     * numeric literal ever passes — a rebinding page cannot put one in a browser's Host. */
+    if (req.host_in_cidrs(keyless_subnets)) return true;
     const std::string host = req.host_authority();
     if (host.empty()) return false;   /* a socket always carries a Host; the in-process case
                                          passed host_is_loopback on its empty peer */
@@ -1011,7 +1050,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         probe.method = hreq.method;
         fill_peers(probe, hreq);
         for (auto& h : hreq.headers) probe.headers[h.first] = h.second;
-        return local_operator(probe, o.host, o.local_hosts, false);
+        return local_operator(probe, o.host, o.local_hosts, false, o.keyless_subnets);
     };
 
     /* What a request must pass before its body is read, so a refused one never has it buffered. */

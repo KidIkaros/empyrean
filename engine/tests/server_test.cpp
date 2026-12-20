@@ -3263,6 +3263,68 @@ TEST(local_operator_reads_all_three_legs) {
     CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, "0.0.0.0"));
 }
 
+/* --keyless-subnet widens the same admit to the trusted network: a subnet peer is the operator
+ * exactly as a loopback one, under the same three legs — the Origin refusal is untouched, and
+ * the Host must still name the box, where an IP literal inside a keyless subnet counts (the way
+ * the box's own LAN address passes). Nothing widens while the list is empty. */
+TEST(local_operator_with_keyless_subnets_admits_the_trusted_network) {
+    const std::vector<std::string> pinned = {"box.example"};
+    const std::vector<std::string> subnets = {"192.168.1.0/24"};
+    auto ask = [&](const char* peer, const char* host, const char* origin,
+                   const std::vector<std::string>& nets) {
+        HttpRequest q;
+        q.peer = q.raw_peer = peer;
+        if (host) q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        return local_operator(q, "0.0.0.0", pinned, false, nets);
+    };
+    /* The production case: a laptop on the home subnet reaching the box by its LAN address. */
+    CHECK(ask("192.168.1.20:50122", "192.168.1.200:8098", nullptr, subnets));
+    CHECK(ask("192.168.1.20:50122", "192.168.1.200", nullptr, subnets));
+    /* The box dialling its own LAN address is a subnet peer too — the source address of a
+     * local delivery is the interface's own, not loopback. */
+    CHECK(ask("192.168.1.200:50122", "192.168.1.200:8098", nullptr, subnets));
+    /* A v4-mapped v6 socket reads as the v4 peer it is (a server bound to :: presents one). */
+    CHECK(ask("[::ffff:192.168.1.20]:50122", "192.168.1.200:8098", nullptr, subnets));
+    /* Subnet peer, loopback host: each leg reads on its own, and this one passes the first. */
+    CHECK(ask("192.168.1.20:50122", "localhost:8098", nullptr, subnets));
+    /* A pinned --allow-host name answers for subnet peers exactly as for loopback ones. */
+    CHECK(ask("192.168.1.20:50122", "box.example:8098", nullptr, subnets));
+
+    /* The Host leg still refuses what does not name the box: a rebinding page's own name, a
+     * foreign IP literal, no Host at all. */
+    CHECK(!ask("192.168.1.20:50122", "evil.test:8098", nullptr, subnets));
+    CHECK(!ask("192.168.1.20:50122", "10.0.0.5:8098", nullptr, subnets));
+    CHECK(!ask("192.168.1.20:50122", nullptr, nullptr, subnets));
+    /* A peer OUTSIDE the subnets is no operator, however it names itself — the host leg alone
+     * can never admit: the socket is the first leg read. */
+    CHECK(!ask("10.0.0.20:50122", "192.168.1.200:8098", nullptr, subnets));
+    CHECK(!ask("192.168.2.20:50122", "192.168.1.200:8098", nullptr, subnets));
+    /* A foreign Origin never rides a subnet socket into a guard either — the browser on the
+     * trusted laptop is still a confusable deputy for a hostile page. */
+    CHECK(!ask("192.168.1.20:50122", "192.168.1.200:8098", "http://evil.test", subnets));
+    /* Empty list widens nothing: yesterday's posture exactly. */
+    CHECK(!ask("192.168.1.20:50122", "192.168.1.200:8098", nullptr, {}));
+    /* The loopback admit itself is unchanged by the list. */
+    CHECK(ask("127.0.0.1:50122", "localhost:8098", nullptr, subnets));
+}
+
+/* Families must agree in both legs: an IPv6 subnet does not admit IPv4 peers whose bytes it
+ * happens to embed, and a v6 literal Host matches a v6 subnet only. */
+TEST(keyless_subnet_matching_is_family_exact) {
+    const std::vector<std::string> v6net = {"fd00::/64"};
+    auto ask = [&](const char* peer, const char* host, const std::vector<std::string>& nets) {
+        HttpRequest q;
+        q.peer = q.raw_peer = peer;
+        if (host) q.headers["Host"] = host;
+        return local_operator(q, "0.0.0.0", {}, false, nets);
+    };
+    CHECK(ask("[fd00::20]:50122", "[fd00::200]:8098", v6net));
+    CHECK(!ask("192.168.1.20:50122", "192.168.1.200:8098", v6net));
+    CHECK(!ask("[fd00::20]:50122", "192.168.1.200:8098", v6net));   /* host family disagrees */
+    CHECK(!ask("[fe80::20]:50122", "[fe80::200]:8098", v6net));     /* outside the network */
+}
+
 /* The keyless remote switch (a trusted LAN, no key) drops the socket and Host legs for read-only
  * (GET/HEAD) dashboard and status routes only, keeps the Origin leg on every route, and keeps
  * mutating methods (POST/PUT/DELETE) restricted to loopback. */

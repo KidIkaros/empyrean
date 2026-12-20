@@ -1578,6 +1578,12 @@ struct Config {
      * clients; on a multi-user box the flag hands every local user the keys -- the config
      * file is 0600 to one user, loopback is not. */
     bool loopback_keyless = false;
+    /* --keyless-subnet, repeatable: CIDRs whose peers count as the local operator exactly as
+     * loopback peers do, under the same three legs (no foreign Origin, and a Host that names
+     * the box — an IP literal inside one of these subnets counts, which is how the box's own
+     * LAN address passes). For the trusted home subnet whose clients should never need a key;
+     * the mesh ingress never reads it, and an empty list (the default) widens nothing. */
+    std::vector<std::string> keyless_subnets;
     /* --mesh-port: ADR-0076's mesh ingress — a second listener on 127.0.0.1 carrying tunnel-
      * forwarded mesh traffic, where socket identity grants nothing and scope comes only from
      * bearer keys or pin attestation. 0 (the default) is no ingress: single-listener serving,

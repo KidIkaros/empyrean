@@ -325,6 +325,9 @@ struct ServerOptions {
     bool        keyless_remote_access = false;
     /* Config::loopback-keyless: the key gate counts the local operator as authenticated. */
     bool        loopback_keyless = false;
+    /* Config::keyless_subnets: networks whose peers count as the local operator under the same
+     * three legs as loopback. Empty widens nothing; the mesh ingress never reads it. */
+    std::vector<std::string> keyless_subnets;
     /* --trusted-proxy: CIDRs whose sockets may name the client behind them via X-Forwarded-For.
      * Attribution for the log; no guard reads it. See TransportOptions::trusted_proxies. */
     std::vector<std::string> trusted_proxies;

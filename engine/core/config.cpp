@@ -1445,6 +1445,21 @@ const std::vector<ConfigOpt>& config_opts() {
                     c->trusted_proxies.emplace_back(v); return true;
                 },
                 [](const Config& c) { return joined_vec(c.trusted_proxies, "no socket vouches for a caller"); }),
+        opt_custom("--keyless-subnet", "CIDR",
+                "a network whose peers count as the local operator exactly as loopback peers do,\n"
+                "                                    under the same three legs: no foreign Origin, and a Host naming the box\n"
+                "                                    (an IP literal inside one of these subnets passes — the box's own LAN\n"
+                "                                    address is the expected case). For the trusted subnet whose clients\n"
+                "                                    should never need a key. The mesh ingress never reads it; repeatable",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (!server::cidr_valid(v)) {
+                        RAD_ERR("--keyless-subnet takes a numeric network with a prefix length, like "
+                                "192.168.1.0/24 or fd00::/64 (no brackets, no bare address), got '%s'", v);
+                        return false;
+                    }
+                    c->keyless_subnets.emplace_back(v); return true;
+                },
+                [](const Config& c) { return joined_vec(c.keyless_subnets, "loopback peers only"); }),
         opt_custom("--served-model-name", "NAME",
                 "the model id /v1/models lists and responses carry; default the container's name",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
@@ -1969,6 +1984,18 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("%s and --api-key (server.api-key / server.api-key-env) are both set: the "
                 "first opens every keyless loopback-only route to remote clients and only makes "
                 "sense with no API key; remove one of them", g_keyless_remote_flag);
+        return RAD_E_INVAL;
+    }
+
+    /* keyless-subnet widens the one keyless admit loopback-keyless switches on; without it the
+     * list is dead config. And the reverse reading — subnets keyless but loopback keyed — is no
+     * boundary at all: a local user reaches the box by its LAN address and becomes a subnet
+     * peer at will. Either way the pairing is a misunderstanding, so say so and stop. */
+    if (!c->keyless_subnets.empty() && !c->loopback_keyless) {
+        RAD_ERR("--keyless-subnet is set without --loopback-keyless: the subnets widen the one "
+                "keyless admit that flag switches on, and a subnet-only admit is no boundary "
+                "(a local user pivots through the box's LAN address); set loopback-keyless or "
+                "remove the subnets");
         return RAD_E_INVAL;
     }
 

@@ -96,6 +96,7 @@ TEST(keep_token_is_a_per_model_list) {
 TEST(server_and_memory_keys_reach_every_model) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("server:\n  host: \"::\"\n  port: 8123\n  log: debug\n  allow-host: [a.example, b.example]\n"
+                  "  loopback-keyless: true\n  keyless-subnet: [192.168.1.0/24]\n"
                   "memory:\n  gpu-headroom-mib: 160\n  host-mib: 4096\n  disk-tier: /var/cache/r\n"
                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n", &fc), RAD_OK);
     CHECK_EQ(fc.models.size(), 2u);
@@ -104,6 +105,9 @@ TEST(server_and_memory_keys_reach_every_model) {
         CHECK_EQ(m.cfg.port, 8123);
         CHECK_EQ(m.cfg.allow_hosts.size(), 2u);
         CHECK_EQ(m.cfg.gpu_headroom_mib, 160);
+        CHECK(m.cfg.loopback_keyless);
+        REQUIRE_EQ(m.cfg.keyless_subnets.size(), 1u);
+        CHECK_EQ(m.cfg.keyless_subnets[0], "192.168.1.0/24");
         CHECK_EQ(m.cfg.given.at("--port"), "server.port");
         CHECK_EQ(m.cfg.given.at("--gpu-headroom-mib"), "memory.gpu-headroom-mib");
     }

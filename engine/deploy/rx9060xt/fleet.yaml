@@ -1,16 +1,24 @@
 server:
   # LAN bind (2026-12-19, operator directive): the fleet is a network service — clients
-  # configure the LAN address directly, no invisible indirection. Keyless admission is
-  # peer-scoped in the transport (loopback peers only), so this opens nothing unauthenticated:
-  # every non-loopback client presents a ring key, exactly what the keyring is for.
+  # configure the LAN address directly, no invisible indirection.
   host: 0.0.0.0
   port: 8098
   capabilities-cache: ${RADIANCE_STATE_DIR}/capabilities-cache.json
   memory-url: http://127.0.0.1:18100
   # the keyless local operator is the adjudicated posture (2026-12-18, post-migration
-  # reversal): single-user box — loopback PEERS need no key, everything else does.
+  # reversal): single-user box — loopback PEERS need no key.
   # the browser drive-by defense holds independently of either.
   loopback-keyless: true
+  # trusted-subnet posture (2026-12-20, operator directive): "if broadcast through subnet
+  # (192.168.1.200) we can make keys optional — I dont think anyone on my network would do
+  # anything malicious, and that would be the easisest way to connect." Home-LAN peers count
+  # as the local operator under the same three legs as loopback (no foreign Origin, a Host
+  # naming the box — the LAN IP literal passes). What this does NOT change: tailnet-direct
+  # clients stay keyed (100.64.0.0/10 is not listed), and the mesh ingress never reads this —
+  # socket identity grants nothing there whatever it carries. Anyone who joins the home wifi
+  # IS a full operator here; that is the operator's accepted risk for the easiest connection.
+  keyless-subnet:
+    - 192.168.1.0/24
   # ADR-0076: the mesh ingress — radcore's tunnel target. never keyless; scope comes only
   # from pin attestation or bearer keys. mesh peers authenticate by handshake identity.
   mesh-port: 8099
