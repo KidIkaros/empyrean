@@ -64,6 +64,25 @@
 - Writes are atomic (`.tmp`+fsync+rename), 0600, ownership/mode-validated before reading; loads verify checksums and fall back to cold start on any corruption. If shutdown dies after the write but before the rename, a complete `.tmp` is a recovery candidate and the checksum decides; a partial one is never trusted.
 - CRITICAL: `prefix-cache-save` without `prefix-cache-mib` saves nothing (no host tier) — the engine warns at runtime. Doctor checks this pairing in fleet.yaml.
 
+## KEYS RETIRED — operator directive 2026-12-19, do not re-key, do not re-litigate
+
+The operator's words: "drop the keys, you have no business making locks for this anymore."
+The production fleet now runs fully keyless: the static key is commented out of
+~/.config/empyrean/fleet.env and the keyring file is retired to
+~/.cache/empyrean/keyring.json.retired-20261219 (renamed, not deleted — the material
+is inert history, the engine reads only the canonical path). `keyed: false` in
+/admin/access is the correct, operator-adjudicated state. The keyring machinery
+remains in the codebase but MUST NOT be reactivated in production: do not mint
+through the dashboard keys panel or the TUI keyring surface, and do not restore
+the env key — a single minted key flips keyed() back true and the operator is
+locked out of his own models again, which is exactly what he ordered removed.
+In the unkeyed world: inference answers every TCP-reachable path (loopback, LAN,
+tailnet) with no credential; admin routes answer local_operator (loopback +
+keyless subnets, three-legged). The mesh ingress is unaffected — pin attestation
+never involved bearer keys. Threat-model consequence the operator accepted: any
+device on the home wifi or tailnet can run inference; fleet control stays
+loopback+LAN by topology, not by credential.
+
 ## Keyring production posture (migrated 2026-12-18, commit 21c91b87)
 
 - SUPERSEDED, kept as history: this section's migration-day first bullet said
