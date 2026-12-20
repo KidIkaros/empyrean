@@ -49,7 +49,7 @@ function telemetryValue(mode: TelemetryMode): string {
 
 function telemetryDetail(mode: TelemetryMode): string {
   if (mode === "passive") {
-    return "Passive mode never probes Empyrean over HTTP automatically. empyrean-tui uses sysfs GPU data, process/PID state, and local logs only. Manual diagnostics still probe when you explicitly run them."
+    return "Passive mode never probes Empyrean over HTTP automatically. empyrean uses sysfs GPU data, process/PID state, and local logs only. Manual diagnostics still probe when you explicitly run them."
   }
   if (mode === "debug") {
     return "Debug mode keeps authenticated API telemetry at a fast 1.2 second cadence and is intended for active troubleshooting. It can expose timing noise and should not be the everyday mode."
@@ -59,10 +59,10 @@ function telemetryDetail(mode: TelemetryMode): string {
 
 function keySourceLabel(cfg: RadTuiUserConfig): string {
   const resolved = resolveRadianceApiKeyDetail(cfg.apiKey)
-  if (resolved.source === "configured") return "empyrean-tui config"
+  if (resolved.source === "configured") return "empyrean config"
   if (resolved.source === "process-env") return "process env"
   if (resolved.source === "fleet-env") return "fleet.env"
-  if (resolved.source === "radtui-env") return "empyrean-tui env"
+  if (resolved.source === "radtui-env") return "empyrean env"
   return "missing"
 }
 
@@ -82,7 +82,7 @@ function memoryDetail(tel: TelemetrySnapshot | null): string {
     return "Long-term memory state has not been probed yet. When the fleet reports it, this row shows whether chat is memory-augmented and what the archive holds."
   }
   if (!mem.configured) {
-    return "Empyrean serves chat statelessly: nothing is remembered across requests. Long-term memory is enabled by declaring server.memory-url in fleet.yaml (text surgery only) and running scripts/rad-memory serve on this machine. empyrean-tui does not edit fleet.yaml for you."
+    return "Empyrean serves chat statelessly: nothing is remembered across requests. Long-term memory is enabled by declaring server.memory-url in fleet.yaml (text surgery only) and running scripts/rad-memory serve on this machine. empyrean does not edit fleet.yaml for you."
   }
   if (!mem.reachable) {
     return `The fleet declares memory at ${mem.url} but the sidecar cannot be reached, so requests are serving WITHOUT memory right now. Start it with scripts/rad-memory serve; serving is never blocked by memory being down.`
@@ -119,7 +119,7 @@ export function buildSettingsRows(cfg: RadTuiUserConfig, st: SettingsState, tel:
       section: "General",
       label: "Agent control socket",
       value: `${cfg.agentAccess} · next launch`,
-      detail: "Controls the local automation socket. full allows agents to act, readonly permits snapshots but denies actions, and off does not open the socket. Changing it is saved now and applies when empyrean-tui starts again.",
+      detail: "Controls the local automation socket. full allows agents to act, readonly permits snapshots but denies actions, and off does not open the socket. Changing it is saved now and applies when empyrean starts again.",
     },
     {
       id: "bind-mode",

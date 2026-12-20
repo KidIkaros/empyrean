@@ -31,14 +31,18 @@ import {
 } from "node:fs"
 import { basename as pathBasename, join as pathJoin } from "node:path"
 import {
+  assessFleetUnit,
   buildEndpointInfo,
   buildOmhConfigSnippets,
   canUseNativeFleetForPreset,
+  captureFleetUnitShow,
   deriveLanSubnet,
   discoverConvertSources,
   discoverPresets,
   discoverRecipes,
   type DoctorCheck,
+  fetchAccessPosture,
+  formatAuthTeaching,
   formatShortVallumPin,
   generateSystemdUnit,
   loadBenchScorecard,
@@ -49,6 +53,7 @@ import {
   readLogTail,
   reloadFleetApi,
   resolveBindHost,
+  resolveFleetModelTarget,
   runDoctorChecks,
   runRadAutotune,
   testRadianceApi,
@@ -287,7 +292,7 @@ export async function cmdDoctor(cfg: RadTuiUserConfig, asJson: boolean): Promise
   }
 
   const useColor = Boolean(process.stdout.isTTY)
-  console.log(colorize(useColor, C.bold, "Empyrean Diagnostics (empyrean-tui doctor)\n"))
+  console.log(colorize(useColor, C.bold, "Empyrean Diagnostics (empyrean doctor)\n"))
   for (const ch of checks) {
     const badge =
       ch.status === "pass"
@@ -325,6 +330,13 @@ export async function cmdStatus(cfg: RadTuiUserConfig, asJson: boolean, fullPin 
   const usedGB = (tel.vramUsedBytes / 1024 ** 3).toFixed(2)
   const totalGB = (tel.vramTotalBytes / 1024 ** 3).toFixed(2)
   console.log(`Server      : ${tel.apiReady ? "READY" : tel.serverRunning ? "STARTING" : "STOPPED"}${tel.serverPid ? ` (PID ${tel.serverPid})` : ""}`)
+  {
+    const unit = assessFleetUnit(await captureFleetUnitShow())
+    if (unit.startLimited) {
+      console.log(`⚠ SUPERVISION : systemd rate-limited ${PATHS.fleetUnit} — auto-restart is OFF, the fleet will NOT self-heal.`)
+      console.log(`                Fix: systemctl --user reset-failed ${PATHS.fleetUnit} && empyrean start`)
+    }
+  }
   if (tel.serverRunning) {
     console.log(`Target      : ${tel.loadedModelId || tel.serverTarget}`)
     const listenLabel =
@@ -392,7 +404,8 @@ export async function cmdUrl(cfg: RadTuiUserConfig): Promise<number> {
   console.log(`  Anthropic Base    : ${info.anthropicBaseUrl}  (/v1/messages -> ${info.anthropicMessagesUrl})`)
   console.log(`  Web Dashboard     : ${info.dashboardUrl}`)
   console.log(`  Active Model ID   : ${info.modelId}`)
-  console.log(`  Auth Header       : ${info.apiKey ? "Authorization: Bearer $RADIANCE_API_KEY" : "None (local only)"}`)
+  const posture = tel.serverRunning ? await fetchAccessPosture(info.port, info.apiKey || cfg.apiKey || "") : null
+  console.log(`  Auth              : ${formatAuthTeaching(posture)}`)
   console.log("\nLocal OMH / Hermes command:")
   console.log(`  ${info.localOmhCmd}`)
   console.log("\nSecond Workstation OMH / Hermes command:")
@@ -405,7 +418,7 @@ export async function cmdUrl(cfg: RadTuiUserConfig): Promise<number> {
 export async function cmdTest(cfg: RadTuiUserConfig): Promise<number> {
   const tel = await pollTelemetry(cfg.port, cfg.apiKey, cfg.vallum.binPath, cfg.portlessName)
   if (!tel.serverRunning && !tel.healthOk) {
-    console.error(`Empyrean does not appear to be running on port ${cfg.port}. Start it with: empyrean-tui start qwen38`)
+    console.error(`Empyrean does not appear to be running on port ${cfg.port}. Start it with: empyrean start`)
     return 1
   }
   const spin = process.stdout.isTTY ? spinner({ message: "Testing /health, /v1/models, /stats, and live inference..." }) : null
@@ -594,8 +607,8 @@ export async function cmdStart(cfg: RadTuiUserConfig, args: string[]): Promise<n
         : `sudo ufw allow in on tailscale0 to any port ${info.port} proto tcp`
     console.log(`  Firewall hint    : if remote times out, run '${fwRule}'`)
   }
-  console.log(`  Run OMH now      : empyrean-tui omh`)
-  console.log(`  Stop cleanly     : empyrean-tui stop`)
+  console.log(`  Run OMH now      : empyrean omh`)
+  console.log(`  Stop cleanly     : empyrean stop`)
   return 0
 }
 
@@ -706,7 +719,7 @@ export async function cmdOmh(cfg: RadTuiUserConfig, args: string[]): Promise<num
   if (!wasAlreadyRunning && !keepAlive) {
     await cleanup()
   } else {
-    console.log("\nRadiance left running in background (stop anytime with 'empyrean-tui stop').")
+    console.log("\nRadiance left running in background (stop anytime with 'empyrean stop').")
   }
   return rc
 }
@@ -770,7 +783,7 @@ export async function cmdSearch(args: string[]): Promise<number> {
             : "[HF->RAD]     "
       console.log(`  ${badge}  ${h.id.padEnd(48)}  ♥ ${String(h.likes).padStart(4)}  ↓ ${h.downloads}`)
     }
-    console.log("\nDownload & auto-convert with:  empyrean-tui download <repo-id>")
+    console.log("\nDownload & auto-convert with:  empyrean download <repo-id>")
     return 0
   } catch (err) {
     console.error(`HF search failed: ${String(err)}`)
@@ -810,7 +823,7 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
   }
 
   if (!repoId) {
-    console.error("Usage: empyrean-tui download <org/repo> [--file FILE] [--recipe NAME] [--ctx N] [--no-convert] [--dest DIR] [--dry-run]")
+    console.error("Usage: empyrean download <org/repo> [--file FILE] [--recipe NAME] [--ctx N] [--no-convert] [--dest DIR] [--dry-run]")
     return 1
   }
 
@@ -890,7 +903,7 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
     })
     if (existing) {
       console.log(`\nAlready installed: ${existing.friendlyName} (${existing.radPath})`)
-      console.log(`Serve directly with: empyrean-tui start ${existing.id}`)
+      console.log(`Serve it through the fleet: empyrean autotune ${existing.radPath} --apply, then empyrean fleet choose ${existing.id}`)
       console.log("Pass --force to download anyway.")
       return 0
     }
@@ -905,7 +918,7 @@ export async function cmdDownload(cfg: RadTuiUserConfig, args: string[]): Promis
       onDone: (res) => {
         console.log(`\n${res.ok ? "✔" : "✖"} ${res.message}`)
         if (res.ok && res.finalRadPath && !dryRun) {
-          console.log(`  Serve now with:  empyrean-tui start ${res.finalRadPath}`)
+          console.log(`  Serve it through the fleet:  empyrean autotune ${res.finalRadPath} --apply`)
         }
         resolve(res.code)
       },
@@ -1049,7 +1062,7 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
     if (reload !== 0) return reload
     const enable = await runScriptCommand("systemctl", ["--user", "enable", unitName])
     if (enable !== 0) return enable
-    console.log(`Enabled ${unitName}. Start when ready with: empyrean-tui service start`)
+    console.log(`Enabled ${unitName}. Start when ready with: empyrean service start`)
     console.log(
       `Optional API key: printf 'RADIANCE_API_KEY=your-secret\\n' > ${PATHS.envFile} && chmod 600 ${PATHS.envFile}`,
     )
@@ -1058,7 +1071,7 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
 
   if (sub === "start") {
     if (!fsExists(unitPath)) {
-      console.error(`Service unit not installed (${unitPath}). Run: empyrean-tui service install`)
+      console.error(`Service unit not installed (${unitPath}). Run: empyrean service install`)
       return 1
     }
     return runScriptCommand("systemctl", ["--user", "start", unitName])
@@ -1070,7 +1083,7 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
 
   if (sub === "status") {
     if (!fsExists(unitPath)) {
-      console.log(`Service unit not installed (${unitPath}). Run 'empyrean-tui service install' to set it up.`)
+      console.log(`Service unit not installed (${unitPath}). Run 'empyrean service install' to set it up.`)
       return 1
     }
     return runScriptCommand("systemctl", ["--user", "status", unitName, "--no-pager"])
@@ -1087,7 +1100,7 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
   }
 
   console.error(
-    "Usage: empyrean-tui service install|start|stop|status|uninstall [--fleet] [--preset id] [--tailnet|--lan|--localhost] [--port N]",
+    "Usage: empyrean service install|start|stop|status|uninstall [--fleet] [--preset id] [--tailnet|--lan|--localhost] [--port N]",
   )
   return 1
 }
@@ -1110,6 +1123,28 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
     return 1
   }
 
+/** Shared target resolution for fleet verbs: canonical ids are long, so exact match
+ * first, then unique prefix, then unique substring — ambiguity lists candidates and
+ * refuses, never guesses. Falls back to the raw target only when the fleet projection
+ * is unavailable (server decides then — its error will be honest). */
+function resolveFleetTargetOrReport(
+  tel: { fleet?: { models: Array<{ id: string }> } | null },
+  targetArg: string,
+): { ok: true; modelId: string } | { ok: false } {
+  const models = tel.fleet?.models ?? []
+  if (models.length === 0) return { ok: true, modelId: targetArg }
+  const resolution = resolveFleetModelTarget(models, targetArg)
+  if (resolution.kind === "match") return { ok: true, modelId: resolution.id }
+  if (resolution.kind === "ambiguous") {
+    console.error(`✖ '${targetArg}' is ambiguous — matches:`)
+    for (const c of resolution.candidates) console.error(`    ${c}`)
+    return { ok: false }
+  }
+  console.error(`✖ no fleet model matches '${targetArg}'. Known ids:`)
+  for (const mod of models) console.error(`    ${mod.id}`)
+  return { ok: false }
+}
+
   if (sub === "choose") {
     const targetArg = args[1]
     if (!targetArg) {
@@ -1117,8 +1152,9 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
       console.error("  The fleet's atomic switch: your choice pins, everything else retires gracefully.")
       return 1
     }
-    const matched = tel.fleet?.models.find((m) => m.id === targetArg || m.aliases.includes(targetArg))
-    const modelId = matched?.id ?? targetArg
+    const resolved = resolveFleetTargetOrReport(tel, targetArg)
+    if (!resolved.ok) return 1
+    const modelId = resolved.modelId
     console.log(`Choosing ${modelId} — pinning it, retiring the rest gracefully…`)
     const res = await manageFleetModel(cfg, tel, modelId, "choose")
     if (res.ok) {
@@ -1133,11 +1169,12 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
   if (sub === "warm" || sub === "load" || sub === "unload" || sub === "evict" || sub === "park") {
     const targetArg = args[1]
     if (!targetArg) {
-      console.error(`Usage: empyrean-tui fleet ${sub} <model-id-or-alias>`)
+      console.error(`Usage: empyrean fleet ${sub} <model-id>  (unique prefixes work: disciplined, inkling…)`)
       return 1
     }
-    const matched = tel.fleet?.models.find((m) => m.id === targetArg || m.aliases.includes(targetArg))
-    const modelId = matched?.id ?? targetArg
+    const resolved = resolveFleetTargetOrReport(tel, targetArg)
+    if (!resolved.ok) return 1
+    const modelId = resolved.modelId
     const action: "load" | "unload" | "park" =
       sub === "warm" || sub === "load" ? "load" : sub === "park" ? "park" : "unload"
     console.log(`${action === "load" ? "Warming" : action === "park" ? "Parking" : "Unloading"} ${modelId}...`)
@@ -1168,7 +1205,7 @@ export async function cmdFleet(cfg: RadTuiUserConfig, args: string[]): Promise<n
     return 0
   }
 
-  console.error("Usage: empyrean-tui fleet [status|warm <model>|unload <model>|park <model>|reload]")
+  console.error("Usage: empyrean fleet [status|warm <model>|unload <model>|park <model>|reload]")
   return 1
 }
 
@@ -1253,7 +1290,7 @@ export async function cmdModels(cfg: RadTuiUserConfig, args: string[]): Promise<
       console.log(`    ${p.radPath}`)
     }
   }
-  console.log(`\nConvertible HF/GGUF models on drives: ${compatSources.length} ready (${incompatCount} unsupported hidden · run 'empyrean-tui' -> Convert)`)
+  console.log(`\nConvertible HF/GGUF models on drives: ${compatSources.length} ready (${incompatCount} unsupported hidden · run 'empyrean' -> Convert)`)
   return 0
 }
 
@@ -1285,7 +1322,7 @@ export async function cmdAutotune(cfg: RadTuiUserConfig, args: string[]): Promis
   }
 
   if (!targetArg) {
-    console.error("Usage: empyrean-tui autotune <model.rad|preset-id> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx] [--json]")
+    console.error("Usage: empyrean autotune <model.rad|preset-id> [--apply] [--tune-kernels] [--target-ctx N] [--profile agent|fast|max-ctx] [--json]")
     return 1
   }
 
@@ -1460,7 +1497,7 @@ export async function cmdTunnel(cfg: RadTuiUserConfig, args: string[]): Promise<
   if (sub === "allow") {
     const pin = args[1] ?? ""
     if (!pin) {
-      console.error("Usage: empyrean-tui tunnel allow <vallum1:0007:...>")
+      console.error("Usage: empyrean tunnel allow <vallum1:0007:...>")
       return 1
     }
     const res = await allowVallumPeerPin(pin)
@@ -1492,7 +1529,7 @@ export async function cmdTunnel(cfg: RadTuiUserConfig, args: string[]): Promise<
   }
 
   console.error(
-    "Usage: empyrean-tui tunnel [status [--json] | allow <pin> | serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon] | connect <host:port> --peer <pin> [--listen 127.0.0.1:8098] | stop]",
+    "Usage: empyrean tunnel [status [--json] | allow <pin> | serve [--listen 0.0.0.0:9443] [--target 127.0.0.1:8098] [--daemon] | connect <host:port> --peer <pin> [--listen 127.0.0.1:8098] | stop]",
   )
   return 1
 }
@@ -1509,7 +1546,7 @@ export async function dispatchCliSubcommand(
     return { handled: true, exitCode: 0 }
   }
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log(`empyrean-tui ${readPkgVersion()}`)
+    console.log(`empyrean ${readPkgVersion()}`)
     return { handled: true, exitCode: 0 }
   }
   if (cmd === "guide") {

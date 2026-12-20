@@ -2749,7 +2749,7 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
       host = "127.0.0.1"
       isRemoteReachable = false
       bindWarning =
-        "Bound to 127.0.0.1 (localhost only) — expose via LAN (--lan), Tailscale (--tailnet), or 'empyrean-tui https enable'."
+        "Bound to 127.0.0.1 (localhost only) — expose via LAN (--lan), Tailscale (--tailnet), or 'empyrean https enable'."
     } else if (tel.serverHost === "127.0.0.1" && httpsTailnetUrl) {
       host = tel.tailscaleDnsName || tel.tailscaleIp || "127.0.0.1"
       isRemoteReachable = true
@@ -2775,7 +2775,7 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
     host = getDisplayHost(cfg.bindMode, tel)
     isRemoteReachable = false
     bindWarning =
-      "Server is stopped — pick a model or run 'empyrean-tui start qwen38 --lan'."
+      "Server is stopped — run 'empyrean start', then choose a model in the dashboard or with 'empyrean fleet choose <id>'."
   }
 
   const inferredFromTarget =
@@ -2800,13 +2800,15 @@ export function buildEndpointInfo(cfg: RadTuiUserConfig, tel: TelemetrySnapshot)
   const localOmhProfile = existsSync(omhDir) ? omhDir : PATHS.hermesHomeDefault
   const localBaseUrl = portlessBaseUrl || `http://${localProbeHost}:${port}/v1`
   const reasonSuffix = reasoningFlag ? ` ${reasoningFlag}` : ""
-  const keyArg = apiKey || "local"
+  // Never inline resolved key material into printed copy-paste commands: scrollback,
+  // tmux capture and screen shares are all leaks. The shell-expansion form works when
+  // pasted anywhere — real key when the operator sourced fleet.env, the harmless dummy
+  // otherwise (which keyless loopback/subnet accepts anyway).
+  const keyArg = "\"${RADIANCE_API_KEY:-local}\""
 
   const localOmhCmd = `HERMES_HOME=${localOmhProfile} hermes chat --provider custom --base-url ${localBaseUrl} --api-key ${keyArg} -m ${modelId}${reasonSuffix}`
   const remoteOmhCmd = `hermes chat --provider custom --base-url ${openAiBaseUrl} --api-key ${keyArg} -m ${modelId}${reasonSuffix}`
-  const curlCmd = apiKey
-    ? `curl ${openAiBaseUrl}/models -H "Authorization: Bearer ${apiKey}"`
-    : `curl ${openAiBaseUrl}/models`
+  const curlCmd = `curl ${openAiBaseUrl}/models -H "Authorization: Bearer \${RADIANCE_API_KEY:-local}"`
 
   return {
     host,
@@ -3047,23 +3049,20 @@ export function buildOmhConfigSnippets(
 
   const localYaml = [
     "# Add under custom_providers: in ~/.hermes/profiles/omh-tui/config.yaml",
+    "# No key_env: loopback inference is keyless by operator-adjudicated posture.",
     "  - name: Empyrean Local (RX 9060 XT)",
     `    base_url: ${localBase}`,
-    "    key_env: RADIANCE_API_KEY",
     `    model: ${info.modelId}`,
-    "",
-    "# Optional: expose live empyrean-tui controls via MCP under mcp_servers:",
-    "  empyrean-tui:",
-    "    command: empyrean-tui",
-    "    args:",
-    "      - mcp",
   ].join("\n")
 
   const remoteYaml = [
     "# On your second workstation (~/.hermes/profiles/omh-tui/config.yaml):",
+    "# Keyless when the traffic arrives through the vallum mesh tunnel or from a",
+    "# server.keyless-subnet network (the home LAN, in the production posture).",
+    "# Tailnet-DIRECT still needs a bearer key — uncomment and export it then:",
+    "#   key_env: RADIANCE_API_KEY",
     `  - name: Empyrean RX 9060 XT (${modeLabel})`,
     `    base_url: ${remoteBase}`,
-    "    key_env: RADIANCE_API_KEY",
     `    model: ${info.modelId}`,
     ...(needsMediumReasoning(info.modelId) ? ["# Note: set agent.reasoning_effort: medium or pass --reasoning medium"] : []),
   ].join("\n")
@@ -3072,7 +3071,8 @@ export function buildOmhConfigSnippets(
     localYaml,
     remoteYaml,
     notes: [
-      "Keys use env var RADIANCE_API_KEY instead of storing plaintext secrets in YAML.",
+      "Keys are optional by posture: loopback, the mesh tunnel, and keyless-subnet LANs need none.",
+      "Only tailnet-direct and foreign-network clients need a Bearer key (env RADIANCE_API_KEY).",
       reasoningNote,
     ],
   }
@@ -3410,6 +3410,141 @@ async function whichBin(name: string): Promise<boolean> {
   }
 }
 
+
+export interface SystemdUnitShow {
+  activeState: string
+  subState: string
+  result: string
+  nRestarts: number
+}
+
+/** Parse `systemctl --user show -p ActiveState,SubState,Result,NRestarts` key=value output. */
+export function parseSystemdShow(out: string): SystemdUnitShow {
+  const fields: Record<string, string> = {}
+  for (const line of out.split("\n")) {
+    const eq = line.indexOf("=")
+    if (eq > 0) fields[line.slice(0, eq).trim()] = line.slice(eq + 1).trim()
+  }
+  return {
+    activeState: fields.ActiveState ?? "",
+    subState: fields.SubState ?? "",
+    result: fields.Result ?? "",
+    nRestarts: Number.parseInt(fields.NRestarts ?? "0", 10) || 0,
+  }
+}
+
+export interface FleetUnitAssessment {
+  known: boolean
+  startLimited: boolean
+  failed: boolean
+  active: boolean
+  restarts: number
+}
+
+/** The cascade-death signature: systemd's start rate limit tripped, so the unit stays
+ * failed and auto-restart is OFF until someone runs reset-failed — the fleet looks
+ * merely "down" but will never self-heal. This is the state that confused the operator
+ * in the 2026-12-19 17:55 incident; surfacing it is the entire point. */
+export function assessFleetUnit(show: SystemdUnitShow | null): FleetUnitAssessment {
+  if (!show || !show.activeState) {
+    return { known: false, startLimited: false, failed: false, active: false, restarts: 0 }
+  }
+  const startLimited =
+    show.activeState === "failed" && (show.result === "start-limit-hit" || show.result === "start-limit")
+  return {
+    known: true,
+    startLimited,
+    failed: show.activeState === "failed",
+    active: show.activeState === "active",
+    restarts: show.nRestarts,
+  }
+}
+
+export async function captureFleetUnitShow(): Promise<SystemdUnitShow | null> {
+  try {
+    const execFileAsync = promisify(execFile)
+    const { stdout } = await execFileAsync(
+      PATHS.systemctlBin,
+      ["--user", "show", PATHS.fleetUnit, "-p", "ActiveState,SubState,Result,NRestarts"],
+      { timeout: 4000 },
+    )
+    return parseSystemdShow(stdout)
+  } catch {
+    return null
+  }
+}
+
+export type FleetTargetResolution =
+  | { kind: "match"; id: string }
+  | { kind: "ambiguous"; candidates: string[] }
+  | { kind: "none" }
+
+/** Canonical-id resolution for CLI verbs: exact first, then a unique prefix, then a
+ * unique substring — the operator types `disciplined`, never
+ * `qwen4-35b-a3b-disciplined-i4r`. Case-insensitive; ambiguity is reported with its
+ * candidates, never guessed. Aliases are a dead layer and deliberately not consulted. */
+export function resolveFleetModelTarget(models: Array<{ id: string }>, target: string): FleetTargetResolution {
+  const t = target.toLowerCase()
+  const exact = models.find((m) => m.id.toLowerCase() === t)
+  if (exact) return { kind: "match", id: exact.id }
+  const prefix = models.filter((m) => m.id.toLowerCase().startsWith(t))
+  if (prefix.length === 1) return { kind: "match", id: prefix[0].id }
+  if (prefix.length > 1) return { kind: "ambiguous", candidates: prefix.map((m) => m.id) }
+  const sub = models.filter((m) => m.id.toLowerCase().includes(t))
+  if (sub.length === 1) return { kind: "match", id: sub[0].id }
+  if (sub.length > 1) return { kind: "ambiguous", candidates: sub.map((m) => m.id) }
+  return { kind: "none" }
+}
+
+export interface AccessPosture {
+  loopbackKeyless: boolean
+  keylessRemoteAccess: boolean
+  keylessSubnets: string[]
+}
+
+/** One-shot probe of the server's published access posture (/admin/access). Fail-open
+ * to null — the teaching falls back to the generic truth rather than lie. */
+export async function fetchAccessPosture(port: number, apiKey: string): Promise<AccessPosture | null> {
+  try {
+    const headers: Record<string, string> = {}
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+    const resp = await fetch(`http://127.0.0.1:${port}/admin/access`, {
+      headers,
+      signal: AbortSignal.timeout(2000),
+    })
+    if (!resp.ok) return null
+    const body = (await resp.json()) as Record<string, unknown>
+    return {
+      loopbackKeyless: body.loopback_keyless === true,
+      keylessRemoteAccess: body.keyless_remote_access === true,
+      keylessSubnets: Array.isArray(body.keyless_subnets)
+        ? (body.keyless_subnets as unknown[]).filter((s): s is string => typeof s === "string")
+        : [],
+    }
+  } catch {
+    return null
+  }
+}
+
+/** The truthful one-line answer to "do I need a key?" — derived from the server's own
+ * published posture when reachable, generic-but-honest when not. The pre-posture fossil
+ * taught "Bearer always" or "None (local only)"; both were wrong in opposite directions. */
+export function formatAuthTeaching(posture: AccessPosture | null): string {
+  if (!posture) {
+    return "keyless on loopback; LAN/tailnet need a Bearer key unless server.keyless-subnet trusts the source network"
+  }
+  if (posture.keylessRemoteAccess) {
+    return "no key required from anywhere (keyless-remote-access is ON — fully open posture)"
+  }
+  const zones: string[] = []
+  if (posture.loopbackKeyless) zones.push("loopback")
+  if (posture.keylessSubnets.length > 0) zones.push(`subnets ${posture.keylessSubnets.join(", ")}`)
+  if (zones.length === 0) {
+    return "Bearer key required everywhere (loopback-keyless is off)"
+  }
+  return `no key needed from ${zones.join(" + ")}; Bearer key required from other networks (tailnet/foreign)`
+}
+
 export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnapshot): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = []
 
@@ -3430,6 +3565,33 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
         : `Run rad-tune or check ${PATHS.deployDir}`
       : `Rebuild Empyrean at ${PATHS.radianceRoot}`,
   })
+
+  // 1b. Fleet unit supervision health — the start-limit cascade trap. When systemd's
+  // rate limit trips (3 tries/10min), the unit stays failed and auto-restart is OFF:
+  // the fleet looks merely "down" but will never self-heal until reset-failed. This
+  // exact state confused the operator in the 2026-12-19 incident.
+  {
+    const unit = assessFleetUnit(await captureFleetUnitShow())
+    if (unit.known) {
+      checks.push({
+        id: "fleet-unit-supervision",
+        category: "Empyrean Engine",
+        status: unit.startLimited ? "fail" : unit.failed ? "warn" : "pass",
+        summary: unit.startLimited
+          ? `systemd rate-limited ${PATHS.fleetUnit} — auto-restart is OFF, the fleet will NOT self-heal`
+          : unit.failed
+            ? `${PATHS.fleetUnit} is in failed state (but rate limit not tripped — start will be retried)`
+            : unit.active
+              ? `${PATHS.fleetUnit} supervised by systemd (active${unit.restarts > 0 ? `, ${unit.restarts} restart(s) since boot` : ""})`
+              : `${PATHS.fleetUnit} inactive — systemd supervision ready`,
+        fixHint: unit.startLimited
+          ? `systemctl --user reset-failed ${PATHS.fleetUnit} && empyrean start`
+          : unit.failed
+            ? `journalctl --user -u ${PATHS.fleetUnit} -e — then empyrean start`
+            : undefined,
+      })
+    }
+  }
 
   // 2. Model storage drives + discovery
   const roots = discoverModelRoots()
@@ -3683,9 +3845,9 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     status: !hasHermes ? "fail" : hasOmh && hasOmhProfile ? (reasoningHighWarn ? "warn" : "pass") : "warn",
     summary: `omh: ${hasOmh ? "installed" : "missing"}, hermes: ${hasHermes ? "installed" : "missing"}, profile omh-tui: ${hasOmhProfile ? "ready" : "missing"}${reasoningHighWarn ? " (default reasoning_effort=high)" : ""}`,
     fixHint: !hasHermes
-      ? "Install hermes CLI before running 'empyrean-tui omh'."
+      ? "Install hermes CLI before running 'empyrean omh'."
       : reasoningHighWarn
-        ? "Note: omh-tui defaults to reasoning_effort=high; 'empyrean-tui omh' automatically passes '--reasoning medium' when serving Qwen 3.8 27B."
+        ? "Note: omh-tui defaults to reasoning_effort=high; 'empyrean omh' automatically passes '--reasoning medium' when serving Qwen 3.8 27B."
         : undefined,
   })
 
@@ -3698,7 +3860,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     summary: hasPortless
       ? tel.portlessUrl
         ? `portless installed · active route at ${tel.portlessUrl}/v1`
-        : "portless installed · inactive (start with 'empyrean-tui proxy start')"
+        : "portless installed · inactive (start with 'empyrean proxy start')"
       : "portless binary not found in node_modules",
     fixHint: hasPortless ? undefined : "Run 'npm install portless' in radiance-tui.",
   })

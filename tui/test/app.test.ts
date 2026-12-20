@@ -447,8 +447,15 @@ test("parseRadianceStats, needsMediumReasoning, and endpoint/OMH snippet builder
   assert.ok(info.localOmhCmd.includes("--reasoning medium"))
 
   const snippets = buildOmhConfigSnippets(cfg, tel)
-  assert.ok(snippets.localYaml.includes("key_env: RADIANCE_API_KEY"))
-  assert.ok(snippets.remoteYaml.includes("key_env: RADIANCE_API_KEY"))
+  // The keyless posture law: loopback inference needs no key at all, so the local
+  // yaml carries NO key_env — plumbing one would teach a dead requirement. The remote
+  // yaml mentions it only as a commented escape hatch for tailnet-direct clients.
+  const activeKeyEnv = (yaml: string) =>
+    yaml.split("\n").some((line) => /^\s+key_env:/.test(line))
+  assert.equal(activeKeyEnv(snippets.localYaml), false, "local must be keyless-clean")
+  assert.equal(activeKeyEnv(snippets.remoteYaml), false, "remote key_env is a comment, never active")
+  assert.ok(snippets.remoteYaml.includes("#   key_env: RADIANCE_API_KEY"), "the tailnet escape hatch stays documented")
+  assert.ok(snippets.localYaml.includes("keyless"), "the local snippet must teach WHY no key is present")
   assert.ok(!snippets.localYaml.includes("super-secret-token-xyz"))
   assert.ok(!snippets.remoteYaml.includes("super-secret-token-xyz"))
 })

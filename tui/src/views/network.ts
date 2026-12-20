@@ -149,7 +149,7 @@ export function getVallumCopyCommand(cfg: RadTuiUserConfig, tel: TelemetrySnapsh
   const modelId = tel.loadedModelId || "qwen3.8-27b-iq3r-s-v4"
   const reasoningFlag = needsMediumReasoning(modelId) ? " --reasoning medium" : ""
   const pinArg = tel.tunnelPublicLine || "<HOST_VALLUM_PIN>"
-  const connectCmd = `empyrean-tui tunnel connect ${hostIp}:9443 --peer "${pinArg}" --listen 127.0.0.1:${localPort}`
+  const connectCmd = `empyrean tunnel connect ${hostIp}:9443 --peer "${pinArg}" --listen 127.0.0.1:${localPort}`
   const omhCmd = `hermes chat --provider custom --base-url http://127.0.0.1:${localPort}/v1 --api-key ${cfg.apiKey || "local"} -m ${modelId}${reasoningFlag}`
   return {
     hostIp,
@@ -341,7 +341,7 @@ export function renderNetworkView(
 
     if (cmdRect) {
       const vCopy = getVallumCopyCommand(cfg, tel)
-      const displayConnectCmd = `empyrean-tui tunnel connect ${vCopy.hostIp}:9443 --peer "$(empyrean-tui tunnel status --pin-only)" --listen 127.0.0.1:${vCopy.localPort}`
+      const displayConnectCmd = `empyrean tunnel connect ${vCopy.hostIp}:9443 --peer "$(empyrean tunnel status --pin-only)" --listen 127.0.0.1:${vCopy.localPort}`
       const fallbackCmd = buildVallumBridgeCommand(cfg.vallum, cfg.port, tel.tailscaleIp || getDisplayHost(cfg.bindMode, tel))
       const spec: Spec = {
         root: "v-cmd",
@@ -351,7 +351,7 @@ export function renderNetworkView(
             props: {
               title: "Second Workstation Command (End-to-End Post-Quantum Encrypted)",
               code: hasNativeRadcore
-                ? `# 1. On host, copy pin: [y] or 'empyrean-tui tunnel status --pin-only'\n# 2. On remote workstation:\n${displayConnectCmd}\n# 3. Point OMH at localhost:\n${vCopy.omhCmd}`
+                ? `# 1. On host, copy pin: [y] or 'empyrean tunnel status --pin-only'\n# 2. On remote workstation:\n${displayConnectCmd}\n# 3. Point OMH at localhost:\n${vCopy.omhCmd}`
                 : fallbackCmd,
             },
           },

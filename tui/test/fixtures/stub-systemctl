@@ -9,6 +9,9 @@ echo "$*" >> "$LOG"
 verb="${2:-}"
 case "$verb" in
   is-active)   echo active; exit 0 ;;
+  show)        printf 'ActiveState=%s\nSubState=%s\nResult=%s\nNRestarts=%s\n' \
+               "${RADTUI_STUB_SHOW_ACTIVE:-active}" "${RADTUI_STUB_SHOW_SUB:-running}" \
+               "${RADTUI_STUB_SHOW_RESULT:-success}" "${RADTUI_STUB_SHOW_RESTARTS:-0}"; exit 0 ;;
   is-enabled)  echo enabled; exit 0 ;;
   status)      echo "● empyrean-fleet.service - stub fleet"; echo "   Active: active (running)"; exit 0 ;;
   start|stop|restart|enable|disable) exit 0 ;;
