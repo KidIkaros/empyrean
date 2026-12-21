@@ -1572,7 +1572,7 @@ test("blind-stop guard: server identified only by its API answer (loadedModelId)
   )
 })
 
-test("blind-stop guard: fleet-visible telemetry never enters the single-model switch path", () => {
+test("blind-stop guard: fleet-visible telemetry never enters the single-model switch path", async () => {
   resetStubLog()
   const { ctx, app } = appWithTelemetry((c) => {
     c.telemetry.serverRunning = true
@@ -1583,13 +1583,33 @@ test("blind-stop guard: fleet-visible telemetry never enters the single-model sw
       models: [{ id: "qwen3.8-27b-iq3r-s-v4", state: "cold", aliases: ["qwen38"], inFlight: 0 } as never],
     } as never
   })
-  /* the model IS in the fleet and cold — the one-plane law: activation teaches the choose
-   * verb and copies it, but nothing reaches the control plane from the TUI at all */
-  selectAndStart(ctx, app)
-  const taught = app.screen().join("\n")
+  /* the model IS in the fleet and cold — the amended one-plane law (operator reversal
+   * 2026-12-20): activation fires the exact one-shot choose POST the dashboard and CLI
+   * fire — never the scratch-server machinery, never the script control plane. */
+  const posts: string[] = []
+  const realFetch = globalThis.fetch
+  globalThis.fetch = (async (input: unknown, init?: { method?: string }) => {
+    const url = String((input as { url?: string })?.url ?? input)
+    if ((init?.method ?? "GET") !== "GET") posts.push(`${init?.method} ${url}`)
+    return new Response(JSON.stringify({ id: "qwen3.8-27b-iq3r-s-v4", state: "loading" }), { status: 200 })
+  }) as never
+  try {
+    selectAndStart(ctx, app)
+    for (let i = 0; i < 20 && posts.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 100))
+      app.settle()
+    }
+  } finally {
+    globalThis.fetch = realFetch
+  }
   assert.ok(
-    taught.includes("empyrean fleet choose qwen3.8-27b-iq3r-s-v4"),
-    `cold fleet-row activation must teach the exact one-shot verb, got:\n${taught}`,
+    posts.some((p) => p.startsWith("POST http://127.0.0.1:") && p.endsWith("/admin/models/qwen3.8-27b-iq3r-s-v4/choose")),
+    `cold fleet-row activation must fire the one-shot choose POST, got: ${JSON.stringify(posts)}`,
+  )
+  const shown = app.screen().join("\n")
+  assert.ok(
+    !shown.includes("Copied:"),
+    `the copy-runaround is dead — nothing may be copied on activation, got:\n${shown}`,
   )
   assert.equal(
     readStubLog(),

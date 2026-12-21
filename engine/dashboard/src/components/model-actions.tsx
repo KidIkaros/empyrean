@@ -14,6 +14,7 @@
 //  - while anything is in flight for the model every button disables: the fleet state, polled
 //    all the time, is the only truthful progress indicator.
 import { useState } from "react"
+import { MessageSquare } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -21,10 +22,12 @@ import { actionLog, pendingActionFor, runFleetAction, useActionVersion, type Fle
 import type { FleetModel } from "@/lib/api"
 import { fBytes, fDur } from "@/lib/format"
 import { displayNameOf, hasOwnName } from "@/lib/names"
+import { chatHref } from "@/lib/ui"
 
 /** What the buttons of one model are right now, and the confirmation the destructive ones pass
- * through. Rendered compactly; onClick propagation stops here so a row click still navigates. */
-export function ModelActions({ model }: { model: FleetModel }) {
+ * through. Rendered compactly; onClick propagation stops here so a row click still navigates.
+ * Default action is unpinned `load` so the fleet swaps dynamically instead of pinning models. */
+export function ModelActions({ model, compact = false }: { model: FleetModel; compact?: boolean }) {
   useActionVersion()
   const [confirming, setConfirming] = useState<"park" | "unload" | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -49,7 +52,7 @@ export function ModelActions({ model }: { model: FleetModel }) {
   const pinned = !!model.pinned
   const canUnload = !busy && (state === "resident" || state === "parked") && !pinned
   const canPin = !busy && !pinned && (state === "resident" || state === "cold" || state === "parked")
-  const chooseLabel = state === "parked" ? "Choose (restore)" : "Choose"
+  const loadLabel = state === "parked" ? "Restore" : "Load"
 
   if (model.adapter) return null
 
@@ -58,11 +61,17 @@ export function ModelActions({ model }: { model: FleetModel }) {
       {busy && <span className="mr-1 text-xs text-muted-foreground">{pending ? `${pending}…` : (model.doing ?? "working…")}</span>}
       {canLoad && (
         <Tooltip>
-          <TooltipTrigger render={<span><Button size="xs" variant="outline" onClick={() => fire("choose")}>{chooseLabel}</Button></span>} />
-          <TooltipContent>Make this the fleet&apos;s choice — pinned, never evicted; other residents retire gracefully</TooltipContent>
+          <TooltipTrigger render={<span><Button size="xs" variant="outline" onClick={() => fire("load")}>{loadLabel}</Button></span>} />
+          <TooltipContent>Load this model dynamically (unpinned — swaps out cleanly when you use another)</TooltipContent>
         </Tooltip>
       )}
-      {canPark && <Button size="xs" variant="outline" onClick={() => setConfirming("park")}>Park</Button>}
+      {!compact && (
+        <Button size="xs" variant="ghost" render={<a href={chatHref(model.id)} />}>
+          <MessageSquare className="size-3" />
+          Chat
+        </Button>
+      )}
+      {!compact && canPark && <Button size="xs" variant="outline" onClick={() => setConfirming("park")}>Park</Button>}
       {state === "resident" || state === "parked" ? (
         pinned ? (
           <Tooltip>
@@ -73,7 +82,12 @@ export function ModelActions({ model }: { model: FleetModel }) {
           canUnload && <Button size="xs" variant="destructive" onClick={() => setConfirming("unload")}>Unload</Button>
         )
       ) : null}
-      {canPin && <Button size="xs" variant="ghost" onClick={() => fire("pin")}>Pin</Button>}
+      {!compact && canPin && (
+        <Tooltip>
+          <TooltipTrigger render={<span><Button size="xs" variant="ghost" onClick={() => fire("pin")}>Pin</Button></span>} />
+          <TooltipContent>Optional: lock this model in VRAM so nothing else evicts it</TooltipContent>
+        </Tooltip>
+      )}
       {pinned && !busy && <Button size="xs" variant="ghost" onClick={() => fire("unpin")}>Unpin</Button>}
       {error && <span className="max-w-72 truncate text-xs text-bad" title={error}>{error}</span>}
 

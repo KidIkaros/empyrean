@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# stub-rad-convert — test-double for the conversion binary. Records the invocation,
+# emits diagnosis lines the runner must surface on failure, and on success writes the
+# output container so the verification chain has something real to inspect.
+LOG="${RADTUI_STUB_LOG:-/tmp/radtui-test-isolation/convert.log}"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+echo "convert $*" >> "$LOG"
+if [ "$RADTUI_STUB_CONVERT_FAIL" = "1" ]; then
+  echo "conversion progress noise" >&2
+  echo "FATAL: tensor plane holds codes as f16 — bf16 required" >&2
+  exit 1
+fi
+# the output path is the positional arg after --output or the second positional
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ] || [ "$prev" = "--output" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ -n "$out" ]; then
+  mkdir -p "$(dirname "$out")" 2>/dev/null
+  echo "stub-container" > "$out"
+fi
+echo "conversion complete"
+exit 0

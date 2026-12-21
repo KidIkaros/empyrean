@@ -218,7 +218,7 @@ export function buildSubmission(input: {
 
 export async function fetchBoard(fetchImpl: typeof fetch = fetch, apiUrl: string = BOARD_API): Promise<BoardReport[]> {
   try {
-    const listing = await fetchImpl(apiUrl, { headers: { accept: "application/vnd.github+json", "user-agent": "empyrean-tui" } })
+    const listing = await fetchImpl(apiUrl, { headers: { accept: "application/vnd.github+json", "user-agent": "empyrean" } })
     if (!listing.ok) return []
     const entries = (await listing.json()) as Array<{ name: string; download_url: string | null }>
     if (!Array.isArray(entries)) return []

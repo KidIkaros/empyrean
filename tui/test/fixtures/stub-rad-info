@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# stub-rad-info — structural inspection double: emits the shape the verifier parses.
+LOG="${RADTUI_STUB_LOG:-/tmp/radtui-test-isolation/convert.log}"
+echo "rad-info $*" >> "$LOG" 2>/dev/null
+if [ "$RADTUI_STUB_RADINFO_CORRUPT" = "1" ]; then
+  echo "error: container corrupt"
+  exit 1
+fi
+cat <<'OUT'
+$1
+  format        RAD2, 14.43 GiB, little-endian
+  architecture  inkling2
+  model         inkling2
+  source quant  (none)
+
+  section          offset        bytes    count
+  strings            248     2.12 MiB        -
+  data              4096     14.4 GiB      192
+OUT
+exit 0

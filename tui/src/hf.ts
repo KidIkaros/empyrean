@@ -400,7 +400,7 @@ export async function checkHfCli(): Promise<{ installed: boolean; user: string; 
   return { installed, user, freeBytes }
 }
 
-function mapHubRows(
+export function mapHubRows(
   rows: Array<{
     id?: string
     modelId?: string
@@ -686,7 +686,7 @@ export function runDownloadAndAutoConvert(
               finalRadPath,
               converted,
               code: tuneRes.code,
-              message: `${basename(finalRadPath)} converted fine, but auto-tune FAILED (exit ${tuneRes.code}) — it is NOT in the Fleet and will not hot-swap. Inspect: empyrean-tui autotune ${basename(finalRadPath)} --apply`,
+              message: `${basename(finalRadPath)} converted fine, but auto-tune FAILED (exit ${tuneRes.code}) — it is NOT in the Fleet and will not hot-swap. Inspect: empyrean autotune ${basename(finalRadPath)} --apply`,
             })
           }
         },

@@ -3810,7 +3810,11 @@ static json model_card(const ModelCard& c) {
     m["object"] = "model";
     m["created"] = c.created;
     m["owned_by"] = "empyrean";
-    if (c.max_model_len > 0) m["max_model_len"] = c.max_model_len;
+    if (c.max_model_len > 0) {
+        m["max_model_len"] = c.max_model_len;
+        m["context_length"] = c.max_model_len;
+        m["context_window"] = c.max_model_len;
+    }
     /* The OpenAI model-card `root` is lineage metadata upstream — this engine historically
      * stuffed the .rad filesystem path into it, which leaks the operator's home directory
      * layout (username included) into every /v1/models reply. Nothing consumes it — the

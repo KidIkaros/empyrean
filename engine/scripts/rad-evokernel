@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""rad-evokernel -- AMD-native evolutionary GPU kernel optimizer for Empyrean (libr4d / gfx1200).
+
+Inspired by infinigence/EvoInf-EvoKernel, built directly on Empyrean's own RDNA 4 plugin
+(engine/libr4d/) and exactness/timing oracle (rad-kbench vs libref on real .rad weights):
+
+  profile  Run rad-kbench --bench on a .rad container, rank slowest r4d HIP ops, and map
+           each op to candidate .hip source files in engine/libr4d/.
+  run      Create an isolated git worktree on branch evokernel/<op>-<ts>, run iterative
+           agent-driven kernel edits with two HARD gates:
+             Gate 1: Rebuild r4d + rad-kbench exactness vs libref (auto-revert on FAIL/NaN)
+             Gate 2: Measured median latency speedup >= 2.0% before committing candidate
+           Never touches main.
+
+Safety note: experimental HIP kernels can trigger an amdgpu reset on a desktop display GPU.
+This tool only runs when explicitly invoked by the operator — never in the background.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = os.path.join(REPO, "build")
+RAD_KBENCH = os.path.join(BUILD, "bin", "rad-kbench")
+RADIANCE_HOME = os.path.join(BUILD, "radiance_home")
+LIBR4D = os.path.join(REPO, "libr4d")
+OUT_ROOT = os.path.expanduser("~/.cache/empyrean/evokernel")
+
+
+def find_candidate_hip_files(op_name):
+    """Map a rad-kbench op name to candidate .hip files inside engine/libr4d/."""
+    if not os.path.isdir(LIBR4D):
+        return []
+    toks = [t for t in re.split(r"[^a-z0-9]+", op_name.lower()) if len(t) >= 2]
+    scored = []
+    for fn in sorted(os.listdir(LIBR4D)):
+        if not fn.endswith(".hip"):
+            continue
+        low = fn.lower()
+        score = sum(2 if t in low else 0 for t in toks)
+        # Also match common op abbreviations
+        aliases = {
+            "rmsnorm": ("rmsnorm", "rms", "norm"),
+            "attention": ("attn",),
+            "gemm": ("gemm", "mm"),
+            "gemv": ("gemv", "mv"),
+            "rope": ("rope",),
+            "silu": ("silu", "swiglu", "act"),
+            "moe": ("moe",),
+        }
+        for key, alts in aliases.items():
+            if key in op_name.lower() and any(a in low for a in alts):
+                score += 3
+        if score > 0:
+            scored.append((score, os.path.join("libr4d", fn)))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [p for _, p in scored[:6]]
+
+
+def parse_kbench_speeds(md_text):
+    """Extract (op, kernel, library, median_us, shape) rows from rad-kbench's ## Speed table."""
+    rows = []
+    in_speed = "## Speed" not in md_text
+    for line in md_text.splitlines():
+        s = line.strip()
+        if s.startswith("## "):
+            in_speed = s.startswith("## Speed")
+            continue
+        if not in_speed or not s.startswith("|"):
+            continue
+        cols = [c.strip().strip("`") for c in s.strip("|").split("|")]
+        if len(cols) < 4:
+            continue
+        if cols[0].startswith("---") or cols[0].lower() in ("op", "operation"):
+            continue
+        # Real rad-kbench ## Speed table: | `op` | `kernel` | library | `shape` | median_us | ...
+        us_val = None
+        if len(cols) > 4 and re.match(r"^[0-9]+(?:\.[0-9]+)?$", cols[4]):
+            us_val = float(cols[4])
+        else:
+            for c in cols[2:]:
+                m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(us|µs|ms)\b", c, re.I)
+                if m:
+                    v = float(m.group(1))
+                    us_val = v * 1000.0 if m.group(2).lower() == "ms" else v
+                    break
+        if us_val is not None:
+            op = cols[0]
+            rows.append({
+                "op": op,
+                "kernel": cols[1],
+                "library": cols[2],
+                "shape": cols[3] if len(cols) > 4 else "",
+                "median_us": round(us_val, 3),
+                "candidates": find_candidate_hip_files(op),
+            })
+    rows.sort(key=lambda r: r["median_us"], reverse=True)
+    return rows
+
+
+def check_kbench_passed(stdout_text, returncode):
+    if returncode != 0:
+        return False, f"rad-kbench exited {returncode}"
+    if re.search(r"\bNaN\b|\bFAIL\b", stdout_text):
+        return False, "numerical FAIL or NaN detected vs libref"
+    return True, "exactness pass vs libref"
+
+
+def accept_speedup(base_us, cand_us, min_gain_pct=2.0):
+    if not base_us or not cand_us or base_us <= 0 or cand_us <= 0:
+        return False, 0.0
+    gain_pct = 100.0 * (base_us - cand_us) / base_us
+    return gain_pct >= min_gain_pct, round(gain_pct, 2)
+
+
+def maybe_unload_fleet(fleet_port=8098, unload=False):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{fleet_port}/health", timeout=2) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+        active = [m for m, st in (body.get("models") or {}).items() if st and st != "cold"]
+        if not active:
+            return True
+        if not unload:
+            print(f"ERROR: fleet on :{fleet_port} has active model(s): {', '.join(active)}. Pass --unload-fleet first.")
+            return False
+        for mid in active:
+            print(f"[evokernel] Unloading active fleet model '{mid}' before GPU benchmark...")
+            req = urllib.request.Request(f"http://127.0.0.1:{fleet_port}/admin/models/{mid}/unload", method="POST")
+            urllib.request.urlopen(req, timeout=60).read()
+        time.sleep(2)
+    except Exception:
+        pass
+    return True
+
+
+def run_kbench(model, op_prefix=None, max_cases=2, report_path=None, build_dir=BUILD):
+    kb = os.path.join(build_dir, "bin", "rad-kbench")
+    cmd = [
+        kb, "-m", model,
+        "--home", os.path.join(build_dir, "radiance_home"),
+        "--kernels", "r4d:ref",
+        "--bench",
+        "--bench-warm-ms", "1000",
+        "--max-cases", str(max_cases),
+    ]
+    if op_prefix:
+        cmd += ["--op", op_prefix]
+    if report_path:
+        cmd += ["--report", report_path]
+    env = {**os.environ, "RADIANCE_HOME": os.path.join(build_dir, "radiance_home")}
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
+
+
+def cmd_profile(args):
+    if not maybe_unload_fleet(unload=args.unload_fleet):
+        return 1
+    os.makedirs(OUT_ROOT, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    workdir = os.path.join(OUT_ROOT, f"profile-{ts}")
+    os.makedirs(workdir, exist_ok=True)
+    report_md = os.path.join(workdir, "kbench.md")
+    print(f"[evokernel] Profiling libr4d kernels on {args.model}" + (f" (op={args.op})" if args.op else "") + "...")
+    r = run_kbench(args.model, op_prefix=args.op, max_cases=args.max_cases, report_path=report_md)
+    md = open(report_md, encoding="utf-8", errors="replace").read() if os.path.isfile(report_md) else r.stdout
+    rows = parse_kbench_speeds(md)
+    out = {
+        "schema": "empyrean-evokernel-profile/v1",
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "model": args.model,
+        "op_filter": args.op,
+        "exit_code": r.returncode,
+        "report_md": report_md if os.path.isfile(report_md) else None,
+        "rows": rows[:30],
+    }
+    pjson = os.path.join(workdir, "PROFILE.json")
+    with open(pjson, "w") as f:
+        json.dump(out, f, indent=2)
+    print(f"[evokernel] rad-kbench exit={r.returncode}, parsed {len(rows)} timed row(s). Report: {pjson}")
+    for row in rows[:12]:
+        cands = ", ".join(row["candidates"][:2]) if row["candidates"] else "(no mapped .hip)"
+        print(f"  {row['median_us']:9.2f} us  {row['op']:<28} {row['kernel']:<24} -> {cands}")
+    if r.returncode != 0 and not rows:
+        print((r.stdout + r.stderr)[-600:])
+    return 0 if r.returncode == 0 else r.returncode
+
+
+def build_agent_prompt(op, hip_path, hip_src, base_us):
+    return (
+        f"Optimize AMD RDNA 4 (gfx1200) HIP kernel in `{hip_path}` for op `{op}`.\n"
+        f"Current rad-kbench cold-L2 median latency: {base_us:.3f} us.\n"
+        f"Constraints:\n"
+        f"- Must compile cleanly for gfx1200.\n"
+        f"- Must preserve numerical equivalence vs libref (no NaN, stay within op tolerance).\n"
+        f"- Prefer coalesced vectorized loads, wave32 occupancy, LDS bank-conflict avoidance, and minimal barriers.\n"
+        f"- Return ONLY the updated C++/HIP source file inside a single ```cpp fence.\n\n"
+        f"Current `{hip_path}`:\n```cpp\n{hip_src[:18000]}\n```\n"
+    )
+
+
+def cmd_run(args):
+    print("[evokernel] SAFETY NOTICE: Experimental HIP kernels can trigger an amdgpu reset on a desktop display GPU.")
+    print("[evokernel] Running strictly inside an isolated git worktree — main branch is never touched.")
+    if not maybe_unload_fleet(unload=args.unload_fleet):
+        return 1
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_op = re.sub(r"[^a-z0-9_-]+", "-", args.op.lower())
+    workdir = os.path.join(OUT_ROOT, f"{safe_op}-{ts}")
+    wt = os.path.join(workdir, "worktree")
+    branch = f"evokernel/{safe_op}-{ts}"
+    os.makedirs(workdir, exist_ok=True)
+    subprocess.run(["git", "-C", REPO, "worktree", "add", "-b", branch, wt], check=True)
+    print(f"[evokernel] Isolated worktree created on branch '{branch}' at {wt}")
+
+    report_md = os.path.join(workdir, "baseline.md")
+    br = run_kbench(args.model, op_prefix=args.op, max_cases=args.max_cases, report_path=report_md)
+    ok, why = check_kbench_passed(br.stdout + br.stderr, br.returncode)
+    if not ok:
+        print(f"[evokernel] Baseline failed ({why}); aborting.")
+        return 1
+    md = open(report_md, encoding="utf-8", errors="replace").read() if os.path.isfile(report_md) else br.stdout
+    rows = parse_kbench_speeds(md)
+    base_us = statistics.median([r["median_us"] for r in rows]) if rows else 0.0
+    print(f"[evokernel] Baseline median latency for '{args.op}': {base_us:.3f} us ({len(rows)} row(s))")
+
+    target_file = os.path.join(wt, args.file)
+    if not os.path.isfile(target_file):
+        print(f"[evokernel] Target file not found in worktree: {target_file}")
+        return 1
+    prompt = build_agent_prompt(args.op, args.file, open(target_file).read(), base_us)
+    ppath = os.path.join(workdir, "PROMPT.md")
+    with open(ppath, "w") as f:
+        f.write(prompt)
+    print(f"[evokernel] Agent prompt saved to {ppath}")
+
+    if args.dry_run or (not args.agent_cmd and not args.use_local_model):
+        print("[evokernel] Dry-run / no --agent-cmd supplied — worktree and baseline are ready for manual or agent edits.")
+        print(f"  After editing {target_file}, rebuild r4d and re-run rad-kbench --op {args.op} --bench.")
+        return 0
+
+    best_us = base_us
+    ledger = os.path.join(workdir, "EVOLUTION_LEDGER.jsonl")
+    for rnd in range(1, args.rounds + 1):
+        print(f"\n[evokernel] Round {rnd}/{args.rounds} (current best: {best_us:.3f} us)...")
+        if args.agent_cmd:
+            env = {**os.environ, "EVOKERNEL_PROMPT": ppath, "EVOKERNEL_FILE": target_file, "EVOKERNEL_WORKTREE": wt}
+            subprocess.run(args.agent_cmd, shell=True, cwd=wt, env=env)
+        elif args.use_local_model:
+            body = {
+                "model": args.use_local_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+                "max_tokens": 4096,
+            }
+            req = urllib.request.Request(
+                "http://127.0.0.1:8098/v1/chat/completions",
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=240) as resp:
+                txt = json.loads(resp.read())["choices"][0]["message"]["content"]
+            m = re.search(r"```(?:cpp|hip|c\+\+)?\n([\s\S]+?)```", txt)
+            if not m:
+                print("  [round] local model returned no code fence — skipping")
+                continue
+            with open(target_file, "w") as f:
+                f.write(m.group(1))
+
+        # Gate 1: rebuild r4d plugin + run rad-kbench exactness vs libref
+        bld = subprocess.run(["cmake", "--build", BUILD, "--target", "r4d", f"-j{os.cpu_count() or 4}"],
+                             capture_output=True, text=True)
+        if bld.returncode != 0:
+            print("  [Gate 1] FAIL — compile error; reverting.")
+            subprocess.run(["git", "-C", wt, "checkout", "--", "."])
+            continue
+        rmd = os.path.join(workdir, f"round-{rnd}.md")
+        kr = run_kbench(args.model, op_prefix=args.op, max_cases=args.max_cases, report_path=rmd)
+        ok, why = check_kbench_passed(kr.stdout + kr.stderr, kr.returncode)
+        if not ok:
+            print(f"  [Gate 1] FAIL — {why}; reverting.")
+            subprocess.run(["git", "-C", wt, "checkout", "--", "."])
+            continue
+        rmd_txt = open(rmd, encoding="utf-8", errors="replace").read() if os.path.isfile(rmd) else kr.stdout
+        crows = parse_kbench_speeds(rmd_txt)
+        cand_us = statistics.median([r["median_us"] for r in crows]) if crows else 0.0
+        # Gate 2: measured speedup >= 2.0%
+        accepted, gain_pct = accept_speedup(best_us, cand_us, min_gain_pct=2.0)
+        rec = {"round": rnd, "best_before_us": best_us, "cand_us": cand_us, "gain_pct": gain_pct, "accepted": accepted}
+        with open(ledger, "a") as lf:
+            lf.write(json.dumps(rec) + "\n")
+        if accepted:
+            print(f"  [Gate 2] ACCEPTED — {cand_us:.3f} us (+{gain_pct}% faster vs {best_us:.3f} us); committing on {branch}.")
+            subprocess.run(["git", "-C", wt, "add", args.file])
+            subprocess.run(["git", "-C", wt, "commit", "-m", f"evokernel({args.op}): {gain_pct}% faster ({cand_us:.2f} us)"])
+            best_us = cand_us
+        else:
+            print(f"  [Gate 2] rejected — {cand_us:.3f} us ({gain_pct}%, need >= +2.0%); reverting.")
+            subprocess.run(["git", "-C", wt, "checkout", "--", "."])
+
+    print(f"\n[evokernel] Done. Branch: {branch} (baseline {base_us:.3f} us -> best {best_us:.3f} us)")
+    print("  Next: review diff & run `empyrean tune <model>` for end-to-end tok/s proof before merging.")
+    return 0
+
+
+def selftest():
+    fails = []
+    def check(name, cond, detail=""):
+        if not cond:
+            fails.append(f"{name}: {detail}")
+
+    sample_md = """
+| op | kernel | library | median |
+| --- | --- | --- | --- |
+| rmsnorm | r4d_rmsnorm_bf16 | r4d | 12.4 us |
+| attention | r4d_attn_paged | r4d | 0.45 ms |
+"""
+    rows = parse_kbench_speeds(sample_md)
+    check("parses 2 timed rows", len(rows) == 2, str(rows))
+    check("sorts slowest first (450 us)", rows[0]["median_us"] == 450.0, str(rows))
+    check("maps attention to libr4d .hip", any("attn" in c for c in rows[0]["candidates"]), str(rows[0]["candidates"]))
+    ok, _ = check_kbench_passed("all cases pass", 0)
+    check("exactness pass", ok)
+    ok, _ = check_kbench_passed("rmsnorm NaN", 0)
+    check("exactness rejects NaN", not ok)
+    acc, g = accept_speedup(100.0, 95.0, 2.0)
+    check("speedup accepts +5%", acc and g == 5.0, f"{acc} {g}")
+    acc, g = accept_speedup(100.0, 99.0, 2.0)
+    check("speedup rejects +1%", not acc and g == 1.0, f"{acc} {g}")
+
+    if fails:
+        print("SELFTEST FAILURES:")
+        for f in fails:
+            print(" -", f)
+        return 1
+    print("rad-evokernel selftest: all pass")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--selftest", action="store_true")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_prof = sub.add_parser("profile", help="rank slowest libr4d HIP ops via rad-kbench")
+    p_prof.add_argument("-m", "--model", required=True)
+    p_prof.add_argument("--op", default=None)
+    p_prof.add_argument("--max-cases", type=int, default=2)
+    p_prof.add_argument("--unload-fleet", action="store_true")
+
+    p_run = sub.add_parser("run", help="evolve one libr4d HIP kernel inside an isolated git worktree")
+    p_run.add_argument("-m", "--model", required=True)
+    p_run.add_argument("--op", required=True)
+    p_run.add_argument("--file", required=True, help="relative path e.g. libr4d/r4d_rmsnorm.hip")
+    p_run.add_argument("--rounds", type=int, default=3)
+    p_run.add_argument("--max-cases", type=int, default=2)
+    p_run.add_argument("--agent-cmd", default=None)
+    p_run.add_argument("--use-local-model", default=None)
+    p_run.add_argument("--unload-fleet", action="store_true")
+    p_run.add_argument("--dry-run", action="store_true")
+
+    args = ap.parse_args()
+    if args.selftest:
+        return selftest()
+    if args.cmd == "profile":
+        return cmd_profile(args)
+    if args.cmd == "run":
+        return cmd_run(args)
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

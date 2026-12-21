@@ -403,8 +403,15 @@ which is how the box's own LAN address passes). Production carries `192.168.1.0/
   would do anything malicious, and that would be the easisest way to connect" — while
   tailnet/vallum keep auth. Anyone who joins the home wifi IS a full operator under this
   posture; that is the accepted risk, do not re-litigate it.
-- What it does NOT change, verified live: tailnet-direct stays keyed (100.64.0.0/10 is not
-  listed — keyless 401, keyed 200), the docker bridge stays keyed, foreign-Origin and
+- SUPERSEDED 2026-12-20 (operator directive — "the dashboard won't let me use it without
+  an api key, disable that shit"): with keys retired entirely, the keyed tailnet-direct
+  posture had become a lockout no credential could ever open — the dashboard degraded to
+  its "start it with an API key" message, a keyed-era leftover. `100.64.0.0/10` (tailscale
+  CGNAT) is now in production keyless-subnet beside the home LAN: any tailnet peer is the
+  local operator under the same three legs. The tailnet is the operator's own devices —
+  same accepted-risk shape as the wifi, do not re-litigate. Verified live post-restart:
+  tailnet /history, /v1/models, /admin/fleet all answer keyless 200.
+- What it does NOT change, verified live: the docker bridge stays keyed, foreign-Origin and
   rebinding-Host are refused on every network, and the mesh ingress never reads the list —
   socket identity grants nothing there whatever it carries.
 - The pairing rule is fail-fast: keyless-subnet without loopback-keyless refuses at startup.

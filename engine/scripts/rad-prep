@@ -31,12 +31,16 @@ import urllib.request
 
 RADIANCE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.environ.get("BUILD", os.path.join(RADIANCE_ROOT, "build"))
+_EMPYREAN_BIN = os.path.join(BUILD, "bin", "empyrean")
+EMPYREAN_BIN = _EMPYREAN_BIN if os.path.isfile(_EMPYREAN_BIN) and os.access(_EMPYREAN_BIN, os.X_OK) else os.path.join(BUILD, "bin", "radiance")
 RAD_CONVERT = os.path.join(BUILD, "bin", "rad-convert")
 RAD_INFO = os.path.join(BUILD, "bin", "rad-info")
 RECIPES_DIR = os.path.join(RADIANCE_ROOT, "data", "recipes")
 LIBRARY = "/mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-rad"
 SRC_DIR = "/mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-src"
-FAST_DIR = os.path.expanduser("~/.local/share/radiance/fast")
+FAST_DIR = os.path.expanduser("~/.local/share/empyrean/fast")
+STATE_DIR = os.path.expanduser("~/.cache/empyrean/rx9060xt")
+DEPLOY_DIR = os.path.join(RADIANCE_ROOT, "deploy", "rx9060xt")
 
 # --------------------------------------------------------------------- knowledge
 # tables written from measured encounters, not documentation promises. each entry
@@ -64,6 +68,126 @@ RAD_PUBLISHERS = ["StillDeadcode", "davetha", "Changlang1", "gostar77", "rkcth",
                   "Pearcenator", "eniga", "maxexcloo", "Code0000", "RadixArk"]
 
 UNCENSORED_HINTS = ("uncensored", "abliterated", "heretic", "unbound", "unrestricted", "nofilter")
+
+PICKLE_EXTS = (".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle")
+SSTI_PATTERNS = (
+    r"__class__", r"__subclasses__", r"__mro__", r"__builtins__",
+    r"__import__", r"os\.popen", r"subprocess", r"\bcycler\b",
+    r"\blipsum\b", r"\beval\s*\(", r"\bexec\s*\(",
+)
+
+
+def scan_template_text(txt):
+    hits = []
+    for pat in SSTI_PATTERNS:
+        if re.search(pat, txt):
+            hits.append(pat)
+    return hits
+
+
+def scan_supply_chain(files=None, config=None, local_dir=None, rad_path=None, repo=None):
+    """Layer 1 Supply-Chain Malware Shield (runs BEFORE downloading/converting weights).
+    Catches pickle RCE archives, unverified trust_remote_code .py files, and Jinja2 SSTI
+    template-injection payloads — the real Hugging Face malware vectors."""
+    findings = []
+    has_pickle = False
+    has_remote_code = False
+    template_risk = False
+    safetensors_only = False
+
+    if rad_path:
+        return {
+            "status": "clean",
+            "safetensors_only": False,
+            "has_pickle": False,
+            "has_remote_code": False,
+            "template_risk": False,
+            "findings": [],
+            "summary": "Local .rad binary container — zero Python pickle bytecode or executable .py scripts.",
+        }
+
+    flist = list(files or [])
+    if local_dir and os.path.isdir(local_dir) and not flist:
+        for root, _, fns in os.walk(local_dir):
+            for fn in fns:
+                flist.append(os.path.relpath(os.path.join(root, fn), local_dir))
+
+    pickle_files = [f for f in flist if f.lower().endswith(PICKLE_EXTS)]
+    py_files = [f for f in flist if f.lower().endswith(".py")]
+    st_files = [f for f in flist if f.lower().endswith(".safetensors")]
+    rad_files = [f for f in flist if f.lower().endswith(".rad")]
+
+    if pickle_files:
+        has_pickle = True
+        findings.append(f"Unsafe pickle weight archive(s) detected ({len(pickle_files)}): {', '.join(pickle_files[:4])}")
+    if py_files:
+        has_remote_code = True
+        findings.append(f"Custom Python code in repo ({len(py_files)} file(s): {', '.join(py_files[:4])}) — never execute trust_remote_code.")
+
+    # Inspect tokenizer_config.json / .jinja for Jinja2 SSTI payloads
+    tmpl_texts = []
+    if local_dir and os.path.isdir(local_dir):
+        for fn in ("tokenizer_config.json",):
+            p = os.path.join(local_dir, fn)
+            if os.path.isfile(p):
+                try:
+                    tmpl_texts.append((fn, open(p, encoding="utf-8", errors="replace").read(262144)))
+                except OSError:
+                    pass
+        for f in flist:
+            if f.lower().endswith(".jinja"):
+                p = os.path.join(local_dir, f)
+                if os.path.isfile(p):
+                    try:
+                        tmpl_texts.append((f, open(p, encoding="utf-8", errors="replace").read(131072)))
+                    except OSError:
+                        pass
+    elif repo and st_files:
+        try:
+            url = f"https://huggingface.co/{repo}/resolve/main/tokenizer_config.json"
+            with urllib.request.urlopen(url, timeout=10) as r:
+                tmpl_texts.append(("tokenizer_config.json", r.read(262144).decode("utf-8", "replace")))
+        except Exception:
+            pass
+
+    for src_name, txt in tmpl_texts:
+        hits = scan_template_text(txt)
+        if hits:
+            template_risk = True
+            findings.append(f"Suspicious template-injection pattern in {src_name}: {', '.join(hits[:4])}")
+
+    if st_files and not pickle_files:
+        safetensors_only = True
+    if local_dir and st_files:
+        ok_st, detail = verify_safetensors_dir(local_dir)
+        if not ok_st:
+            findings.append(f"Safetensors integrity warning: {detail}")
+
+    if template_risk:
+        status = "danger"
+        summary = "DANGER: Template-injection signature detected — inspect before converting or loading."
+    elif has_pickle or has_remote_code:
+        status = "caution"
+        summary = "CAUTION: Repo ships pickle archives or custom .py scripts — Empyrean uses safe .safetensors/.rad only."
+    elif rad_files:
+        status = "clean"
+        summary = "Prebuilt .rad container(s) only — zero Python pickle bytecode or remote code."
+    elif safetensors_only:
+        status = "clean"
+        summary = "Verified supply chain: safetensors-only, zero pickle archives, zero custom .py code."
+    else:
+        status = "clean"
+        summary = "No pickle archives, custom .py scripts, or template-injection patterns found."
+
+    return {
+        "status": status,
+        "safetensors_only": safetensors_only,
+        "has_pickle": has_pickle,
+        "has_remote_code": has_remote_code,
+        "template_risk": template_risk,
+        "findings": findings,
+        "summary": summary,
+    }
 
 
 def say(msg=""):
@@ -241,8 +365,135 @@ MODEL_FAMILIES = {
     "qwen4-35b-active": {"moe": True},  # never matches — documentation anchor only
     "inkling":     {"moe": True, "tier_max_gb": 20, "host_pool_mib": 8192, "expert_pin": 0.4,
                     "evidence": "measured: 14.4 GB serves whole-ish at bf16 tiering, 128 experts 8 active"},
+    "gemma4-26b":  {"moe": True, "tier_max_gb": 36, "host_pool_mib": 10240, "expert_pin": 0.34,
+                    "evidence": "Gemma 4 26B-A4B sparse MoE"},
     "gemma4":      {"moe": False, "evidence": "dense"},
+    "muse-glimmer": {"moe": False, "params_b": 30, "vision_gb": 1.8,
+                     "evidence": "30B DENSE + 1.8B ViT-G/14 vision (~29.6B total) — NOT a MoE! IQ4/IQ8 spills onto PCIe (~11 tok/s) on 16 GiB VRAM; use IQ3R + vision-tower-placement: ram + DFlash2"},
+    "muse":        {"moe": False, "params_b": 30, "vision_gb": 1.8,
+                    "evidence": "30B DENSE multimodal — NOT a MoE! Needs IQ3R + vision in RAM + drafter on 16 GiB VRAM"},
+    "gpt-oss-120b": {"moe": True, "tier_max_gb": 30, "host_pool_mib": 14336, "expert_pin": 0.30,
+                     "expert_plane_frac": 0.90, "active_b": 5.1,
+                     "evidence": "120B MoE (128E top-4, ~5.1B active/token) — runs 2-tier or 3-tier on 16 GiB VRAM"},
+    "gpt-oss-20b": {"moe": True, "tier_max_gb": 24, "host_pool_mib": 8192, "expert_pin": 0.4,
+                    "evidence": "20B MoE (32E top-4)"},
+    "nemochonk":   {"moe": True, "tier_max_gb": 55, "host_pool_mib": 16384, "expert_pin": 0.34,
+                    "expert_plane_frac": 0.88, "active_b": 6.7,
+                    "evidence": "95B MoE (6.7B active/token) — runs across VRAM + RAM + SSD"},
+    "mistral-5":   {"moe": True, "tier_max_gb": 55, "host_pool_mib": 16384, "expert_pin": 0.34,
+                    "expert_plane_frac": 0.88, "active_b": 6.7,
+                    "evidence": "95B MoE (6.7B active/token) — runs across VRAM + RAM + SSD"},
+    "ling-3.0-tiny": {"moe": True, "tier_max_gb": 20, "host_pool_mib": 8192, "expert_pin": 0.4,
+                      "evidence": "compact MoE"},
+    "minicpm5":    {"moe": False, "evidence": "compact dense"},
+    "lfm3":        {"moe": False, "evidence": "compact dense hybrid"},
+    "nanbeige":    {"moe": False, "evidence": "looped dense transformer"},
 }
+
+
+# Known gfx12xx kernel block (upstream #1389 in 2.10.1): trellis-encoded MoE experts fail at startup.
+def is_blocked_gfx1200_trellis(name):
+    low = name.lower()
+    is_qwen4_moe = ("qwen4" in low or "qwen-4" in low) and ("35b" in low or "a3b" in low)
+    if not is_qwen4_moe:
+        return False
+    # disciplined-i4r uses plain i4 (works!); iq6r / iq4r-v4 / iq5r trellis containers fail #1389.
+    if "disciplined" in low and "i4r" in low and "iq4r" not in low:
+        return False
+    return any(tok in low for tok in ("iq6r", "iq5r", "iq4r-v4", "iqr-v4"))
+
+
+def assess_hf_config(repo, config):
+    """Inspect HF config.json to classify Dense vs MoE, vision tower, and rough param count."""
+    if not isinstance(config, dict):
+        return {"is_moe": None, "has_vision": False, "params_b": None, "n_experts": 0, "active_experts": 0}
+    tc = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    n_exp = int(tc.get("num_local_experts") or tc.get("n_routed_experts") or tc.get("num_experts") or 0)
+    active_exp = int(tc.get("num_experts_per_tok") or tc.get("num_selected_experts") or tc.get("top_k") or 0)
+    has_vision = bool(config.get("vision_config") or config.get("visual") or tc.get("vision_config"))
+    is_moe = n_exp > 1
+    hidden = int(tc.get("hidden_size") or 0)
+    layers = int(tc.get("num_hidden_layers") or 0)
+    inter = int(tc.get("intermediate_size") or tc.get("moe_intermediate_size") or 0)
+    params_b = None
+    if hidden and layers and inter:
+        if is_moe:
+            # rough active + routed parameter order of magnitude
+            total = layers * (4 * hidden * hidden + 3 * hidden * inter * n_exp)
+        else:
+            total = layers * (4 * hidden * hidden + 3 * hidden * inter)
+        params_b = round(total / 1e9, 1)
+    return {
+        "is_moe": is_moe,
+        "has_vision": has_vision,
+        "params_b": params_b,
+        "n_experts": n_exp,
+        "active_experts": active_exp,
+    }
+
+
+def select_best_recipe(recipes, is_moe=False, params_b=None):
+    """Score calibration-free recipes so dense models prefer VRAM-fitting quants (e.g. IQ3R/W4A8)
+    and drafter-bundled recipes over blindly grabbing recipe [0]."""
+    free = [x for x in recipes if not x[1]]
+    if not free:
+        return None
+    def score(item):
+        path, _needs, _head, *rest = item
+        has_drafter = bool(rest and rest[0])
+        bn = os.path.basename(path).lower()
+        s = 0
+        # Estimate rough bpp from recipe filename
+        bpp = 0.55
+        if "iq8" in bn or "q8" in bn or "i8" in bn or "bf16" in bn:
+            bpp = 1.05 if "bf16" not in bn else 2.0
+        elif "iq6" in bn or "q6" in bn:
+            bpp = 0.8
+        elif "iq5" in bn or "q5" in bn:
+            bpp = 0.68
+        elif "iq4" in bn or "q4" in bn or "w4a8" in bn or "i4r" in bn:
+            bpp = 0.55
+        elif "iq3" in bn or "q3" in bn or "i3r" in bn:
+            bpp = 0.42
+        elif "iq2" in bn or "q2" in bn:
+            bpp = 0.30
+        if not is_moe and params_b:
+            est_gb = params_b * bpp
+            if est_gb <= 13.5:
+                s += 50 + int(bpp * 10)  # fits 100% VRAM — prefer highest quality that fits!
+            else:
+                s -= 40  # penalize recipes that spill dense weights over PCIe
+        elif is_moe:
+            if bpp <= 0.6:
+                s += 20
+        if has_drafter:
+            s += 5  # prefer speculative-ready recipes when they fit
+        return s
+    return sorted(free, key=score, reverse=True)[0]
+
+
+def ensure_in_gpu0_exclusive(fleet_txt, model_name):
+    """Add model_name to groups.gpu0-exclusive (line-oriented text surgery)."""
+    m = re.search(r"^(    exclusive:\s*\[)([^\]]*)(\].*)$", fleet_txt, re.M)
+    if not m:
+        return fleet_txt
+    existing = [x.strip() for x in m.group(2).split(",") if x.strip()]
+    if model_name in existing:
+        return fleet_txt
+    existing.append(model_name)
+    replacement = f"{m.group(1)}{', '.join(existing)}{m.group(3)}"
+    return fleet_txt[:m.start()] + replacement + fleet_txt[m.end():]
+
+
+def reload_live_fleet():
+    try:
+        req = urllib.request.Request("http://127.0.0.1:8098/admin/reload", method="POST")
+        with urllib.request.urlopen(req, timeout=20) as r:
+            say(f"  fleet hot-reloaded ({r.status}) — live in Empyrean Studio")
+            return True
+    except Exception as e:
+        say(f"  fleet reload skipped ({e}) — run: empyrean fleet reload")
+        return False
 
 
 def family_of(name):
@@ -269,9 +520,53 @@ def streamed_speed_estimate(expert_plane_gb, resident_gb, active_per_token_gb):
     return usb / streamed  # tokens per second, disk-bound ceiling
 
 
+TIER_LABELS = {
+    "ALL-GPU": "All-GPU",
+    "HYBRID-RAM": "Hybrid · VRAM + RAM",
+    "3-TIER-SSD": "3-Tier · VRAM + RAM + SSD",
+    "STRETCH-OFFLOAD": "Stretch · Offload",
+    "CONVERT-READY": "Convert Ready",
+    "BLOCKED-GFX1200": "Blocked · gfx1200",
+    "REFUSED-FORMAT": "Unsupported Format",
+    "GGUF-ONLY": "GGUF Only",
+    "GGUF-LIMITED": "GGUF Limited",
+    "NEEDS-RECIPE": "Needs Recipe",
+}
+
+INSTALLABLE_VERDICTS = {"ALL-GPU", "HYBRID-RAM", "3-TIER-SSD", "STRETCH-OFFLOAD", "CONVERT-READY"}
+
+
+def tier_config_for(verdict, has_vision=False):
+    """Exact placement keys auto-wired into fleet.yaml for each execution tier."""
+    if verdict == "3-TIER-SSD":
+        cfg = {
+            "placement": "expert_tiered",
+            "weights-disk-tier": "true",
+            "host-pool-mib": 14336,
+            "expert-pin-top": 0.34,
+            "kv-cache-dtype": "i8",
+            "max-model-len": 32768,
+            "max-num-seqs": 1,
+        }
+        if has_vision:
+            cfg["vision-tower-placement"] = "ram"
+        return cfg
+    if verdict == "STRETCH-OFFLOAD":
+        cfg = {
+            "kv-cache-dtype": "i4r",
+            "max-model-len": 16384,
+            "max-num-seqs": 1,
+        }
+        if has_vision:
+            cfg["vision-tower-placement"] = "ram"
+        return cfg
+    return {}
+
+
 def fit_verdict(name, size_bytes):
-    """the llmfit idea, done with measured truths: not 'does it run' but HOW does it run
-    here, with the honest uncertainty stated. returns verdict, explanation lines."""
+    """Empowering 4-tier Localmaxxer fit assessment: never scold users with 'TOO-BIG'
+    for models Empyrean can actually boot via 2-tier or 3-tier offloading. Keep hard blocks
+    ONLY for genuine binary incompatibilities (legacy 1.x formats, #1389 trellis kernels)."""
     gb = size_bytes / 1e9
     fam = family_of(name)
     vram_free = (MACHINE["vram_total_mib"] - MACHINE["vram_desktop_mib"]) / 1024  # GiB
@@ -282,64 +577,64 @@ def fit_verdict(name, size_bytes):
         if rf in low:
             return ("REFUSED-FORMAT", [
                 f"the name says {rf} — and the current engine refuses that container format at startup",
-                "(legacy quantization retired in this generation of radiance).",
-                "no configuration fixes this. skip it, whatever the size.",
+                "(legacy quantization retired in this generation of empyrean).",
+                "no configuration fixes this. pick an IQ8R, IQR-V4, I4R, or BF16 container instead.",
             ])
+    if is_blocked_gfx1200_trellis(name):
+        return ("BLOCKED-GFX1200", [
+            f"{name} uses trellis-encoded MoE experts, which lack gfx12xx device kernels in 2.10.1 (upstream #1389).",
+            "It will fail at startup with 'device bands resolved to no kernel'.",
+            "Use a plain i4r container (e.g. qwen4-35b-a3b-disciplined-i4r) until upstream #1389 lands.",
+        ])
+    if fam and fam in ("muse-glimmer", "muse") and gb > vram_free - 1.0:
+        return ("STRETCH-OFFLOAD", [
+            f"~{gb:.1f} GB container — Muse Glimmer is ~30B dense + 1.8B vision (not a MoE).",
+            f"Exceeds {vram_free:.1f} GiB usable VRAM: installable with vision-tower-placement: ram + i4r KV, expecting ~8-12 tok/s over PCIe Gen3 x16.",
+            "Tip for 50+ tok/s: use an IQ3R quant + DFlash2 drafter so the dense weights stay in VRAM.",
+        ])
 
     if fam and MODEL_FAMILIES[fam]["moe"]:
         info = MODEL_FAMILIES[fam]
         if gb <= vram_free - 1.5:
-            return ("WHOLE", [f"~{gb:.0f} GB container, MoE — fits vram whole ({vram_free:.0f} GiB free).",
-                              "the best case: no tiering cost, full speed."])
+            return ("ALL-GPU", [f"~{gb:.0f} GB container, MoE — fits 100% in VRAM ({vram_free:.0f} GiB usable).",
+                                "Maximum decode speed with zero tiering overhead."])
         if gb <= info.get("tier_max_gb", 0) and info.get("host_pool_mib", 0) / 1024 <= host_free - 4:
-            return ("TIERED", [
-                f"~{gb:.0f} GB container, MoE ({fam}) — serves expert-tiered on this box.",
+            return ("HYBRID-RAM", [
+                f"~{gb:.0f} GB container, MoE ({fam}) — 2-tier VRAM + RAM (expert_tiered).",
                 f"evidence: {info['evidence']}",
-                f"the pattern: hot experts pinned in vram, the rest in a {info.get('host_pool_mib', 0) // 1024} GiB host pool.",
-                f"cold loads cost ~{gb / MACHINE['library_speed_mbs'] * 1000 / 60:.0f} min from the usb library — radhot to nvme",
-                "if it enters rotation. do not run two tiered monsters at once: host ram is the budget."])
-        # beyond the proven zone: the honest question is not CAN it serve but HOW FAST.
-        # residency = vram pinning + host pool against the expert plane; what misses
-        # streams from the usb library per token.
+                f"Auto-wired: hot experts pinned in VRAM, remaining experts in a {info.get('host_pool_mib', 0) // 1024} GiB host pool.",
+                f"Cold loads take ~{gb / MACHINE['library_speed_mbs'] * 1000 / 60:.1f} min from USB SSD (move to NVMe for ~15x faster starts)."])
         plane_frac = info.get("expert_plane_frac", 0.85)
         expert_plane = gb * plane_frac
         resident = STREAM_TRUTHS["vram_usable_gib"] * info.get("expert_pin", 0.25) / 0.34 \
                    + min(info.get("host_pool_mib", 0) / 1024.0, STREAM_TRUTHS["host_pool_max_gib"])
         active_b = info.get("active_b", 0)
         lines = [
-            f"~{gb:.0f} GB container, MoE ({fam}) — beyond the proven tiered zone",
-            f"({info.get('tier_max_gb', 0) or 'no'} GB proven max here). it would probably BOOT — the engine",
-            "streams experts from disk by design — but serving is not the same as usable.",
+            f"~{gb:.0f} GB MoE ({fam}) — runnable in 3-tier mode (VRAM + RAM + SSD via weights-disk-tier: true).",
+            "Empyrean auto-wires expert_tiered + 14 GiB host pool + disk streaming.",
         ]
         if active_b and expert_plane > 0:
-            # crude bits-per-weight from the container itself
-            bpw = gb * 8.0 / (gb / plane_frac / max(plane_frac, 0.5) * 1e9) * 1e9 if gb else 2.0
-            active_gb = active_b * 2.0 / 8.0  # ~2 bpw effective in the expert plane, honestly crude
+            active_gb = active_b * 2.0 / 8.0
             est = streamed_speed_estimate(expert_plane, resident, active_gb)
             residency_pct = min(100.0, 100.0 * resident / max(expert_plane, 1))
-            lines.append(f"residency estimate: ~{resident:.0f} of ~{expert_plane:.0f} GB expert mass ({residency_pct:.0f}%)")
+            lines.append(f"Memory residency estimate: ~{resident:.0f} of ~{expert_plane:.0f} GB expert mass ({residency_pct:.0f}%).")
             if est is not None:
                 if est >= 1.0:
-                    lines.append(f"disk-bound ceiling ~{est:.1f} tok/s — slow but batch-usable, routing skew decides")
-                elif est >= 0.1:
-                    lines.append(f"disk-bound ceiling ~{est:.2f} tok/s — geological: a 500-token reply is 20-80 min.")
+                    lines.append(f"USB SSD disk-bound ceiling: ~{est:.1f} tok/s (routing skew and NVMe boost this significantly).")
                 else:
-                    lines.append(f"disk-bound ceiling ~{est:.3f} tok/s — a token every {1/max(est,1e-9):.0f}+ seconds. demonstration-grade only.")
-            lines.append("the honest unlocks: more host RAM (the pool scales), NVMe for the library")
-            lines.append("(10x stream bandwidth), or both. the physics is the usb drive at 300 MB/s.")
-            return ("GEOLOGICAL", lines)
-        lines.append("no speed estimate — missing active-set knowledge for this family. measure before committing.")
-        return ("TOO-BIG", lines)
+                    lines.append(f"USB SSD disk-bound ceiling: ~{est:.2f} tok/s (best for experiments unless placed on NVMe / more RAM).")
+        lines.append("Fastest upgrades: place the .rad on NVMe (~10x stream bandwidth), add host RAM, or enable RADIANCE_CPU_TAIL=1.")
+        return ("3-TIER-SSD", lines)
     else:
-        # dense or unknown — dense does not tier: the whole weight set must fit vram
         if gb <= vram_free - 1.5:
-            note = "" if fam else " (family unknown — assuming dense, the safe assumption)"
-            return ("WHOLE", [f"~{gb:.0f} GB dense container — fits vram whole ({vram_free:.0f} GiB free).{note}"])
-        note = "" if fam else " family unknown, assumed dense."
-        return ("TOO-BIG", [
-            f"~{gb:.0f} GB dense container vs {vram_free:.0f} GiB usable vram — dense models do not tier.{note}",
-            "no config fixes this. the move is a smaller quant of the same weights",
-            "(iq3r/iq4r class for a 27B on this card — production qwen38 is 13.2 GB at iq3r)."])
+            note = "" if fam else " (family unknown — treated as dense)"
+            return ("ALL-GPU", [f"~{gb:.0f} GB dense container — fits 100% in VRAM ({vram_free:.0f} GiB usable).{note}"])
+        note = "" if fam else " (family unknown — treated as dense)"
+        return ("STRETCH-OFFLOAD", [
+            f"~{gb:.1f} GB dense container vs {vram_free:.1f} GiB usable VRAM{note}.",
+            "Still installable in Stretch mode (i4r KV + vision-tower-placement: ram); expect PCIe-limited decode (~8-12 tok/s if spilling).",
+            "Tip for full speed: pick a smaller quant (IQ3R / IQ4R) of the same model so weights fit 100% in VRAM.",
+        ])
 
 
 def hf_rad_sizes(repo):
@@ -394,16 +689,20 @@ def fleet_template_for(family):
     return keys
 
 
-def register_fleet(name, lib_target, family):
-    """write the fleet entry: production template where one exists, conservative
-    otherwise. measured defaults only — the hillclimb improves from here."""
+def register_fleet(name, lib_target, family, verdict=None, has_vision=False):
+    """write the fleet entry: auto-wire 3-tier (weights-disk-tier: true) or stretch offload
+    when verdict calls for it; clone production template otherwise."""
     fast = os.path.join(FAST_DIR, os.path.basename(lib_target))
     entry_keys = None
-    if family:
+    if family and verdict not in ("3-TIER-SSD", "STRETCH-OFFLOAD"):
         entry_keys = fleet_template_for(family)
     lines = [f"  {name}:", f"    model: {fast}"]
-    if entry_keys:
-        # clone the proven shape but drop identity-specific keys
+    tc = tier_config_for(verdict, has_vision=has_vision)
+    if tc:
+        for k, v in tc.items():
+            lines.append(f"    {k}: {v}")
+        say(f"  fleet entry auto-wired for {TIER_LABELS.get(verdict, verdict)} mode")
+    elif entry_keys:
         skip = {"model", "aliases"}
         for k, v in entry_keys.items():
             if k in skip:
@@ -414,21 +713,22 @@ def register_fleet(name, lib_target, family):
             say("  caveat: the expert-profile was measured on the aligned sibling's routing.")
             say("  fine-tuning rarely reshuffles expert popularity drastically, so it is a")
             say("  usable approximation — but if tuning shows weird tiering behavior, this")
-            say("  is the first suspect. radiance can measure a fresh profile for this container.")
+            say("  is the first suspect. empyrean can measure a fresh profile for this container.")
     else:
-        # conservative universal shape: hillclimb's job to improve it
         lines += [
             "    max-model-len: 16384",
             "    max-num-seqs: 1",
             "    kv-cache-dtype: i8",
         ]
         say("  fleet entry: conservative defaults (no production template for this family)")
+    storage = "usb" if ("/mnt/usb" in lib_target or "/media/" in lib_target) else "nvme"
+    lines += ["    metadata:", f"      storage: {storage}"]
     return lines
 
 
 args_tune = False
 
-def execute_prebuilt(repo, rad_file, size):
+def execute_prebuilt(repo, rad_file, size, verdict=None):
     """ACQUIRE + REGISTER for the prebuilt path. download to the library with hfget
     (resumable, manifest-verified), seed the fast symlink, hand to the tuner."""
     say(f"\n[acquire] {repo} — {size / 1e9:.1f} GB to the library")
@@ -488,7 +788,8 @@ def execute_prebuilt(repo, rad_file, size):
     if fleet_txt and re.search(rf"^  {re.escape(name)}:", fleet_txt, re.M):
         say(f"  fleet already carries {name} — entry untouched")
     elif fleet_txt:
-        entry_lines = register_fleet(name, lib_target, fam)
+        has_vis = any(k in name.lower() for k in ("vl", "vision", "muse", "gemma4", "gemma-4"))
+        entry_lines = register_fleet(name, lib_target, fam, verdict=verdict, has_vision=has_vis)
         backup = FLEET_YAML + f".bak-{int(time.time())}"
         import shutil as sh
         sh.copy2(FLEET_YAML, backup)
@@ -497,15 +798,19 @@ def execute_prebuilt(repo, rad_file, size):
         m = re.search(r"^models:\n", fleet_txt, re.M)
         if m:
             new_txt = fleet_txt[:m.end()] + entry_txt + fleet_txt[m.end():]
+            new_txt = ensure_in_gpu0_exclusive(new_txt, name)
             with open(FLEET_YAML, "w") as f:
                 f.write(new_txt)
             chk = subprocess.run(
-                [os.path.join(BUILD, "bin", "radiance"), "--check", "--config", FLEET_YAML],
+                [EMPYREAN_BIN, "--check", "--config", FLEET_YAML],
                 capture_output=True, text=True, timeout=60,
-                env={**os.environ, "RADIANCE_RAD_DIR": "x", "RADIANCE_STATE_DIR": "x",
-                     "RADIANCE_DEPLOY_DIR": "x"})
+                env={**os.environ, "RADIANCE_HOME": os.path.join(BUILD, "radiance_home"),
+                     "RADIANCE_STATE_DIR": STATE_DIR,
+                     "RADIANCE_DEPLOY_DIR": DEPLOY_DIR})
             if chk.returncode == 0:
                 say(f"  fleet.yaml updated and engine-validated (backup: {os.path.basename(backup)})")
+                if not args_tune:
+                    reload_live_fleet()
             else:
                 sh.copy2(backup, FLEET_YAML)
                 say("  VALIDATION FAILED — fleet.yaml rolled back unchanged.")
@@ -516,14 +821,15 @@ def execute_prebuilt(repo, rad_file, size):
     else:
         say(f"  no fleet at {FLEET_YAML} — skipping registration")
 
-    say("\n[tune] the remaining step is measurement-driven tuning:")
+    say("\n[tune] measurement-driven auto-tuning (lxe levers + sybil smell test):")
     hill = [sys.executable, os.path.join(RADIANCE_ROOT, "scripts", "rad-hillclimb"),
-            "--model", lib_target, "--model-name", name]
+            "--model", fast, "--model-name", name,
+            "--apply", "--unload-fleet", "--run-rad-tune", "--reload-fleet"]
     if args_tune:
-        say("  chaining the tuner now — it monopolizes the gpu; ctrl-c is safe, it resumes-ish")
+        say("  chaining the tuner now — it unloads any active model, runs rad-tune + A/B hillclimb, and reloads the fleet")
         return subprocess.run(hill).returncode
     say("  " + " ".join(hill))
-    say("  run when the box is free, or re-run this command with --tune to chain it.")
+    say("  run when the box is free, or re-run with --tune to chain it.")
     return 0
 
 
@@ -637,10 +943,12 @@ def execute_convert(repo, config, family_hint, args, variant=None):
         say("  'Calibration' is the playbook.")
         return 1
 
-    selfcontained = [x for x in free if len(x) < 4 or not x[3]]
-    recipe, _, head = (selfcontained or free)[0][:3]
-    say(f"  selected: {os.path.basename(recipe)} (calibration-free" +
-        (", self-contained" if selfcontained else " — needs a drafter checkpoint: not recommended") + ")")
+    meta = assess_hf_config(repo, config)
+    chosen = select_best_recipe(recipes, is_moe=bool(meta["is_moe"]), params_b=meta["params_b"])
+    recipe, _, head = chosen[:3]
+    selfcontained = len(chosen) < 4 or not chosen[3]
+    say(f"  selected (fit-scored): {os.path.basename(recipe)} (calibration-free" +
+        (", self-contained" if selfcontained else ", bundles a drafter checkpoint") + ")")
     say(f"    {head[:100]}")
 
     # download with the hf cli — resumable, fast, authenticated
@@ -724,7 +1032,7 @@ def execute_convert(repo, config, family_hint, args, variant=None):
     return register_and_finish(out_rad, family_hint)
 
 
-def register_and_finish(rad_path, family):
+def register_and_finish(rad_path, family, verdict=None):
     """shared tail: fast symlink, fleet entry, tune handoff."""
     say("\n[register]")
     os.makedirs(FAST_DIR, exist_ok=True)
@@ -733,37 +1041,43 @@ def register_and_finish(rad_path, family):
         os.symlink(rad_path, fast)
         say(f"  fast symlink seeded: {fast}")
     name = os.path.basename(rad_path)[:-4]
-    lines = register_fleet(name, rad_path, family)
+    has_vis = any(k in name.lower() for k in ("vl", "vision", "muse", "gemma4", "gemma-4"))
+    lines = register_fleet(name, rad_path, family, verdict=verdict, has_vision=has_vis)
+    import shutil as sh
     backup = FLEET_YAML + f".bak-{int(time.time())}"
     sh.copy2(FLEET_YAML, backup)
     txt = open(FLEET_YAML).read()
     insertion = "\n".join(lines) + "\n"
-    m = re.search(r"^  [\w.\-]+:\n", txt, re.M)
+    m = re.search(r"^models:\n", txt, re.M)
     if m:
-        txt = txt[:m.start()] + insertion + txt[m.start():]
+        txt = txt[:m.end()] + insertion + txt[m.end():]
     else:
         txt += "\n" + insertion
+    txt = ensure_in_gpu0_exclusive(txt, name)
     open(FLEET_YAML, "w").write(txt)
     check = subprocess.run(
-        [os.path.join(BUILD, "bin", "radiance"), "--check", "--config", FLEET_YAML],
+        [EMPYREAN_BIN, "--check", "--config", FLEET_YAML],
         capture_output=True, text=True,
-        env={**os.environ, "RADIANCE_DEPLOY_DIR": os.path.join(RADIANCE_ROOT, "deploy", "rx9060xt"),
-             "RADIANCE_STATE_DIR": os.path.expanduser("~/.local/share/radiance")})
+        env={**os.environ, "RADIANCE_HOME": os.path.join(BUILD, "radiance_home"),
+             "RADIANCE_DEPLOY_DIR": DEPLOY_DIR,
+             "RADIANCE_STATE_DIR": STATE_DIR})
     if check.returncode == 0:
         say(f"  fleet.yaml updated and engine-validated (backup: {os.path.basename(backup)})")
+        if not args_tune:
+            reload_live_fleet()
     else:
         sh.copy2(backup, FLEET_YAML)
         say("  VALIDATION FAILED — fleet.yaml rolled back unchanged.")
         say("  the raw complaint: " + "\n  ".join((check.stdout + check.stderr).strip().splitlines()[-4:]))
         return 1
-    say("\n[tune] the last stage — measurement-driven, unattended:")
-    say(f"  python3 {os.path.join(RADIANCE_ROOT, 'scripts', 'rad-hillclimb')} \\")
-    say(f"    --model {fast} --model-name {name} --memory-cap-gib 10 --apply")
+    say("\n[tune] measurement-driven auto-tuning (lxe levers + sybil smell test):")
+    hill = [sys.executable, os.path.join(RADIANCE_ROOT, "scripts", "rad-hillclimb"),
+            "--model", fast, "--model-name", name, "--memory-cap-gib", "16",
+            "--apply", "--unload-fleet", "--run-rad-tune", "--reload-fleet"]
+    say("  " + " ".join(hill))
     if args_tune:
-        say("  --tune given: chaining now (gpu monopolized until done)")
-        return subprocess.run(["python3", os.path.join(RADIANCE_ROOT, "scripts", "rad-hillclimb"),
-                               "--model", fast, "--model-name", name,
-                               "--memory-cap-gib", "10", "--apply"]).returncode
+        say("  --tune given: chaining now (unloads fleet, runs rad-tune + A/B hillclimb, reloads)")
+        return subprocess.run(hill).returncode
     return 0
 
 
@@ -775,10 +1089,15 @@ def main():
     ap.add_argument("--plan-only", action="store_true", help="advise the path without executing")
     ap.add_argument("--go", action="store_true", help="execute the plan (downloads, copies)")
     ap.add_argument("--tune", action="store_true", help="chain rad-hillclimb after registration")
+    ap.add_argument("--allow-unsafe", action="store_true", help="override supply-chain template warning")
+    ap.add_argument("--json", action="store_true", help="emit structured JSON plan output (for Empyrean Studio)")
     ap.add_argument("--workdir", default=None)
     args = ap.parse_args()
     global args_tune
     args_tune = args.tune
+
+    def emit_json(obj):
+        print(json.dumps(obj, indent=2), flush=True)
 
     if args.search:
         say(f"searching the hub for prebuilt radiance containers: {' '.join(args.search)}")
@@ -800,9 +1119,22 @@ def main():
         ap.error("a target or --search is required")
 
     r = resolve(args.target)
-    say(f"target: {args.target}  ({r['kind']})")
+    if not args.json:
+        say(f"target: {args.target}  ({r['kind']})")
 
     if r["kind"] == "gguf":
+        if args.json:
+            emit_json({
+                "ok": True, "target": args.target, "kind": "gguf",
+                "arch": r.get("gguf_arch"), "is_moe": None, "has_vision": False,
+                "verdict": "GGUF-LIMITED",
+                "warnings": ["GGUF quant blocks rarely match Empyrean's native IQR/W4A8 kernels directly."],
+                "summary": f"Local GGUF ({r.get('gguf_arch') or 'unknown'} ftype {r.get('gguf_ftype')}). Prefer original safetensors or a prebuilt .rad container.",
+                "prebuilt_rads": [], "recipes": [], "selected_recipe": None,
+                "recommended_action": "search-rad", "est_cold_load_s": None, "est_tps_note": None,
+                "next_steps": ["Search for a prebuilt .rad container on Hugging Face", "Or provide the original safetensors repo to convert cleanly"],
+            })
+            return 0
         say("")
         say("assessment: this is a quantized gguf. measured truth about these:")
         say("")
@@ -841,63 +1173,178 @@ def main():
         return 0 if args.plan_only else 1
 
     if r["kind"] == "rad":
+        sz = os.path.getsize(r["path"])
+        name = os.path.basename(r["path"])[:-4]
+        v, lines = fit_verdict(name, sz)
+        real_p = os.path.realpath(r["path"])
+        is_usb = "/mnt/usb" in real_p or "/media/" in real_p
+        cold_s = round(sz / ((MACHINE["library_speed_mbs"] if is_usb else MACHINE["hot_speed_mbs"]) * 1024 * 1024), 1)
+        fam = family_of(name)
+        is_moe = bool(MODEL_FAMILIES[fam]["moe"]) if fam and fam in MODEL_FAMILIES else None
+        has_vis = any(k in name.lower() for k in ("vl", "vision", "gemma4", "gemma-4", "muse"))
+        can_inst = v in INSTALLABLE_VERDICTS
+        if args.json:
+            sec = scan_supply_chain(rad_path=r["path"])
+            emit_json({
+                "ok": True, "target": args.target, "kind": "rad", "arch": fam,
+                "is_moe": is_moe, "has_vision": has_vis,
+                "verdict": v, "tier_label": TIER_LABELS.get(v, v),
+                "can_install": can_inst,
+                "tier_config": tier_config_for(v, has_vision=has_vis),
+                "security": sec,
+                "warnings": lines if v not in ("ALL-GPU", "HYBRID-RAM") else [],
+                "summary": f"Local .rad container ({sz / 1e9:.1f} GB on {'USB SSD' if is_usb else 'NVMe'}) — {TIER_LABELS.get(v, v)}.",
+                "prebuilt_rads": [{"name": os.path.basename(r["path"]), "size_gb": round(sz / 1e9, 1), "verdict": v}],
+                "recipes": [], "selected_recipe": None,
+                "recommended_action": "register-and-tune" if can_inst else "blocked",
+                "est_cold_load_s": cold_s,
+                "est_tps_note": "Will be measured honestly by rad-hillclimb (no guesswork)." if v in ("ALL-GPU", "HYBRID-RAM") else lines[0],
+                "next_steps": ["Register into fleet.yaml (unpinned) with auto-wired tier config and run measured rad-hillclimb"],
+            })
+            return 0
         say("already a radiance container — no conversion needed.")
-        say("the remaining pipeline is tune + register, both automatic:")
-        say(f"  python3 {os.path.join(RADIANCE_ROOT, 'scripts', 'rad-hillclimb')} --model {r['path']}")
+        say(f"  tier: [{TIER_LABELS.get(v, v)}] ({sz / 1e9:.1f} GB, ~{cold_s:.0f}s cold load on {'USB' if is_usb else 'NVMe'})")
+        for ln in lines:
+            say(f"  {ln}")
+        if args.go:
+            return register_and_finish(r["path"], fam, verdict=v)
+        say("to register & tune:  empyrean add {} --go --tune".format(r["path"]))
+        say(f"or tune directly:    python3 {os.path.join(RADIANCE_ROOT, 'scripts', 'rad-hillclimb')} --model {r['path']} --apply --unload-fleet --run-rad-tune --reload-fleet")
         return 0
 
     if r["kind"] == "hf-repo":
         files = hf_files(r["repo"])
         if files is None:
-            say(f"cannot reach or no such repo: {r['repo']}")
+            if args.json:
+                emit_json({"ok": False, "target": args.target, "kind": "hf-repo", "verdict": "UNREACHABLE",
+                           "can_install": False,
+                           "warnings": [f"Could not reach Hugging Face or repo does not exist: {r['repo']}"],
+                           "summary": "Repo unreachable."})
+            else:
+                say(f"cannot reach or no such repo: {r['repo']}")
             return 1
         rads = hf_rad_sizes(r["repo"])
         sts = [f for f in files if f.endswith(".safetensors")]
         ggufs = [f for f in files if f.endswith(".gguf")]
-        say(f"repo contents: {len(rads)} .rad, {len(sts)} safetensors, {len(ggufs)} gguf files")
+        if not args.json:
+            say(f"repo contents: {len(rads)} .rad, {len(sts)} safetensors, {len(ggufs)} gguf files")
         if rads:
-            say("")
+            if not args.json:
+                say("")
+            rank = {"ALL-GPU": 0, "HYBRID-RAM": 1, "3-TIER-SSD": 2, "STRETCH-OFFLOAD": 3}
             best = None
+            rad_items = []
+            warnings = []
             for name, size in rads:
                 verdict, lines = fit_verdict(name, size)
-                say(f"  {name}  —  {size / 1e9:.1f} GB  [{verdict}]")
-                for ln in lines:
-                    say(f"    {ln}")
-                say("")
-                if verdict in ("WHOLE", "TIERED") and best is None:
-                    best = (name, size, verdict)
+                rad_items.append({"name": name, "size_gb": round(size / 1e9, 1), "verdict": verdict,
+                                  "tier_label": TIER_LABELS.get(verdict, verdict), "notes": lines})
+                if verdict not in ("ALL-GPU", "HYBRID-RAM"):
+                    warnings.append(f"{name}: [{TIER_LABELS.get(verdict, verdict)}] {lines[0]}")
+                if not args.json:
+                    say(f"  {name}  —  {size / 1e9:.1f} GB  [{TIER_LABELS.get(verdict, verdict)}]")
+                    for ln in lines:
+                        say(f"    {ln}")
+                    say("")
+                if verdict in rank:
+                    if best is None or rank[verdict] < rank[best[2]]:
+                        best = (name, size, verdict)
+            fam = family_of(r["repo"]) or family_of(rads[0][0])
+            is_moe = bool(MODEL_FAMILIES[fam]["moe"]) if fam and fam in MODEL_FAMILIES else None
+            has_vis = any(k in r["repo"].lower() for k in ("vl", "vision", "muse", "gemma4", "gemma-4"))
+            if args.json:
+                sec = scan_supply_chain(files=files, repo=r["repo"])
+                pick = best or (rads[0][0], rads[0][1], rad_items[0]["verdict"])
+                pv = pick[2]
+                can_inst = pv in INSTALLABLE_VERDICTS
+                cold_s = round(pick[1] / (MACHINE["library_speed_mbs"] * 1024 * 1024), 1)
+                emit_json({
+                    "ok": True, "target": args.target, "kind": "hf-repo", "arch": fam,
+                    "is_moe": is_moe, "has_vision": has_vis,
+                    "verdict": pv,
+                    "tier_label": TIER_LABELS.get(pv, pv),
+                    "can_install": can_inst,
+                    "tier_config": tier_config_for(pv, has_vision=has_vis),
+                    "security": sec,
+                    "warnings": warnings,
+                    "summary": (f"Prebuilt .rad ready: {pick[0]} ({pick[1] / 1e9:.1f} GB) — {TIER_LABELS.get(pv, pv)}."
+                                if best else f"Prebuilt .rad blocked on this GPU/engine ({TIER_LABELS.get(pv, pv)})."),
+                    "prebuilt_rads": rad_items, "recipes": [], "selected_recipe": None,
+                    "recommended_action": "install-prebuilt" if can_inst else "blocked",
+                    "est_cold_load_s": cold_s,
+                    "est_tps_note": (f"~{cold_s:.0f}s cold load on USB SSD; real tok/s measured after hillclimb."
+                                     if pv in ("ALL-GPU", "HYBRID-RAM") else rad_items[0]["notes"][0]),
+                    "next_steps": (["Download prebuilt .rad -> auto-wire tier config (unpinned) -> run rad-tune + rad-hillclimb"]
+                                   if can_inst else rad_items[0]["notes"]),
+                })
+                return 0
             if best is None:
-                say("no container in this repo fits this machine honestly. the moves:")
-                say("  - search other quants of the same weights:  rad-prep --search <family>")
-                say("  - conversion from originals at a card-fitting quant is rad-prep's other arm")
+                say("every container in this repo is blocked by binary/kernel compatibility on this GPU.")
                 return 1
             name, size, verdict = best
-            say(f"selected: {name} [{verdict}]")
-            say(f"plan: download {size / 1e9:.1f} GB -> tune with rad-hillclimb -> register in fleet")
+            say(f"selected: {name} [{TIER_LABELS.get(verdict, verdict)}]")
+            say(f"plan: download {size / 1e9:.1f} GB -> auto-wire {TIER_LABELS.get(verdict, verdict)} -> tune with rad-hillclimb")
             if not args.go:
                 say("\nthis was the plan. to execute it:  rad-prep {} --go".format(r["repo"]))
                 return 0
-            return execute_prebuilt(r["repo"], name, size)
+            return execute_prebuilt(r["repo"], name, size, verdict=verdict)
         elif sts:
-            say("\noriginal checkpoint — this is conversion stock.")
             config = fetch_config_json(r["repo"])
             mtype = (config or {}).get("model_type", "")
             archs = (config or {}).get("architectures") or ["?"]
-            say(f"  architecture: {archs[0]} (model_type {mtype or 'unknown'})")
+            meta = assess_hf_config(r["repo"], config)
+            fam = family_of(r["repo"])
+            is_moe = meta["is_moe"] if meta["is_moe"] is not None else (bool(MODEL_FAMILIES[fam]["moe"]) if fam else False)
             fam_hint = re.sub(r"[^a-z0-9]", "", mtype) if mtype else re.sub(r"[^a-z0-9]", "", r["repo"].split("/")[-1].lower().replace("qwen3.8", "q38"))
             variant = variant_of(r["repo"])
             recipes = recipes_for(fam_hint, variant)
             if not recipes and variant:
-                say(f"  (nothing at variant {variant} — widening to the family)")
                 recipes = recipes_for(fam_hint)
+            chosen = select_best_recipe(recipes, is_moe=is_moe, params_b=meta["params_b"])
             free = [x for x in recipes if not x[1]]
+            warnings = []
+            verdict = "CONVERT-READY" if chosen else "NEEDS-RECIPE"
+            if not is_moe and (meta["params_b"] or 0) >= 24:
+                warnings.append(
+                    f"~{meta['params_b']}B DENSE model — on 15.9 GiB VRAM you MUST pick an IQ3R/W4A8 quant"
+                    + (" + vision-tower-placement: ram" if meta["has_vision"] else "")
+                    + " or it will spill onto PCIe (~8-12 tok/s)."
+                )
+            sec = scan_supply_chain(files=files, config=config, repo=r["repo"])
+            if args.json:
+                emit_json({
+                    "ok": True, "target": args.target, "kind": "hf-repo",
+                    "arch": mtype or archs[0], "is_moe": is_moe,
+                    "has_vision": meta["has_vision"],
+                    "verdict": verdict,
+                    "tier_label": TIER_LABELS.get(verdict, verdict),
+                    "can_install": bool(chosen) and (not sec["template_risk"] or args.allow_unsafe),
+                    "security": sec,
+                    "warnings": warnings,
+                    "summary": f"Original safetensors ({'MoE' if is_moe else 'Dense'}, arch {archs[0]}) — {len(free)} calibration-free recipe(s).",
+                    "prebuilt_rads": [],
+                    "recipes": [os.path.basename(x[0]) for x in recipes[:6]],
+                    "selected_recipe": os.path.basename(chosen[0]) if chosen else None,
+                    "recommended_action": "convert-and-tune" if chosen else "needs-recipe",
+                    "est_cold_load_s": None,
+                    "est_tps_note": warnings[0] if warnings else "Fit-scored recipe selected; real speed measured after conversion.",
+                    "next_steps": (["Download safetensors -> verify shards -> convert with " + os.path.basename(chosen[0]) + " -> register & tune"]
+                                   if chosen else ["No calibration-free recipe in data/recipes yet."]),
+                })
+                return 0
+            say("\noriginal checkpoint — this is conversion stock.")
+            say(f"  architecture: {archs[0]} (model_type {mtype or 'unknown'}, {'MoE' if is_moe else 'Dense'}{' + vision' if meta['has_vision'] else ''})")
+            for w in warnings:
+                say(f"  WARNING: {w}")
             if recipes:
                 say(f"  {len(recipes)} matching recipe(s), {len(free)} calibration-free")
                 for path, needs, head, *rest in recipes[:4]:
                     tag = "needs calibration" if needs else "calibration-free"
                     if rest and rest[0]:
-                        tag += ", needs a drafter checkpoint"
+                        tag += ", bundles drafter"
                     say(f"    {os.path.basename(path)}  [{tag}]")
+                if chosen:
+                    say(f"  best fit-scored recipe: {os.path.basename(chosen[0])}")
                 if free and not args.go:
                     say("\nplan: download -> convert -> register -> tune.")
                     say(f"to execute:  rad-prep {r['repo']} --go   (add --tune to chain the tuner)")
@@ -905,15 +1352,37 @@ def main():
                 say("  no matching recipe in data/recipes — conversion means writing one,")
                 say("  or picking a variant the recipes cover.")
             if args.go:
+                if sec["template_risk"] and not args.allow_unsafe:
+                    say("\n[security] REFUSING to convert: template-injection signature detected.")
+                    for fnd in sec["findings"]:
+                        say("  - " + fnd)
+                    say("  pass --allow-unsafe only after inspecting the repo manually.")
+                    return 1
                 if not free:
                     say("\nno calibration-free recipe — refusing to pretend. see above.")
                     return 1
                 return execute_convert(r["repo"], config or {}, fam_hint, args, variant)
         elif ggufs:
+            if args.json:
+                emit_json({
+                    "ok": True, "target": args.target, "kind": "hf-repo", "arch": None,
+                    "is_moe": None, "has_vision": False, "verdict": "GGUF-ONLY",
+                    "warnings": ["This repo only hosts GGUF files — usually not ideal conversion stock for Empyrean."],
+                    "summary": "GGUF-only repo. Prefer original safetensors or a prebuilt .rad repo.",
+                    "prebuilt_rads": [], "recipes": [], "selected_recipe": None,
+                    "recommended_action": "search-rad", "est_cold_load_s": None, "est_tps_note": None,
+                    "next_steps": ["Search Hugging Face for a prebuilt .rad container or original safetensors."],
+                })
+                return 0
             say("\nonly gguf in this repo — see the gguf assessment: usually not conversion stock.")
             say("better: find the original safetensors repo (the same publisher often has one).")
         return 0
 
+    if args.json:
+        emit_json({"ok": False, "target": args.target, "kind": r["kind"], "verdict": "UNSUPPORTED-TARGET",
+                   "warnings": [f"Target kind '{r['kind']}' is not yet handled by rad-prep."],
+                   "summary": "Unsupported target."})
+        return 1
     say(f"target kind '{r['kind']}' — full pipeline support lands in stages; for now use --search")
     return 1
 

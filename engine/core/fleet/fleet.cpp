@@ -42,7 +42,11 @@
 #include <sstream>
 #include <thread>
 
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -51,6 +55,195 @@
 namespace rad::fleet {
 
 namespace {
+
+/* Empyrean Studio onboard/convert/tune job state (singleton per fleet process).
+ * Never uses a shell: all invocations are fork/execvp with strict target validation. */
+struct OnboardJobState {
+    std::mutex mu;
+    bool has_job = false;
+    bool active = false;
+    pid_t pid = -1;
+    std::string id;
+    std::string mode;
+    std::string target;
+    std::string status;  /* running | done | failed | cancelled */
+    std::string stage;
+    int64_t started_unix = 0;
+    int64_t finished_unix = 0;
+    int exit_code = -1;
+    std::deque<std::string> lines;
+    std::thread reader;
+    uint64_t seq = 0;
+
+    void push_line_locked(const std::string& line) {
+        if (line.empty()) return;
+        std::string clean = line;
+        if (clean.size() > 400) clean.resize(400);
+        lines.push_back(clean);
+        while (lines.size() > 400) lines.pop_front();
+        if (clean.find("[acquire]") != std::string::npos) stage = "acquire";
+        else if (clean.find("[convert]") != std::string::npos) stage = "convert";
+        else if (clean.find("[register") != std::string::npos) stage = "register";
+        else if (clean.find("[rad-tune]") != std::string::npos) stage = "rad-tune";
+        else if (clean.find("[preflight]") != std::string::npos) stage = "preflight";
+        else if (clean.find("[ceiling]") != std::string::npos) stage = "ceiling";
+        else if (clean.find("[measuring baseline]") != std::string::npos) stage = "baseline";
+        else if (clean.find("[lever:") != std::string::npos) stage = "hillclimb";
+        else if (clean.find("[quality gates]") != std::string::npos) stage = "gates";
+        else if (clean.find("[tune]") != std::string::npos) stage = "tune";
+        else if (clean.find("[audit]") != std::string::npos) stage = "audit";
+        else if (clean.find("[garak]") != std::string::npos) stage = "garak";
+        else if (clean.find("RESULT —") != std::string::npos) stage = "report";
+    }
+
+    Json snapshot() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!has_job) return Json{ { "active", false }, { "job", nullptr } };
+        Json arr = Json::array();
+        for (const std::string& l : lines) arr.push_back(l);
+        return Json{
+            { "active", active },
+            { "job", {
+                { "id", id },
+                { "mode", mode },
+                { "target", target },
+                { "status", status },
+                { "stage", stage },
+                { "started_unix", started_unix },
+                { "finished_unix", finished_unix },
+                { "exit_code", exit_code },
+                { "lines", arr },
+            } },
+        };
+    }
+
+    void cancel_and_join() {
+        pid_t p = -1;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (active && pid > 0) {
+                p = pid;
+                status = "cancelled";
+            }
+        }
+        if (p > 0) {
+            ::kill(-p, SIGTERM);
+            for (int i = 0; i < 20; ++i) {
+                int st = 0;
+                if (::waitpid(p, &st, WNOHANG) != 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            ::kill(-p, SIGKILL);
+        }
+        if (reader.joinable()) reader.join();
+    }
+};
+
+OnboardJobState& onboard_state() {
+    static OnboardJobState s;
+    return s;
+}
+
+std::string empyrean_scripts_dir() {
+    char buf[4096] = {};
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        std::filesystem::path exe(buf);
+        const std::filesystem::path p = exe.parent_path().parent_path().parent_path() / "scripts";
+        if (std::filesystem::is_directory(p)) return p.string();
+    }
+    return "";
+}
+
+bool safe_onboard_target(const std::string& t) {
+    if (t.empty() || t.size() > 256) return false;
+    if (t.front() == '-') return false;
+    if (t.find("..") != std::string::npos) return false;
+    for (unsigned char c : t) {
+        const bool ok = std::isalnum(c) || c == '.' || c == '_' || c == '/' ||
+                        c == '@' || c == ':' || c == '~' || c == '-' || c == '+';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::string expand_tilde_path(const std::string& p) {
+    if (p.size() >= 2 && p[0] == '~' && p[1] == '/') {
+        if (const char* home = std::getenv("HOME")) return std::string(home) + p.substr(1);
+    }
+    return p;
+}
+
+bool run_exec_capture(const std::vector<std::string>& argv, int timeout_ms, std::string* out, int* exit_code) {
+    int fds[2];
+    if (::pipe(fds) != 0) return false;
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+        ::setpgid(0, 0);
+        ::dup2(fds[1], STDOUT_FILENO);
+        ::dup2(fds[1], STDERR_FILENO);
+        ::close(fds[0]);
+        ::close(fds[1]);
+        std::vector<char*> cargs;
+        cargs.reserve(argv.size() + 1);
+        for (const std::string& a : argv) cargs.push_back(const_cast<char*>(a.c_str()));
+        cargs.push_back(nullptr);
+        ::execvp(cargs[0], cargs.data());
+        ::_exit(127);
+    }
+    ::close(fds[1]);
+    int flags = ::fcntl(fds[0], F_GETFL, 0);
+    if (flags >= 0) ::fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    char buf[4096];
+    out->clear();
+    bool exited = false;
+    int status = 0;
+    while (true) {
+        struct pollfd pfd { fds[0], POLLIN, 0 };
+        const int rem_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (rem_ms <= 0) {
+            ::kill(-pid, SIGKILL);
+            break;
+        }
+        const int pr = ::poll(&pfd, 1, std::min(rem_ms, 200));
+        if (pr > 0) {
+            ssize_t r;
+            while ((r = ::read(fds[0], buf, sizeof(buf))) > 0) {
+                if (out->size() < 262144) out->append(buf, (size_t)r);
+            }
+            if (r == 0) {
+                // EOF
+                if (::waitpid(pid, &status, 0) == pid) exited = true;
+                break;
+            }
+        }
+        const pid_t wr = ::waitpid(pid, &status, WNOHANG);
+        if (wr == pid) {
+            ssize_t r;
+            while ((r = ::read(fds[0], buf, sizeof(buf))) > 0) {
+                if (out->size() < 262144) out->append(buf, (size_t)r);
+            }
+            exited = true;
+            break;
+        }
+    }
+    ::close(fds[0]);
+    if (!exited) {
+        ::waitpid(pid, &status, 0);
+        *exit_code = -1;
+        return false;
+    }
+    *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return true;
+}
 
 /* Returns idle pinned staging pools (sweep rings/windows and paging scratch) and unused glibc
  * arena pages to the OS so an idle fleet or tight host-pin check does not lose GiBs to
@@ -4526,17 +4719,17 @@ void Fleet::add_routes() {
     /* The server's own recent log lines, newest-last, from the in-process ring (rad_internal.h):
      * the dashboard cannot tail the server's stderr file — it IS the server — so this is how a
      * browser reads what the engine says. `since` is a sequence number for incremental polls,
-     * `tail` caps the count (default 200, most 1024). Reading the ring touches nothing: no model
+     * `tail` caps the count (default 500, most 4096). Reading the ring touches nothing: no model
      * wakes, nothing blocks. As guarded as /admin/fleet — the lines name paths, models, errors. */
     front_.route("GET", "/admin/logs", [this, guard](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
         uint64_t since = 0;
-        size_t tail = 200;
+        size_t tail = 500;
         if (auto it = q.query.find("since"); it != q.query.end()) since = std::strtoull(it->second.c_str(), nullptr, 10);
         if (auto it = q.query.find("tail"); it != q.query.end()) {
             tail = (size_t)std::strtoul(it->second.c_str(), nullptr, 10);
             if (tail < 1) tail = 1;
-            if (tail > 1024) tail = 1024;
+            if (tail > 4096) tail = 4096;
         }
         uint64_t newest = 0;
         const auto entries = log_ring_read(since, tail, &newest);
@@ -4561,6 +4754,14 @@ void Fleet::add_routes() {
         for (const std::string& a : lan) lan_arr.push_back(a);
         json subnets_arr = json::array();
         for (const std::string& s : op_.keyless_subnets) subnets_arr.push_back(s);
+        json allow_hosts_arr = json::array();
+        for (const std::string& h : op_.allow_hosts) allow_hosts_arr.push_back(h);
+        char host_buf[256] = {};
+        std::string machine_host;
+        if (::gethostname(host_buf, sizeof(host_buf) - 1) == 0) {
+            host_buf[sizeof(host_buf) - 1] = '\0';
+            machine_host = host_buf;
+        }
         const bool wildcard = access_host_wildcard(op_.host);
         json body = {
             { "bind_host", op_.host },
@@ -4569,6 +4770,8 @@ void Fleet::add_routes() {
             { "keyless_remote_access", op_.keyless_remote_access },
             { "loopback_keyless", op_.loopback_keyless },
             { "keyless_subnets", subnets_arr },
+            { "allow_hosts", allow_hosts_arr },
+            { "hostname", machine_host },
             { "wildcard", wildcard },
             { "lan_addresses", lan_arr },
             { "reach", access_reach(op_.host) },
@@ -5048,6 +5251,639 @@ void Fleet::add_routes() {
         if (!r.second.empty()) return bad(q, 400, "reload refused: " + r.second);
         return ok(*out);
     });
+    /* ---- Empyrean Studio: onboard / convert / measured auto-tune routes ---- */
+    front_.route("POST", "/admin/onboard/plan", [this, guard, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const json body = json::parse(q.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object() || !body.contains("target") || !body["target"].is_string())
+            return bad(q, 400, "expected {\"target\": \"<hf-repo-or-path>\"}");
+        const std::string target = expand_tilde_path(body["target"].get<std::string>());
+        if (!safe_onboard_target(target))
+            return bad(q, 400, "target contains disallowed characters or traversal");
+        const std::string scripts = empyrean_scripts_dir();
+        if (scripts.empty())
+            return bad(q, 500, "could not locate engine scripts directory");
+        const std::string script = scripts + "/rad-prep";
+        std::string out;
+        int rc = -1;
+        if (!run_exec_capture({ "python3", script, "--plan-only", "--json", target }, 35000, &out, &rc))
+            return bad(q, 504, "pre-flight analysis timed out");
+        const json parsed = json::parse(out, nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_object())
+            return bad(q, 502, "rad-prep returned invalid JSON (exit " + std::to_string(rc) + "): " + out.substr(0, 240));
+        return server::HttpResponse::json_body(200, parsed.dump());
+    });
+    front_.route("GET", "/admin/onboard/status", [this, guard](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        return server::HttpResponse::json_body(200, onboard_state().snapshot().dump());
+    });
+    front_.route("POST", "/admin/onboard/cancel", [this, guard](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        onboard_state().cancel_and_join();
+        return server::HttpResponse::json_body(200, onboard_state().snapshot().dump());
+    });
+    front_.route("POST", "/admin/onboard/run", [this, guard, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const json body = json::parse(q.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return bad(q, 400, "expected a JSON object");
+        const std::string mode = body.contains("mode") && body["mode"].is_string()
+                                     ? body["mode"].get<std::string>() : "add";
+        if (mode != "add" && mode != "tune" && mode != "audit")
+            return bad(q, 400, "mode must be 'add', 'tune', or 'audit'");
+        if (!body.contains("target") || !body["target"].is_string())
+            return bad(q, 400, "missing 'target'");
+        const std::string raw_target = expand_tilde_path(body["target"].get<std::string>());
+        if (!safe_onboard_target(raw_target))
+            return bad(q, 400, "target contains disallowed characters or traversal");
+        const bool do_tune = body.contains("tune") && body["tune"].is_boolean() ? body["tune"].get<bool>() : true;
+        const bool fast = body.contains("fast") && body["fast"].is_boolean() ? body["fast"].get<bool>() : false;
+        std::string pack = body.contains("pack") && body["pack"].is_string()
+                               ? body["pack"].get<std::string>() : "auto";
+        if (pack != "auto" && pack != "quick" && pack != "agent" && pack != "full") pack = "quick";
+        const std::string scripts = empyrean_scripts_dir();
+        if (scripts.empty())
+            return bad(q, 500, "could not locate engine scripts directory");
+
+        std::vector<std::string> argv;
+        std::string job_target = raw_target;
+        if (mode == "add") {
+            argv = { "python3", scripts + "/rad-prep", raw_target, "--go" };
+            if (do_tune) argv.push_back("--tune");
+        } else if (mode == "audit") {
+            const std::string base_url = "http://127.0.0.1:" + std::to_string(op_.port) + "/v1";
+            argv = { "python3", scripts + "/rad-audit", "--model", raw_target, "--pack", pack, "--base-url", base_url };
+        } else {
+            std::string model_path = raw_target;
+            std::string model_name;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (Model* m = resolve(raw_target, nullptr)) {
+                    model_name = m->entry.name;
+                    model_path = m->entry.cfg.model;
+                }
+            }
+            if (model_name.empty()) {
+                model_name = std::filesystem::path(model_path).stem().string();
+            }
+            if (fast) {
+                std::filesystem::path bin = std::filesystem::path(scripts).parent_path() / "build" / "bin" / "rad-autotune";
+                argv = { bin.string(), model_path, "--id", model_name, "--apply", "--fleet-yaml", view().path };
+            } else {
+                argv = {
+                    "python3", scripts + "/rad-hillclimb",
+                    "--model", model_path,
+                    "--model-name", model_name,
+                    "--apply", "--unload-fleet", "--run-rad-tune", "--reload-fleet",
+                    "--fleet-yaml", view().path,
+                };
+            }
+            job_target = model_name;
+        }
+
+        OnboardJobState& st = onboard_state();
+        std::thread old_reader;
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (st.active)
+                return bad(q, 409, "another onboard/tune job is already running (" + st.target + ")");
+            if (st.reader.joinable()) old_reader = std::move(st.reader);
+            int fds[2];
+            if (::pipe(fds) != 0) return bad(q, 500, "failed to create log pipe");
+            const pid_t pid = ::fork();
+            if (pid < 0) {
+                ::close(fds[0]);
+                ::close(fds[1]);
+                return bad(q, 500, "failed to fork job process");
+            }
+            if (pid == 0) {
+                ::setpgid(0, 0);
+                ::dup2(fds[1], STDOUT_FILENO);
+                ::dup2(fds[1], STDERR_FILENO);
+                ::close(fds[0]);
+                ::close(fds[1]);
+                std::vector<char*> cargs;
+                cargs.reserve(argv.size() + 1);
+                for (const std::string& a : argv) cargs.push_back(const_cast<char*>(a.c_str()));
+                cargs.push_back(nullptr);
+                ::execvp(cargs[0], cargs.data());
+                ::_exit(127);
+            }
+            ::close(fds[1]);
+            st.has_job = true;
+            st.active = true;
+            st.pid = pid;
+            st.id = "job-" + std::to_string(++st.seq);
+            st.mode = mode;
+            st.target = job_target;
+            st.status = "running";
+            st.stage = "starting";
+            st.started_unix = (int64_t)std::time(nullptr);
+            st.finished_unix = 0;
+            st.exit_code = -1;
+            st.lines.clear();
+            const int read_fd = fds[0];
+            st.reader = std::thread([&st, read_fd, pid] {
+                FILE* fp = ::fdopen(read_fd, "r");
+                if (fp) {
+                    char buf[1024];
+                    while (::fgets(buf, sizeof(buf), fp)) {
+                        std::string line(buf);
+                        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+                        std::lock_guard<std::mutex> lk(st.mu);
+                        st.push_line_locked(line);
+                    }
+                    ::fclose(fp);
+                } else {
+                    ::close(read_fd);
+                }
+                int status = 0;
+                ::waitpid(pid, &status, 0);
+                const int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+                std::lock_guard<std::mutex> lk(st.mu);
+                st.active = false;
+                st.pid = -1;
+                st.exit_code = rc;
+                st.finished_unix = (int64_t)std::time(nullptr);
+                if (st.status != "cancelled") {
+                    st.status = (rc == 0) ? "done" : "failed";
+                    if (rc == 0) st.stage = "complete";
+                }
+            });
+        }
+        if (old_reader.joinable()) old_reader.join();
+        return server::HttpResponse::json_body(202, st.snapshot().dump());
+    });
+
+    /* ---- Empyrean Studio: workstation pairing script & live QoL settings ---- */
+    auto sanitize_host = [](const std::string& raw) -> std::string {
+        std::string out;
+        out.reserve(raw.size());
+        for (char ch : raw) {
+            const unsigned char u = (unsigned char)ch;
+            if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                (u >= '0' && u <= '9') || ch == '.' || ch == '_' ||
+                ch == ':' || ch == '[' || ch == ']' || ch == '-') {
+                out.push_back(ch);
+            }
+        }
+        return out;
+    };
+    auto valid_model_id = [](const std::string& s) -> bool {
+        if (s.empty() || s.size() > 160 || s.find("..") != std::string::npos) return false;
+        for (char ch : s) {
+            const unsigned char u = (unsigned char)ch;
+            if (!((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                  (u >= '0' && u <= '9') || ch == '.' || ch == '_' ||
+                  ch == ':' || ch == '/' || ch == '-')) return false;
+        }
+        return true;
+    };
+    auto valid_ttl = [](const std::string& s) -> bool {
+        if (s == "0") return true;
+        if (s.size() < 2 || s.size() > 12) return false;
+        const char unit = s.back();
+        if (unit != 's' && unit != 'm' && unit != 'h') return false;
+        if (s[0] < '1' || s[0] > '9') return false;
+        for (size_t i = 0; i + 1 < s.size(); ++i)
+            if (s[i] < '0' || s[i] > '9') return false;
+        return true;
+    };
+    auto read_file_str = [](const std::string& path, std::string* out) -> bool {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        *out = ss.str();
+        return true;
+    };
+    auto split_lines = [](const std::string& s) -> std::vector<std::string> {
+        std::vector<std::string> lines;
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t nl = s.find('\n', pos);
+            if (nl == std::string::npos) {
+                lines.push_back(s.substr(pos));
+                break;
+            }
+            lines.push_back(s.substr(pos, nl - pos));
+            pos = nl + 1;
+        }
+        if (!lines.empty() && lines.back().empty() && !s.empty() && s.back() == '\n')
+            lines.pop_back();
+        return lines;
+    };
+    auto join_lines = [](const std::vector<std::string>& lines, bool trailing_nl) -> std::string {
+        std::string out;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            out += lines[i];
+            if (i + 1 < lines.size() || trailing_nl) out.push_back('\n');
+        }
+        return out;
+    };
+    auto trim_ws = [](const std::string& s) -> std::string {
+        size_t a = 0;
+        while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
+        size_t b = s.size();
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
+        return s.substr(a, b - a);
+    };
+    auto preserve_comment = [](const std::string& line) -> std::string {
+        const size_t hash = line.find('#');
+        if (hash == std::string::npos) return "";
+        size_t ws = hash;
+        while (ws > 0 && (line[ws - 1] == ' ' || line[ws - 1] == '\t')) --ws;
+        return line.substr(ws);
+    };
+    auto read_default_ttl = [&](const std::string& text) -> std::string {
+        const auto lines = split_lines(text);
+        bool in_defaults = false;
+        for (const auto& l : lines) {
+            if (!l.empty() && l[0] != ' ' && l[0] != '\t' && l[0] != '#') {
+                in_defaults = (trim_ws(l.substr(0, l.find('#'))) == "defaults:");
+                continue;
+            }
+            if (!in_defaults) continue;
+            const std::string t = trim_ws(l.substr(0, l.find('#')));
+            if (t.rfind("ttl:", 0) == 0) return trim_ws(t.substr(4));
+        }
+        return "0";
+    };
+    auto replace_default_ttl = [&](const std::string& text, const std::string& new_ttl,
+                                   std::string* out) -> bool {
+        auto lines = split_lines(text);
+        const bool trailing_nl = !text.empty() && text.back() == '\n';
+        int defaults_idx = -1;
+        bool in_defaults = false;
+        bool replaced = false;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const auto& l = lines[i];
+            if (!l.empty() && l[0] != ' ' && l[0] != '\t' && l[0] != '#') {
+                const std::string head = trim_ws(l.substr(0, l.find('#')));
+                if (head == "defaults:") {
+                    in_defaults = true;
+                    defaults_idx = (int)i;
+                } else {
+                    in_defaults = false;
+                }
+                continue;
+            }
+            if (!in_defaults) continue;
+            const std::string t = trim_ws(l.substr(0, l.find('#')));
+            if (t.rfind("ttl:", 0) == 0) {
+                lines[i] = "  ttl: " + new_ttl + preserve_comment(l);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            if (defaults_idx >= 0) {
+                lines.insert(lines.begin() + defaults_idx + 1, "  ttl: " + new_ttl);
+            } else {
+                lines.push_back("");
+                lines.push_back("defaults:");
+                lines.push_back("  ttl: " + new_ttl);
+            }
+        }
+        *out = join_lines(lines, trailing_nl);
+        return true;
+    };
+    auto replace_model_max_ctx = [&](const std::string& text, const std::string& model_id,
+                                     int64_t new_ctx, std::string* out) -> bool {
+        auto lines = split_lines(text);
+        const bool trailing_nl = !text.empty() && text.back() == '\n';
+        bool in_models = false;
+        bool in_target = false;
+        int target_idx = -1;
+        bool replaced = false;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const auto& l = lines[i];
+            if (!l.empty() && l[0] != ' ' && l[0] != '\t' && l[0] != '#') {
+                in_models = (trim_ws(l.substr(0, l.find('#'))) == "models:");
+                in_target = false;
+                continue;
+            }
+            if (!in_models) continue;
+            const std::string code = l.substr(0, l.find('#'));
+            const std::string t = trim_ws(code);
+            if (t.empty()) continue;
+            if (l.size() >= 2 && l[0] == ' ' && l[1] == ' ' && (l.size() == 2 || l[2] != ' ')) {
+                if (in_target) break;
+                if (t == model_id + ":") {
+                    in_target = true;
+                    target_idx = (int)i;
+                }
+                continue;
+            }
+            if (!in_target) continue;
+            if (l.size() >= 4 && l.substr(0, 4) == "    " && (l.size() == 4 || l[4] != ' ')) {
+                if (t.rfind("max-model-len:", 0) == 0) {
+                    lines[i] = "    max-model-len: " + std::to_string(new_ctx) + preserve_comment(l);
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if (target_idx < 0) return false;
+        if (!replaced) {
+            lines.insert(lines.begin() + target_idx + 1, "    max-model-len: " + std::to_string(new_ctx));
+        }
+        *out = join_lines(lines, trailing_nl);
+        return true;
+    };
+
+    auto connect_handler = [this, guard, sanitize_host, valid_model_id](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        std::string host = sanitize_host(q.header("host"));
+        if (host.empty()) host = "127.0.0.1:" + std::to_string(op_.port);
+
+        std::string def_model;
+        if (auto it = q.query.find("model"); it != q.query.end() && valid_model_id(it->second))
+            def_model = it->second;
+        if (def_model.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const VirtualEntry& v : fc_.virtuals) {
+                if (v.name == "active") { def_model = "active"; break; }
+            }
+            if (def_model.empty()) {
+                for (const ModelEntry& e : fc_.models) {
+                    if (e.name == "active") { def_model = "active"; break; }
+                }
+            }
+            if (def_model.empty() && !fc_.models.empty()) def_model = fc_.models.front().name;
+        }
+        if (def_model.empty()) def_model = "active";
+
+        std::ostringstream s;
+        s << "#!/usr/bin/env bash\n"
+          << "# Generated by Empyrean Fleet — pairs Hermes / OMH and OpenAI clients to this server.\n"
+          << "set -euo pipefail\n\n"
+          << "ROOT_URL=\"http://" << host << "\"\n"
+          << "BASE_URL=\"${ROOT_URL}/v1\"\n"
+          << "MODEL=\"" << def_model << "\"\n"
+          << "LOCAL_AUX=0\n"
+          << "DRY_RUN=0\n\n"
+          << "while [[ $# -gt 0 ]]; do\n"
+          << "  case \"$1\" in\n"
+          << "    --model) MODEL=\"${2:-$MODEL}\"; shift 2 ;;\n"
+          << "    --model=*) MODEL=\"${1#--model=}\"; shift ;;\n"
+          << "    --local-aux) LOCAL_AUX=1; shift ;;\n"
+          << "    --dry-run) DRY_RUN=1; shift ;;\n"
+          << "    -h|--help)\n"
+          << "      echo \"Usage: curl -fsSL ${ROOT_URL}/connect.sh | bash -s -- [--model ID] [--local-aux] [--dry-run]\"\n"
+          << "      exit 0 ;;\n"
+          << "    *) echo \"Unknown option: $1\" >&2; exit 1 ;;\n"
+          << "  esac\n"
+          << "done\n\n"
+          << "echo \"Probing ${BASE_URL}/models ...\"\n"
+          << "MODELS_JSON=$(curl -fsSL -m 8 \"${BASE_URL}/models\")\n"
+          << "python3 - \"$MODELS_JSON\" <<'PY'\n"
+          << "import json, sys\n"
+          << "d = json.loads(sys.argv[1])\n"
+          << "items = d.get('data') or []\n"
+          << "print(f\"  Discovered {len(items)} model(s):\")\n"
+          << "for m in items:\n"
+          << "    ctx = m.get('max_model_len') or m.get('context_length') or 'default'\n"
+          << "    print(f\"    - {m.get('id')} (ctx={ctx})\")\n"
+          << "PY\n\n"
+          << "python3 - \"$BASE_URL\" \"$MODEL\" \"$LOCAL_AUX\" \"$DRY_RUN\" <<'PY'\n"
+          << "import os, re, sys\n"
+          << "base_url, model, local_aux, dry_run = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4] == '1'\n"
+          << "host_port = re.sub(r'^https?://', '', base_url).split('/')[0]\n\n"
+          << "def update_hermes_config(path):\n"
+          << "    exists = os.path.isfile(path)\n"
+          << "    if not exists:\n"
+          << "        txt = (\n"
+          << "            f'model:\\n  default: \"{model}\"\\n  provider: empyrean\\n  base_url: {base_url}\\n\\n'\n"
+          << "            f'providers:\\n  empyrean:\\n    api: {base_url}\\n    name: Empyrean Fleet\\n    default_model: {model}\\n'\n"
+          << "        )\n"
+          << "    else:\n"
+          << "        txt = open(path, encoding='utf-8').read()\n"
+          << "        lines = txt.splitlines(True)\n"
+          << "        section = None\n"
+          << "        has_empyrean_provider = False\n"
+          << "        providers_idx = -1\n"
+          << "        model_idx = -1\n"
+          << "        for i, raw in enumerate(lines):\n"
+          << "            s = raw.strip()\n"
+          << "            if raw and raw[0] not in (' ', '\\t', '#'):\n"
+          << "                head = s.split('#', 1)[0].strip()\n"
+          << "                section = head[:-1] if head.endswith(':') else None\n"
+          << "                if section == 'providers': providers_idx = i\n"
+          << "                if section == 'model': model_idx = i\n"
+          << "                continue\n"
+          << "            if section == 'providers' and s.split('#', 1)[0].strip() == 'empyrean:':\n"
+          << "                has_empyrean_provider = True\n"
+          << "        if not has_empyrean_provider:\n"
+          << "            block = [\n"
+          << "                '  empyrean:\\n',\n"
+          << "                f'    api: {base_url}\\n',\n"
+          << "                '    name: Empyrean Fleet\\n',\n"
+          << "                f'    default_model: {model}\\n',\n"
+          << "            ]\n"
+          << "            if providers_idx >= 0:\n"
+          << "                lines[providers_idx+1:providers_idx+1] = block\n"
+          << "            else:\n"
+          << "                lines.extend(['\\n', 'providers:\\n'] + block)\n"
+          << "        in_model = False\n"
+          << "        in_aux_comp = False\n"
+          << "        in_aux = False\n"
+          << "        seen = set()\n"
+          << "        for i, raw in enumerate(lines):\n"
+          << "            if raw and raw[0] not in (' ', '\\t', '#'):\n"
+          << "                head = raw.strip().split('#', 1)[0].strip()\n"
+          << "                in_model = (head == 'model:')\n"
+          << "                in_aux = (head == 'auxiliary:')\n"
+          << "                in_aux_comp = False\n"
+          << "                continue\n"
+          << "            if in_model and raw.startswith('  ') and not raw.startswith('    '):\n"
+          << "                key = raw.strip().split(':', 1)[0]\n"
+          << "                if key in ('default', 'provider', 'base_url'):\n"
+          << "                    val = f'\"{model}\"' if key == 'default' else ('empyrean' if key == 'provider' else base_url)\n"
+          << "                    lines[i] = f'  {key}: {val}\\n'\n"
+          << "                    seen.add(key)\n"
+          << "            if in_aux and raw.startswith('  ') and not raw.startswith('    '):\n"
+          << "                in_aux_comp = (raw.strip().split('#', 1)[0].strip() == 'compression:')\n"
+          << "                continue\n"
+          << "            if local_aux and in_aux_comp and raw.startswith('    ') and not raw.startswith('      '):\n"
+          << "                key = raw.strip().split(':', 1)[0]\n"
+          << "                if key == 'provider': lines[i] = '    provider: empyrean\\n'\n"
+          << "                elif key == 'model': lines[i] = '    model: fast\\n'\n"
+          << "                elif key == 'base_url': lines[i] = f'    base_url: {base_url}\\n'\n"
+          << "        if model_idx >= 0:\n"
+          << "            add = []\n"
+          << "            if 'default' not in seen: add.append(f'  default: \"{model}\"\\n')\n"
+          << "            if 'provider' not in seen: add.append('  provider: empyrean\\n')\n"
+          << "            if 'base_url' not in seen: add.append(f'  base_url: {base_url}\\n')\n"
+          << "            if add: lines[model_idx+1:model_idx+1] = add\n"
+          << "        txt = ''.join(lines)\n"
+          << "    if dry_run:\n"
+          << "        print(f\"  [dry-run] would update {path} -> {base_url} (model={model}, local_aux={local_aux})\")\n"
+          << "    else:\n"
+          << "        os.makedirs(os.path.dirname(path), exist_ok=True)\n"
+          << "        open(path, 'w', encoding='utf-8').write(txt)\n"
+          << "        print(f\"  Updated {path} -> {base_url} (model={model})\")\n\n"
+          << "def strip_cache(path):\n"
+          << "    if not os.path.isfile(path): return\n"
+          << "    lines = open(path, encoding='utf-8').read().splitlines(True)\n"
+          << "    out = []\n"
+          << "    removed = 0\n"
+          << "    skip_cont = False\n"
+          << "    for raw in lines:\n"
+          << "        if skip_cont:\n"
+          << "            if raw.startswith('    '): continue\n"
+          << "            skip_cont = False\n"
+          << "        if raw.startswith('  ') and not raw.startswith('    ') and (f'@{base_url}' in raw or f'@{host_port}' in raw or ':8098' in raw):\n"
+          << "            removed += 1\n"
+          << "            skip_cont = True\n"
+          << "            continue\n"
+          << "        out.append(raw)\n"
+          << "    if removed:\n"
+          << "        if dry_run:\n"
+          << "            print(f\"  [dry-run] would clear {removed} stale entry/entries from {path}\")\n"
+          << "        else:\n"
+          << "            open(path, 'w', encoding='utf-8').write(''.join(out))\n"
+          << "            print(f\"  Cleared {removed} stale entry/entries from {path}\")\n\n"
+          << "home = os.path.expanduser('~')\n"
+          << "update_hermes_config(os.path.join(home, '.hermes', 'config.yaml'))\n"
+          << "strip_cache(os.path.join(home, '.hermes', 'context_length_cache.yaml'))\n"
+          << "omh_dir = os.path.join(home, '.hermes', 'profiles', 'omh-tui')\n"
+          << "if os.path.isdir(omh_dir):\n"
+          << "    update_hermes_config(os.path.join(omh_dir, 'config.yaml'))\n"
+          << "    strip_cache(os.path.join(omh_dir, 'context_length_cache.yaml'))\n"
+          << "PY\n\n"
+          << "echo \"\"\n"
+          << "echo \"Generic client env vars:\"\n"
+          << "echo \"  export OPENAI_BASE_URL=${BASE_URL}\"\n"
+          << "echo \"  export OPENAI_API_KEY=empyrean-keyless\"\n"
+          << "echo \"  export ANTHROPIC_BASE_URL=${ROOT_URL}\"\n";
+
+        auto resp = server::HttpResponse::text(200, s.str());
+        resp.set_header("Content-Type", "text/plain; charset=utf-8");
+        return resp;
+    };
+    front_.route("GET", "/connect.sh", connect_handler);
+    front_.route("GET", "/admin/connect.sh", connect_handler);
+
+    front_.route("GET", "/admin/settings", [this, guard, ok, read_file_str, read_default_ttl](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        std::string path;
+        bool mem_cfg = false;
+        json virtuals = json::array();
+        json models = json::array();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            path = fc_.path;
+            if (!fc_.models.empty()) mem_cfg = !fc_.models.front().cfg.memory_url.empty();
+            for (const VirtualEntry& v : fc_.virtuals) {
+                json mems = json::array();
+                for (const std::string& m : v.members) mems.push_back(m);
+                virtuals.push_back({ { "id", v.name }, { "members", std::move(mems) } });
+            }
+            for (const ModelEntry& e : fc_.models) {
+                models.push_back({ { "id", e.name }, { "max_model_len", e.cfg.max_ctx } });
+            }
+        }
+        std::string raw;
+        const std::string ttl = read_file_str(path, &raw) ? read_default_ttl(raw) : "0";
+        return ok({
+            { "fleet_yaml", path },
+            { "default_ttl", ttl },
+            { "memory_configured", mem_cfg },
+            { "virtuals", std::move(virtuals) },
+            { "models", std::move(models) },
+        });
+    });
+
+    front_.route("POST", "/admin/settings",
+                 [this, guard, ok, bad, run_cmd, valid_ttl, valid_model_id, read_file_str,
+                  read_default_ttl, replace_default_ttl, replace_model_max_ctx](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const json body = json::parse(q.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return bad(q, 400, "expected a JSON object");
+
+        const bool has_ttl = body.contains("default_ttl");
+        const bool has_ctx = body.contains("model") || body.contains("max_model_len");
+        if (!has_ttl && !has_ctx)
+            return bad(q, 400, "provide default_ttl and/or model + max_model_len");
+
+        std::string new_ttl;
+        if (has_ttl) {
+            if (!body["default_ttl"].is_string())
+                return bad(q, 400, "default_ttl must be a string (e.g. '0', '30m', '2h')");
+            new_ttl = body["default_ttl"].get<std::string>();
+            if (!valid_ttl(new_ttl))
+                return bad(q, 400, "default_ttl must be '0' or <positive int><s|m|h>");
+        }
+
+        std::string target_model;
+        int64_t new_ctx = 0;
+        if (has_ctx) {
+            if (!body.contains("model") || !body["model"].is_string() ||
+                !body.contains("max_model_len") || !body["max_model_len"].is_number_integer())
+                return bad(q, 400, "model (string) and max_model_len (integer) are both required");
+            target_model = body["model"].get<std::string>();
+            new_ctx = body["max_model_len"].get<int64_t>();
+            if (!valid_model_id(target_model))
+                return bad(q, 400, "invalid model id");
+            if (new_ctx < 4096 || new_ctx > 262144)
+                return bad(q, 400, "max_model_len must be between 4096 and 262144");
+        }
+
+        std::string path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            path = fc_.path;
+        }
+        std::string orig;
+        if (!read_file_str(path, &orig))
+            return bad(q, 500, "could not read fleet.yaml at " + path);
+
+        std::string updated = orig;
+        if (has_ttl) replace_default_ttl(updated, new_ttl, &updated);
+        if (has_ctx && !replace_model_max_ctx(updated, target_model, new_ctx, &updated))
+            return bad(q, 404, "model '" + target_model + "' not found in fleet.yaml");
+
+        const auto chk = run_cmd([this, updated, path] {
+            FleetConfig nf;
+            return check(updated, path, &nf);
+        }, 60000);
+        if (!chk.second.empty())
+            return bad(q, 400, "settings refused by validator: " + chk.second);
+
+        const std::string tmp = path + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) return bad(q, 500, "could not write temp file " + tmp);
+            out.write(updated.data(), (std::streamsize)updated.size());
+            out.flush();
+            if (!out) {
+                std::error_code ec;
+                std::filesystem::remove(tmp, ec);
+                return bad(q, 500, "failed writing temp file " + tmp);
+            }
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            return bad(q, 500, "failed replacing fleet.yaml: " + ec.message());
+        }
+
+        const auto rel = run_cmd([this] { return reload(); }, 3600000);
+        if (!rel.second.empty()) {
+            std::ofstream restore(path, std::ios::binary | std::ios::trunc);
+            if (restore) restore.write(orig.data(), (std::streamsize)orig.size());
+            return bad(q, 400, "reload refused (original restored): " + rel.second);
+        }
+
+        return ok({
+            { "ok", true },
+            { "reloaded", path },
+            { "default_ttl", read_default_ttl(updated) },
+        });
+    });
 }
 
 void Fleet::loop() {
@@ -5338,6 +6174,7 @@ int Fleet::run() {
     std::thread history([this] { history_loop(); });
     loop();
     RAD_INFO("stopping: draining in-flight requests");
+    onboard_state().cancel_and_join();
     if (history.joinable()) history.join();
     stop_all();
     if (listener.joinable()) listener.join();

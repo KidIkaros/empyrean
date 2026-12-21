@@ -39,13 +39,18 @@
 
 ## Architecture invariants (do not regress)
 
-- THE ONE-PLANE LAW (2026-12-20, umbrella AGENTS.md is the full text): the TUI is the
-  workshop, NOT a control plane. Fleet-model control (choose/load/unload/pin/warm) was
-  stripped in 2eec1344 and must never return to this surface — the dashboard owns it.
-  Fleet rows are observability plus teaching: Enter on a cold fleet-native row copies
-  the exact `empyrean fleet choose <id>` command. What stays deliberately: process
-  supervision (fleet start/stop is machine-ops), scratch dev-servers (the workshop's
-  own universe), and the keyring as the documented root-of-trust recovery path.
+- THE ONE-PLANE LAW (2026-12-20, umbrella AGENTS.md is the full text — AMENDED same
+  day by operator reversal): the TUI is the workshop, NOT a control plane. Fleet-model
+  control was stripped in 2eec1344; the copy-command teaching design that replaced it
+  was itself ruled a runaround by the operator ("how about some actual interface
+  buttons instead of cheap ass keyboard keys?"). Choose ALONE is restored: Enter/click
+  on a cold fleet-native row fires the exact one-shot stateless `/admin/models/<id>/choose`
+  verb the dashboard button and CLI fire — one API, one authority, no TUI-held state.
+  load/unload/park/pin/warm remain dashboard-only and must never return to this surface.
+  Fleet-down activation chains the choose once systemd brings the unit up. What stays
+  deliberately: process supervision (fleet start/stop is machine-ops), scratch
+  dev-servers (the workshop's own universe), and the keyring as the documented
+  root-of-trust recovery path.
 
 - `src/keys.ts` is the single source of truth for activation semantics: key dispatch,
   footer rendering, and semantic mouse buttons all use it. Never add key/mouse handling

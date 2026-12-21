@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert"
 import test from "node:test"
 
-import { analyzeFleetConfigHealth, assessKvDrift, parseFleetYamlModels } from "../src/system.ts"
+import { analyzeFleetConfigHealth, analyzeHostPerf, assessKvDrift, parseFleetYamlModels } from "../src/system.ts"
 
 // Modeled on the real autotune-clobbered fleet.yaml: hardcoded /mnt paths,
 // prefix-cache-save with no prefix-cache-mib anywhere (the server warns it
@@ -104,4 +104,28 @@ test("parseFleetYamlModels picks up autotune prediction metadata", async () => {
   rmSync(dir, { recursive: true, force: true })
   assert.equal(entries.length, 1)
   assert.equal(entries[0]!.autotuneKvTokens, 131072)
+})
+
+test("analyzeHostPerf flags Intel amd_iommu=off, high swap, and stale context cache", () => {
+  const checks = analyzeHostPerf({
+    cpuVendor: "GenuineIntel",
+    cmdline: "BOOT_IMAGE=/vmlinuz amd_iommu=off quiet",
+    swapUsedBytes: 3.5 * 1024 ** 3,
+    staleCtxEntries: ["qwen4-35b-a3b-disciplined-i4r cached=65536 < live=131072"],
+  })
+  assert.equal(checks.length, 3)
+  assert.equal(checks.find((c) => c.id === "host-iommu-flag")?.status, "warn")
+  assert.match(checks.find((c) => c.id === "host-iommu-flag")?.fixHint ?? "", /iommu=pt/)
+  assert.equal(checks.find((c) => c.id === "host-swap-pressure")?.status, "warn")
+  assert.equal(checks.find((c) => c.id === "hermes-ctx-cache")?.status, "warn")
+})
+
+test("analyzeHostPerf stays silent on clean AMD host", () => {
+  const checks = analyzeHostPerf({
+    cpuVendor: "AuthenticAMD",
+    cmdline: "amd_iommu=off quiet",
+    swapUsedBytes: 128 * 1024 ** 2,
+    staleCtxEntries: [],
+  })
+  assert.equal(checks.length, 0)
 })

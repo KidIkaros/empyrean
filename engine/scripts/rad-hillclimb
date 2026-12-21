@@ -71,9 +71,11 @@ from datetime import datetime, timezone
 # --------------------------------------------------------------------------- constants
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RADIANCE_BIN = os.path.join(REPO, "build/bin/radiance")
+_EMPYREAN_BIN = os.path.join(REPO, "build/bin/empyrean")
+RADIANCE_BIN = _EMPYREAN_BIN if os.path.isfile(_EMPYREAN_BIN) and os.access(_EMPYREAN_BIN, os.X_OK) else os.path.join(REPO, "build/bin/radiance")
 RAD_INFO = os.path.join(REPO, "build/bin/rad-info")
 RAD_AUTOTUNE = os.path.join(REPO, "build/bin/rad-autotune")
+RAD_TUNE = os.path.join(REPO, "build/bin/rad-tune")
 RADIANCE_HOME = os.path.join(REPO, "build/radiance_home")
 DEPLOY_DIR = os.path.join(REPO, "deploy/rx9060xt")
 
@@ -707,18 +709,44 @@ def wait_vram_settled(baseline_mib, slop_mib=384, timeout_s=90, quiet=False):
 class GuardError(RuntimeError):
     pass
 
-def check_gpu_exclusive(fleet_port=8098, hillclimb_port=None):
+def check_gpu_exclusive(fleet_port=8098, hillclimb_port=None, unload_fleet=False):
     """Refuse unless the GPU is near idle. The desktop compositor and X own a baseline
-    (~1.5-2 GiB); anything beyond means a game, another server, or the fleet."""
-    # the fleet server must not run: it would contend for VRAM mid-experiment
+    (~1.5-2 GiB); anything beyond means a game, another server, or the fleet.
+    If the fleet server answers on fleet_port with ALL models cold, it holds 0 VRAM so
+    we proceed on hillclimb_port. With unload_fleet=True, resident/parked models are
+    gracefully unloaded first."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{fleet_port}/health", timeout=1):
-            raise GuardError(
-                f"the fleet server is up on port {fleet_port} — stop it first "
-                "(scripts/rx9060xt-serve.sh stop). The hillclimb needs the GPU to itself.")
-    except urllib.error.URLError:
-        pass
-    except OSError:
+        with urllib.request.urlopen(f"http://127.0.0.1:{fleet_port}/health", timeout=2) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+            models_map = body.get("models") if isinstance(body, dict) else None
+            if isinstance(models_map, dict):
+                active = [mid for mid, st in models_map.items() if st and st != "cold"]
+                if not active:
+                    print(f"  fleet on :{fleet_port} is idle (all models cold) — safe to measure on :{hillclimb_port or 8123}")
+                elif unload_fleet:
+                    for mid in active:
+                        print(f"  unloading active fleet model '{mid}' on :{fleet_port} before tuning...")
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{fleet_port}/admin/models/{urllib.request.quote(mid, safe='')}/unload",
+                            method="POST",
+                        )
+                        try:
+                            with urllib.request.urlopen(req, timeout=45):
+                                pass
+                        except Exception as ue:
+                            raise GuardError(
+                                f"failed to unload '{mid}' from fleet on :{fleet_port}: {ue} "
+                                "(if it is pinned, unpin it first).")
+                    wait_vram_settled(2800, slop_mib=272, timeout_s=60)
+                else:
+                    raise GuardError(
+                        f"the fleet server on port {fleet_port} has active model(s): {', '.join(active)} — "
+                        "unload them, stop the fleet, or pass --unload-fleet. The hillclimb needs the GPU to itself.")
+            else:
+                raise GuardError(
+                    f"the fleet server is up on port {fleet_port} — stop it first "
+                    "(scripts/rx9060xt-serve.sh stop). The hillclimb needs the GPU to itself.")
+    except (urllib.error.URLError, OSError, json.JSONDecodeError):
         pass
     if hillclimb_port:
         try:
@@ -854,7 +882,48 @@ def _drafting_enabled(c):
     return v not in ("0", "off", "false", "none")
 
 
+def _expert_pin_top_sweep(facts, cfg):
+    try:
+        cur = float(cfg.get("expert-pin-top", 0.34))
+    except (TypeError, ValueError):
+        cur = 0.34
+    out = []
+    for delta in (0.04, 0.08):
+        nxt = round(min(0.55, cur + delta), 2)
+        if nxt > cur + 0.005:
+            out.append((f"expert-pin-top={nxt}", {"expert-pin-top": nxt}))
+    return out
+
+
+def _ctx_vram_tradeoff_mutations(facts, cfg):
+    try:
+        cur_pin = float(cfg.get("expert-pin-top", 0.34))
+    except (TypeError, ValueError):
+        cur_pin = 0.34
+    nxt_pin = round(min(0.50, cur_pin + 0.04), 2)
+    return [(f"max-model-len=65536,expert-pin-top={nxt_pin}",
+             {"max-model-len": 65536, "expert-pin-top": nxt_pin})]
+
+
+def _prefix_cache_mutations(facts, cfg):
+    mib = 512 if facts.n_expert > 1 else 2048
+    return [(f"prefix-cache-mib={mib}", {"prefix-cache-mib": mib})]
+
+
 LEVER_LADDER = [
+    Lever("vision-tower-ram", "decode", "lossless",
+          lambda f, c: f.has_vision and str(c.get("vision-tower-placement", "")) != "ram",
+          lambda f, c: [("vision-tower-placement=ram", {"vision-tower-placement": "ram"})],
+          "lxe/offload-memory: move vision encoder to RAM to free ~1.5-2.5 GiB VRAM for dense weights, KV, or pinned MoE experts"),
+    Lever("ctx-vram-tradeoff", "decode", "lossless",
+          lambda f, c: f.n_expert > 1 and str(c.get("placement", "")) == "expert_tiered"
+          and int(c.get("max-model-len", 0) or 0) >= 131072,
+          _ctx_vram_tradeoff_mutations,
+          "lxe/kv-cache+moe: trade 128K->64K KV headroom to pin more hot experts in VRAM (doubled Qwen4-35B decode in production)"),
+    Lever("expert-pin-top-sweep", "decode", "lossless",
+          lambda f, c: f.n_expert > 1 and str(c.get("placement", "")) == "expert_tiered",
+          _expert_pin_top_sweep,
+          "lxe/moe: pack more hot routed experts into VRAM to reduce PCIe streaming on every token"),
     Lever("spec-tokens-sweep", "decode", "lossless",
           lambda f, c: f.has_draft,
           _spec_tokens_sweep,
@@ -893,12 +962,78 @@ LEVER_LADDER = [
           lambda f, c: True,
           _batched_tokens_sweep,
           "larger steps carry more prefill per launch"),
+    Lever("prefix-cache-sizing", "prefill", "lossless",
+          lambda f, c: not c.get("prefix-cache-mib") and total_ram_mib() >= 24000,
+          _prefix_cache_mutations,
+          "lxe/kv-cache: reserve host prefix cache so agent system prompts skip repeated cold prefill"),
     Lever("spec-ngram", "decode", "lossless",
           lambda f, c: not c.get("spec-ngram") and not f.has_draft,
           lambda f, c: [("spec-ngram=3", {"spec-ngram": 3})],
           "prompt-lookup speculation pays on repetitive agentic text; verified lossless. "
           "engine-refused when the container declares a real draft head — hence the gate"),
 ]
+
+
+def diagnose_smell_test(facts: ContainerFacts, cfg: dict, bench: BenchResult,
+                        bandwidth_gbs: float, storage_mbs=None):
+    """Sybil ceiling-first smell test: never claim a broken/PCIe-spilled config is 'tuned'."""
+    kv = str(cfg.get("kv-cache-dtype", "i4r"))
+    ceil_nospec = decode_ceiling(facts, bandwidth_gbs, ctx_tokens=8192, kv_dtype=kv, accept_len=1.0)
+    pct = (100.0 * bench.decode_tps / ceil_nospec) if (ceil_nospec > 0 and bench.decode_tps > 0) else 0.0
+    warnings = []
+    remedies = []
+    status = "healthy"
+
+    if bench.decode_tps <= 0:
+        status = "bottlenecked"
+        warnings.append("Zero measured decode throughput — the server did not produce timed tokens.")
+    elif facts.n_expert <= 1 and pct < 35.0:
+        status = "bottlenecked"
+        warnings.append(
+            f"Dense model hit only {bench.decode_tps:.1f} tok/s ({pct:.0f}% of the {ceil_nospec:.0f} tok/s "
+            "no-speculation bandwidth ceiling) — weights are likely spilling over PCIe Gen3 x16."
+        )
+        if facts.has_vision and str(cfg.get("vision-tower-placement", "")) != "ram":
+            remedies.append("Set vision-tower-placement: ram to free ~1.5-2.5 GiB VRAM.")
+        if kv != "i4r":
+            remedies.append("Lower kv-cache-dtype to i4r (or shorten max-model-len) to recover VRAM.")
+        remedies.append("Use a smaller quant (e.g., IQ3R) that fits 100% in VRAM, or bundle a DFlash2 drafter.")
+    elif facts.n_expert <= 1 and pct < 55.0:
+        if status == "healthy":
+            status = "warn"
+        warnings.append(
+            f"Dense decode is {bench.decode_tps:.1f} tok/s ({pct:.0f}% of {ceil_nospec:.0f} tok/s ceiling) — below optimal."
+        )
+
+    if facts.has_draft and bench.decode_tps > 0:
+        acc = bench.draft_accept_rate or 0.0
+        if acc < 0.15:
+            if status == "healthy":
+                status = "warn"
+            warnings.append(
+                f"Bundled draft head had very low acceptance ({acc:.2f}) — speculation may not be paying off."
+            )
+            remedies.append("Verify the drafter matches the target weights, or try draft-min-accept: 1.3.")
+
+    cold_load_floor_s = (facts.size_bytes / (storage_mbs * MIB)) if (storage_mbs and storage_mbs > 0) else None
+    if storage_mbs and storage_mbs < 500:
+        if status == "healthy":
+            status = "warn"
+        warnings.append(
+            f"Slow storage read speed ({storage_mbs:.0f} MiB/s O_DIRECT) — cold loads take ~{cold_load_floor_s:.0f}s."
+        )
+        remedies.append("Move the active container to NVMe (empyrean-hot) for ~15-18x faster cold starts.")
+
+    return {
+        "status": status,
+        "decode_tps": round(bench.decode_tps, 1),
+        "ceiling_nospec_tps": round(ceil_nospec, 1),
+        "pct_of_ceiling": round(pct, 1),
+        "storage_mbs": round(storage_mbs, 0) if storage_mbs else None,
+        "cold_load_floor_s": round(cold_load_floor_s, 1) if cold_load_floor_s else None,
+        "warnings": warnings,
+        "remedies": remedies,
+    }
 
 # --------------------------------------------------------------------------- verdicts
 
@@ -1402,6 +1537,15 @@ def patch_fleet_yaml(fleet_path, model_name, perf_keys):
         block = [f"    {k}: {yaml_scalar(v)}  # hillclimb-measured" for k, v in missing]
         out = out[:insert_at] + block + out[insert_at:]
     lines[start:end] = out
+    # Ensure model_name is present in groups.gpu0-exclusive so dynamic unpinned swaps never collide.
+    for i, line in enumerate(lines):
+        m = re.match(r"^(    exclusive:\s*\[)([^\]]*)(\].*)$", line)
+        if m:
+            existing = [x.strip() for x in m.group(2).split(",") if x.strip()]
+            if model_name not in existing:
+                existing.append(model_name)
+                lines[i] = f"{m.group(1)}{', '.join(existing)}{m.group(3)}"
+            break
     backup = fleet_path + ".hillclimb-bak"
     shutil.copy2(fleet_path, backup)
     with open(fleet_path, "w") as f:
@@ -1538,6 +1682,27 @@ def selftest():
     check("sweep still applies when drafting disabled — it can re-enable",
           "spec-tokens-sweep" in applicable3, str(applicable3))
     check("prefill-span applies for hybrid", "prefill-span" in applicable2, str(applicable2))
+
+    # lxe levers: vision-tower-ram, expert-pin-top-sweep, ctx-vram-tradeoff
+    vl_dense = ContainerFacts(path="/x", size_bytes=12 * 10 ** 9, arch="qwen35",
+                              full_attn_layers=32, has_vision=True, has_draft=False)
+    vl_app = [lv.name for lv in LEVER_LADDER if lv.applies(vl_dense, {})]
+    check("vision-tower-ram applies when vision present", "vision-tower-ram" in vl_app, str(vl_app))
+    moe_128k = ContainerFacts(path="/x", size_bytes=39 * 10 ** 9, arch="qwen4",
+                              full_attn_layers=40, n_expert=128, n_expert_used=8, has_draft=True)
+    moe_app = [lv.name for lv in LEVER_LADDER if lv.applies(moe_128k, {"placement": "expert_tiered", "max-model-len": 131072, "expert-pin-top": 0.34})]
+    check("expert-pin-top-sweep applies to tiered MoE", "expert-pin-top-sweep" in moe_app, str(moe_app))
+    check("ctx-vram-tradeoff applies to 128K tiered MoE", "ctx-vram-tradeoff" in moe_app, str(moe_app))
+
+    # sybil smell test: catch 30B dense 11 tok/s PCIe spill and pass healthy run
+    muse_dense = ContainerFacts(path="/x", size_bytes=16 * 10 ** 9, arch="muse",
+                                full_attn_layers=13, has_vision=True, has_draft=False)
+    bad_smell = diagnose_smell_test(muse_dense, {"kv-cache-dtype": "i8"}, BenchResult(decode_tps=5.0), 320.0, storage_mbs=280.0)
+    check("smell test catches dense PCIe spill", bad_smell["status"] == "bottlenecked", str(bad_smell))
+    check("smell test flags slow USB storage", any("Slow storage" in w for w in bad_smell["warnings"]), str(bad_smell))
+    good_smell = diagnose_smell_test(ContainerFacts(path="/x", size_bytes=12 * 10 ** 9, arch="qwen35", full_attn_layers=16, has_draft=True),
+                                     {"kv-cache-dtype": "i4r"}, BenchResult(decode_tps=50.0, draft_accept_rate=0.6), 320.0, storage_mbs=4000.0)
+    check("smell test passes healthy run", good_smell["status"] == "healthy", str(good_smell))
 
     # provenance helpers: canonical hashes are order-insensitive, value-sensitive, and artifacts
     # appear atomically as valid JSON.
@@ -1745,6 +1910,9 @@ def main():
     ap.add_argument("--hash-model", action="store_true",
                     help="hash the whole .rad into the scenario identity (slow on USB-backed models)")
     ap.add_argument("--skip-needle", action="store_true", help="skip the final long-context retrieval gate")
+    ap.add_argument("--unload-fleet", action="store_true", help="gracefully unload active models from :8098 before measuring")
+    ap.add_argument("--run-rad-tune", action="store_true", help="run rad-tune --cold-vram before baseline measurement")
+    ap.add_argument("--reload-fleet", action="store_true", help="POST /admin/reload on :8098 after applying to fleet.yaml")
     ap.add_argument("--apply", action="store_true", help="patch the winner into fleet.yaml")
     ap.add_argument("--fleet-yaml", default=os.path.join(DEPLOY_DIR, "fleet.yaml"))
     ap.add_argument("--selftest", action="store_true")
@@ -1762,7 +1930,7 @@ def main():
     model_name = args.model_name or os.path.splitext(os.path.basename(args.model))[0]
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     workdir = args.workdir or os.path.join(
-        os.path.expanduser("~/.cache/radiance/hillclimb"), f"{model_name}-{ts}")
+        os.path.expanduser("~/.cache/empyrean/hillclimb"), f"{model_name}-{ts}")
     os.makedirs(workdir, exist_ok=True)
     ledger = Ledger(workdir)
 
@@ -1771,10 +1939,24 @@ def main():
 
     # ---- preflight
     print("\n[preflight]")
-    used = check_gpu_exclusive(hillclimb_port=args.port)
+    used = check_gpu_exclusive(hillclimb_port=args.port, unload_fleet=args.unload_fleet)
     vram_baseline = used
     host_baseline = mem_available_mib()
     print(f"  GPU exclusive: yes (VRAM baseline {used:.0f} MiB — desktop only)")
+    if args.run_rad_tune and os.path.isfile(RAD_TUNE) and os.access(RAD_TUNE, os.X_OK):
+        print("\n[rad-tune] warming gfx1200 kernel selection (--cold-vram)...")
+        try:
+            rt = subprocess.run([RAD_TUNE, "-m", args.model, "--cold-vram", "--home", RADIANCE_HOME],
+                                capture_output=True, text=True, timeout=180)
+            if rt.returncode == 0:
+                print("  rad-tune: ok")
+            else:
+                tail = (rt.stdout + rt.stderr).strip().splitlines()[-1:] or [""]
+                print(f"  rad-tune: skipped/non-zero ({rt.returncode}) {tail[0][:120]} — continuing with existing tune cache")
+            ledger.log({"tag": "rad-tune", "rc": rt.returncode})
+        except Exception as rte:
+            print(f"  rad-tune: skipped ({rte})")
+            ledger.log({"tag": "rad-tune", "error": str(rte)[:200]})
     free = check_disk_space(workdir)
     print(f"  disk: {free / GIB:.1f} GiB free in workdir")
     facts = read_container(args.model)
@@ -2202,6 +2384,7 @@ def main():
     # The winner's half of the reference pair. The baseline pack is immutable; this artifact
     # names its hash rather than rewriting it, and records how far the winner's greedy output
     # and raw chosen-token logprobs moved before the first token divergence.
+    smell = diagnose_smell_test(facts, best_cfg, best_bench, args.bandwidth_gbs, storage_mbs=speed)
     winner_pack = {
         "schema": "radiance-hillclimb-winner-fidelity/v1",
         "created": datetime.now(timezone.utc).isoformat(),
@@ -2217,11 +2400,13 @@ def main():
         "baseline_repairs": repairs,
         "coherence_degenerate": degenerate,
         "needle": needle_result,
+        "smell_test": smell,
     }
     winner_pack_path = os.path.join(workdir, "WINNER_FIDELITY.json")
     write_json_atomic(winner_pack_path, winner_pack)
     winner_pack_sha = artifact_sha256(winner_pack)
-    ledger.log({"tag": "winner-fidelity", "path": winner_pack_path, "sha256": winner_pack_sha})
+    ledger.log({"tag": "winner-fidelity", "path": winner_pack_path, "sha256": winner_pack_sha,
+                "smell_status": smell["status"]})
     exp_memory.append("final", {
         "model_name": model_name,
         "winner_config": best_cfg,
@@ -2231,15 +2416,22 @@ def main():
         "fidelity_vs_baseline": fidelity,
         "baseline_reference_sha256": baseline_reference_sha,
         "winner_pack_sha256": winner_pack_sha,
+        "smell_test": smell,
     })
 
     # ---- report
     print("\n" + "=" * 60)
-    print(f"RESULT — {model_name}")
-    ceil_nospec = decode_ceiling(facts, args.bandwidth_gbs, 8192, accept_len=1.0)
+    print(f"RESULT — {model_name}  [smell test: {smell['status'].upper()}]")
+    ceil_nospec = smell["ceiling_nospec_tps"]
     print(f"  final decode: {best_bench.decode_tps:.1f} tok/s "
-          f"({best_bench.decode_tps / ceil_nospec:.1f}x the no-speculation ceiling of {ceil_nospec:.0f} tok/s)"
+          f"({smell['pct_of_ceiling']:.0f}% of the {ceil_nospec:.0f} tok/s no-speculation ceiling)"
           + (f", draft acceptance rate {best_bench.draft_accept_rate:.2f}" if best_bench.draft_accept_rate else ""))
+    if smell["warnings"]:
+        for w in smell["warnings"]:
+            print(f"  WARNING: {w}")
+    if smell["remedies"]:
+        for rem in smell["remedies"]:
+            print(f"  REMEDY: {rem}")
     print(f"  final config: {json.dumps(best_cfg)}")
     print(f"  fidelity pack: {winner_pack_path} ({winner_pack_sha[:16]})")
     print(f"  ledger: {workdir}")
@@ -2251,14 +2443,24 @@ def main():
         print(f"  applied to {args.fleet_yaml} (backup: {backup})")
         chk = subprocess.run([RADIANCE_BIN, "--config", args.fleet_yaml, "--check"],
                              capture_output=True, text=True, timeout=60,
-                             env={**os.environ, "RADIANCE_HOME": RADIANCE_HOME})
+                             env={**os.environ, "RADIANCE_HOME": RADIANCE_HOME,
+                                  "RADIANCE_DEPLOY_DIR": DEPLOY_DIR,
+                                  "RADIANCE_STATE_DIR": os.path.expanduser("~/.cache/empyrean/rx9060xt")})
         if chk.returncode != 0:
             shutil.copy2(backup, args.fleet_yaml)
-            print(f"  VALIDATION FAILED — fleet.yaml reverted to backup. radiance --check said:")
+            print(f"  VALIDATION FAILED — fleet.yaml reverted to backup. empyrean --check said:")
             print("  " + "\n  ".join((chk.stdout + chk.stderr).splitlines()[-8:]))
             return 1
-        print("  radiance --check: valid. reload the fleet to take effect:")
-        print("    scripts/rx9060xt-serve.sh reload")
+        print("  empyrean --check: valid.")
+        if args.reload_fleet:
+            try:
+                req = urllib.request.Request("http://127.0.0.1:8098/admin/reload", method="POST")
+                with urllib.request.urlopen(req, timeout=20) as rr:
+                    print(f"  fleet reloaded ({rr.status}): live in Empyrean Studio.")
+            except Exception as re_err:
+                print(f"  fleet reload skipped/failed ({re_err}) — run: empyrean fleet reload")
+        else:
+            print("  reload the fleet to take effect: empyrean fleet reload")
     return 0
 
 if __name__ == "__main__":

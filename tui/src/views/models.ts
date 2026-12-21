@@ -341,11 +341,11 @@ export function renderModelsView(
               ? `● LIVE now · Enter = Open Chat · [x] = Stop server`
               : isFleetLoading
                 ? `◐ Loading into VRAM (${fleetEntry.loadPhase || "preparing"})...`
-                : `○ cold · Enter copies: empyrean fleet choose ${fleetEntry.id} · or the Web Dashboard`
+                : `○ cold · Enter/click Choose = start it · also: empyrean fleet choose ${fleetEntry.id} · or the Web Dashboard`
         : preset?.inFleet
           ? tel.serverRunning
             ? `⚠ a server runs but the fleet API is not visible — Enter names the conflict`
-            : `○ the fleet is down — Enter = start it cold (systemd) · choosing happens in the dashboard`
+            : `○ the fleet is down — Enter = start it cold (systemd) · this model is chosen when it answers`
         : isThisRunning
           ? `● LIVE now · Enter = Open Chat · [x] = Stop server (press twice)`
           : tel.serverRunning
@@ -366,7 +366,7 @@ export function renderModelsView(
           : "Auto-Tune into the Fleet"
         : isFleetResident
           ? "Open Chat"
-          : "Copy Choose Command"
+          : "Choose"
       : preset?.inFleet
         ? tel.serverRunning
           ? "Explain the Conflict"

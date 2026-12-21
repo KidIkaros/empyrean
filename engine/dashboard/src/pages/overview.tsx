@@ -1,18 +1,21 @@
 // The fleet: what is on each card, what every model is doing, and how that moved over the window.
 import { useEffect, useMemo, useState } from "react"
 import { motion } from "motion/react"
+import { HardDrive, MessageSquare, Zap } from "lucide-react"
 import { Chart, Legend, type Line } from "@/components/chart"
 import { Empty, Kpi, ModelName, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_CODE, stateOf, type Part } from "@/components/bits"
+import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { ModelActions } from "@/components/model-actions"
 import type { Fleet, FleetModel } from "@/lib/api"
+import { storageLabel, storageTierOf } from "@/lib/hub"
 import { activeSessionLabel, formatAgo, meshFreshness } from "@/lib/mesh"
 import { displayNameOf, hasOwnName } from "@/lib/names"
 import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
 import { loadElapsed } from "@/lib/notices"
 import { fleet as fleetScope, useScope, type Series } from "@/lib/store"
-import { hrefOf, useRange } from "@/lib/ui"
+import { chatHref, hrefOf, useRange } from "@/lib/ui"
 
 const hue = (i: number) => `var(--series-${(i % 8) + 1})`
 // What a model holds on one accelerator: the server's figure for it in any state, so a model that
@@ -91,12 +94,18 @@ export function Overview() {
         <StateStrip models={f.models} data={scope.series} version={scope.version} range={range} />
       </Panel>
 
-      <Panel title="Models" flush>
+      <Panel
+        title="Models"
+        description="Dynamic unpinned fleet — click Load to warm any model or Chat to stream directly."
+        action={<Button size="sm" variant="outline" render={<a href={chatHref()} />}><MessageSquare className="size-3.5" />Open Chat Playground</Button>}
+        flush
+      >
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead className="pl-4">Model</TableHead>
               <TableHead>State</TableHead>
+              <TableHead>Storage</TableHead>
               {hasGroups && <TableHead>Groups</TableHead>}
               <TableHead className="text-right">Priority</TableHead>
               <TableHead>Accelerators</TableHead>
@@ -124,6 +133,21 @@ export function Overview() {
                   </div>
                 </TableCell>
                 <TableCell><StateBadge state={m.state} doing={m.doing} progress={m.load_progress} elapsed={m.state === "loading" ? loadElapsed(m.id) : null} /></TableCell>
+                <TableCell>
+                  {(() => {
+                    const tier = storageTierOf(m)
+                    const ti = storageLabel(tier)
+                    return (
+                      <span
+                        title={ti.hint}
+                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium ${tier === "nvme" ? "border-ok/40 bg-ok/10 text-ok" : "border-warn/40 bg-warn/10 text-warn"}`}
+                      >
+                        {tier === "nvme" ? <Zap className="size-3" /> : <HardDrive className="size-3" />}
+                        {ti.label}
+                      </span>
+                    )
+                  })()}
+                </TableCell>
                 {hasGroups && (
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     {(groupsOf.get(m.id)?.length ?? 0) > 0 ? (

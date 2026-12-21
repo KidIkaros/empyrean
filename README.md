@@ -25,43 +25,73 @@ surfaced as live telemetry in both the TUI and the dashboard.
 
 ## quickstart
 
-Prerequisites: an RDNA GPU with ROCm/HIP installed, a C++20 toolchain for the
-engine build (the wizard drives it), node ≥ 20 for the operator surface.
+Prerequisites: an RDNA GPU with ROCm/HIP installed, a C++20 toolchain (CMake + Ninja),
+Python 3, and Node.js ≥ 20.
 
 ```sh
 git clone https://github.com/KidIkaros/empyrean.git
-cd empyrean/tui && npm install
-node src/index.ts init      # the wizard: hardware → engine → models → tuned fleet → first words
+cd empyrean
+./install.sh          # detects your gfx target, builds engine, installs CLI & systemd service
+empyrean              # opens Empyrean Studio in your browser/app window
+empyrean doctor       # verifies GPU, IOMMU, swap, ports, and harness cache hygiene
 ```
 
-The wizard probes your GPU, builds or adopts the engine, scans your drives for
-models you already have, converts and tunes them against your measured VRAM,
-wires your harnesses, and ends with your GPU speaking in your terminal.
+Use `./install.sh --dry-run` to preview every step first, or `--skip-build` / `--no-service`
+if you already built the engine or prefer running `engine/scripts/empyrean-serve.sh` manually.
 
 ## understanding your fleet
 
-The concepts the quickstart wires up — because "it works" and "you know why it
-works" are the difference between using your models and fighting them.
+### one process, many models — keyless on trusted networks
 
-### one process, many models
-
-The fleet is one engine process serving many models on a single port (default
-8098). You never run one server per model: the fleet loads a model into the GPU
-on first touch, keeps it resident while you use it, and unloads it when idle or
-on request. Models are declared in `fleet.yaml` — memory placement, KV cache
-dtype, context length, aliases — and you query by alias:
+The fleet is one engine process serving many models on a single port (default `8098`).
+On loopback and your configured private subnets (`keyless-subnet`), no API key lockout gets
+in your way. Models are declared in `~/.config/empyrean/fleet.yaml` (see
+`engine/deploy/examples/fleet.example.yaml` for a clean starter template):
 
 ```sh
-source ~/.config/radiance/fleet.env   # the wizard wrote your key here
+# Use the stable `active` role alias to reuse whichever model is already warm in VRAM:
 curl http://127.0.0.1:8098/v1/chat/completions \
-  -H "Authorization: Bearer $RADIANCE_API_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"model": "qwen4-disciplined", "messages": [{"role": "user", "content": "hello"}]}'
+  -d '{"model": "active", "messages": [{"role": "user", "content": "hello"}]}'
 ```
 
-The first request cold-loads (seconds to a minute depending on disk); everything
-after serves warm. Local tooling resolves the keyring key from `fleet.env` the
-same way — the wizard wires it, you never paste it.
+### role aliases (no accidental cold swaps)
+
+Virtual pools let every harness target a role instead of a brittle quant filename:
+
+- **`active`** — routes to whichever model is already resident in VRAM (never triggers a cold swap).
+- **`flagship`** — prefers your strongest reasoning/coding model (e.g., 128K MoE or dense flagship).
+- **`fast`** — quick daily / auxiliary model for lightweight tasks and context compression.
+
+### pair another workstation on your LAN in one command
+
+On any second machine on your LAN (no API keys, survives DHCP IP changes via `.local` mDNS):
+
+```sh
+curl -fsSL http://<host>.local:8098/connect.sh | bash
+```
+
+Or if the `empyrean` CLI is installed on the client:
+
+```sh
+empyrean connect http://<host>.local:8098 [--model active] [--local-aux]
+```
+
+Both discover live `/v1/models` context windows (`max_model_len`, `context_length`,
+`context_window`), update Hermes/OMH configs without stripping comments, and clear stale
+`context_length_cache.yaml` entries.
+
+### add, convert, tune, and audit models
+
+```sh
+empyrean add <hf-org/repo-or-local-path>   # pre-flight physics → convert → measured auto-tune
+empyrean tune <model-id>                   # measured hillclimb + smell test
+empyrean audit <model-id>                  # supply-chain shield + garak vulnerability probes
+```
+
+By default `defaults.ttl: 0` keeps your active model warm until you explicitly unload it or
+another model swaps in via `groups.gpu0-exclusive`. You can adjust Idle TTL and per-model
+context windows live from **Empyrean Studio → Settings & Diagnostics**.
 
 ### memory physics: what fits together
 

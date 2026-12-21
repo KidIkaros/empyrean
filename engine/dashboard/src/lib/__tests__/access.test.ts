@@ -38,10 +38,18 @@ describe("endpoints", () => {
 })
 
 describe("posture", () => {
-  it("network reach without a key is bad, and says so in plain words", () => {
+  it("network reach keyless with NO trusted subnets is bad — the unscoped accident", () => {
     const p = posture({ ...base, reach: "network", wildcard: true, lan_addresses: ["192.168.1.40"] })
     expect(p.tone).toBe("bad")
-    expect(p.headline).toMatch(/no api key/i)
+    expect(p.headline).toMatch(/no scoping/i)
+  })
+
+  it("network reach keyless with trusted subnets is the adjudicated posture, reported as fact", () => {
+    const p = posture({ ...base, reach: "network", wildcard: true, lan_addresses: ["192.168.1.40"], keyless_subnets: ["192.168.1.0/24", "100.64.0.0/10"] })
+    expect(p.tone).toBe("ok")
+    expect(p.headline).toMatch(/scoped/i)
+    expect(p.detail).toContain("192.168.1.0/24")
+    expect(p.detail).toContain("100.64.0.0/10")
   })
 
   it("network reach with a key is ok", () => {
@@ -76,10 +84,42 @@ describe("snippets", () => {
     expect(open.some((s) => s.label === "client env")).toBe(false)  /* keyless deployments have no key shape to teach */
   })
 
-  it("the openai url carries /v1, the anthropic one does not", () => {
+  it("the openai url carries /v1, the anthropic one does not, and hermes uses /v1 with active alias", () => {
     const ss = snippets("http://192.168.1.40:8098", base)
+    expect(ss.find((s) => s.label === "Pair workstation (1-cmd)")!.cmd).toBe("curl -fsSL http://192.168.1.40:8098/connect.sh | bash")
+    expect(ss.find((s) => s.label === "Empyrean CLI connect")!.cmd).toBe("empyrean connect http://192.168.1.40:8098")
     expect(ss.find((s) => s.label === "OpenAI base URL")!.cmd).toBe("http://192.168.1.40:8098/v1")
     expect(ss.find((s) => s.label === "Anthropic base URL")!.cmd).toBe("http://192.168.1.40:8098")
+    expect(ss.find((s) => s.label === "Hermes (omh)")!.cmd).toContain("http://192.168.1.40:8098/v1")
+    expect(ss.find((s) => s.label === "Hermes (omh)")!.cmd).toContain("-m active")
+  })
+
+  it("adds mDNS .local endpoint when hostname is present on network reach", () => {
+    const eps = endpoints({
+      ...base,
+      bind_host: "0.0.0.0",
+      wildcard: true,
+      reach: "network",
+      lan_addresses: ["192.168.1.40"],
+      hostname: "domain",
+    })
+    const mdns = eps.find((e) => e.label === "LAN (.local)")
+    expect(mdns).toBeTruthy()
+    expect(mdns!.url).toBe("http://domain.local:8098")
+    expect(mdns!.note).toMatch(/DHCP/i)
+  })
+
+  it("surfaces tailscale HTTPS endpoint when allow_hosts contains a .ts.net host", () => {
+    const eps = endpoints({
+      ...base,
+      bind_host: "0.0.0.0",
+      wildcard: true,
+      reach: "network",
+      lan_addresses: ["192.168.1.40", "100.85.70.58"],
+      allow_hosts: ["domain.tail486f2c.ts.net", "domain"],
+    })
+    expect(eps.some((e) => e.url === "https://domain.tail486f2c.ts.net:8443")).toBe(true)
+    expect(eps.find((e) => e.url === "http://100.85.70.58:8098")?.label).toBe("Tailscale")
   })
 })
 

@@ -1,0 +1,78 @@
+# Empyrean starter fleet configuration — copy to ~/.config/empyrean/fleet.yaml
+# Portable template: uses ${EMPYREAN_MODELS_DIR} and ${EMPYREAN_STATE_DIR} with zero
+# hardcoded usernames, mount points, or personal hostnames.
+
+server:
+  host: 0.0.0.0
+  port: 8098
+  capabilities-cache: ${EMPYREAN_STATE_DIR}/capabilities-cache.json
+  loopback-keyless: true
+  # Trusted private networks (LAN + Tailscale CGNAT). Remove any range you do not trust.
+  keyless-subnet:
+    - 192.168.0.0/16
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 100.64.0.0/10
+  # Add your machine's mDNS name (and optional .ts.net name) so browsers pass Host checks.
+  allow-host:
+    - HOSTNAME_PLACEHOLDER.local
+    - HOSTNAME_PLACEHOLDER
+
+memory:
+  gpu-headroom-mib: 96
+  host-headroom-mib: 4096
+
+scheduler:
+  load-timeout: 300s
+  drain-timeout: 30s
+  swap-hold: 60s
+  max-in-flight: 16
+  warm-up: false
+
+defaults:
+  preload: false
+  ttl: 0          # 0 = stay warm until explicitly unloaded or swapped by groups.gpu0-exclusive
+  park: unload
+  sched-policy: throughput
+  sched-max-wait-ms: 60000
+  prefill-room-gate: on
+
+models:
+  # Add models automatically with:
+  #   empyrean add <hf-org/repo-or-local-path>
+  # Or declare .rad containers manually below:
+  #
+  # my-flagship:
+  #   model: ${EMPYREAN_MODELS_DIR}/my-flagship.rad
+  #   max-model-len: 131072
+  #   max-num-seqs: 1
+  #   kv-cache-dtype: i8
+  #   prefix-cache-mib: 1536
+  #   prefix-cache-save: ${EMPYREAN_STATE_DIR}/my-flagship-prefix.cache
+  #   metadata:
+  #     display_name: My Flagship Model
+  #     role: moe
+  #
+  # Stable role aliases (virtual pools) — uncomment once real models are added above:
+  # active:
+  #   pool: [my-flagship]
+  #   metadata:
+  #     display_name: Active Resident (no-swap alias)
+  #     role: alias
+  #
+  # flagship:
+  #   pool: [my-flagship]
+  #   metadata:
+  #     display_name: Flagship Reasoning & Coding
+  #     role: alias
+  #
+  # fast:
+  #   pool: [my-fast-model]
+  #   metadata:
+  #     display_name: Fast Daily / Auxiliary
+  #     role: alias
+
+groups:
+  # List all GPU-resident model IDs here so they swap cleanly on single-GPU setups.
+  gpu0-exclusive:
+    exclusive: []

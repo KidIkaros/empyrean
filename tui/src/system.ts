@@ -1,6 +1,7 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs"
 import { createConnection } from "node:net"
+import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { promisify } from "node:util"
 import {
@@ -2590,10 +2591,11 @@ export function buildVallumBridgeCommand(vallum: VallumSettings, port: number, t
   switch (vallum.mode) {
     case "tailnet-direct":
       return [
-        `# Direct encrypted Tailnet endpoint (once peer joins your Tailscale net):`,
-        `./scripts/rx9060xt-serve.sh start qwen38 --host ${tailscaleIp || "100.x.y.z"} --port ${port}`,
-        `# Remote workstation Hermes:`,
-        `hermes chat --provider custom --base-url http://${tailscaleIp || "100.x.y.z"}:${port}/v1 --api-key local -m qwen3.8-27b-iq3r-s-v4`,
+        `# Direct encrypted Tailnet endpoint (once peer joins your Tailscale net).`,
+        `# The fleet is systemd-owned and already binds tailnet-wide — nothing to start.`,
+        `# Tailnet-direct is KEYED by posture: mint a service key on the fleet box first`,
+        `# (dashboard → keys, or the TUI keyring), then on the remote workstation:`,
+        `hermes chat --provider custom --base-url http://${tailscaleIp || "100.x.y.z"}:${port}/v1 --api-key "$RADIANCE_API_KEY" -m qwen4-35b-a3b-disciplined-i4r`,
       ].join("\n")
     case "vallum-offer":
       return `${bin} offer --rendezvous ${vallum.rendezvousAddr || "<server-ip:39199>"}${vallum.advertiseAddr ? ` --advertise ${vallum.advertiseAddr}` : ""}`
@@ -3624,7 +3626,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     id: "gpu-vram-ports",
     category: "GPU & Ports",
     status: competing.length > 0 || vramHighIdle ? "warn" : "pass",
-    summary: `RX 9060 XT VRAM ${usedGB}/${totalGB} GB · Port 8098 ${p8098 ? (tel.serverRunning ? "active (Empyrean)" : "busy") : "free"}${competing.length ? ` · Other active: ${competing.join(", ")}` : ""}`,
+    summary: `AMD GPU VRAM ${usedGB}/${totalGB} GB · Port ${cfg.port || 8098} ${p8098 ? (tel.serverRunning ? "active (Empyrean)" : "busy") : "free"}${competing.length ? ` · Other active: ${competing.join(", ")}` : ""}`,
     fixHint:
       competing.length > 0
         ? "Stop competing local servers (rxinfer stop / systemctl --user stop llama-router) before starting large 64K models like Qwen 3.8 27B or Qwen 4."
@@ -3919,7 +3921,92 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
       : `Optional native build requires clang: sudo apt install -y clang && npm --prefix ${PATHS.appRoot} run build:native`,
   })
 
+  // 10. Host performance & harness cache hygiene (CPU-vendor IOMMU check, swap, stale caches)
+  {
+    let cpuVendor = ""
+    let cmdline = ""
+    let swapUsedBytes = 0
+    const staleCtxEntries: string[] = []
+    try {
+      const cpuinfo = readFileSync("/proc/cpuinfo", "utf8")
+      const m = /^vendor_id\s*:\s*(.+)$/m.exec(cpuinfo)
+      if (m) cpuVendor = m[1]!.trim()
+    } catch { /* non-linux or unreadable */ }
+    try {
+      cmdline = readFileSync("/proc/cmdline", "utf8").trim()
+    } catch { /* ignore */ }
+    try {
+      const meminfo = readFileSync("/proc/meminfo", "utf8")
+      const tot = /^SwapTotal:\s+(\d+)\s+kB$/m.exec(meminfo)
+      const free = /^SwapFree:\s+(\d+)\s+kB$/m.exec(meminfo)
+      if (tot && free) swapUsedBytes = Math.max(0, (Number(tot[1]) - Number(free[1])) * 1024)
+    } catch { /* ignore */ }
+    const fleetCtxById = new Map<string, number>()
+    for (const e of parseFleetYamlModels(PATHS.fleetYaml)) {
+      if (e.maxModelLen > 0) fleetCtxById.set(e.id, e.maxModelLen)
+    }
+    const cachePath = join(homedir(), ".hermes", "context_length_cache.yaml")
+    try {
+      if (existsSync(cachePath) && fleetCtxById.size > 0) {
+        const lines = readFileSync(cachePath, "utf8").split("\n")
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]!
+          const m = /^\s+([^@\s]+)@http:\/\/(?:127\.0\.0\.1|localhost|[^:]+):8098(?:\/v1)?\/?:\s*(\d+)?\s*$/.exec(line)
+          if (!m) continue
+          const modelId = m[1]!
+          const val = m[2] ? Number(m[2]) : Number((lines[i + 1] ?? "").trim())
+          const liveCtx = fleetCtxById.get(modelId)
+          if (liveCtx && val > 0 && val < liveCtx) {
+            staleCtxEntries.push(`${modelId} cached=${val} < live=${liveCtx}`)
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    checks.push(...analyzeHostPerf({ cpuVendor, cmdline, swapUsedBytes, staleCtxEntries }))
+  }
+
   return checks
+}
+
+export interface HostPerfInput {
+  cpuVendor: string
+  cmdline: string
+  swapUsedBytes: number
+  staleCtxEntries: string[]
+}
+
+export function analyzeHostPerf(info: HostPerfInput): DoctorCheck[] {
+  const out: DoctorCheck[] = []
+  const isIntel = /GenuineIntel|intel/i.test(info.cpuVendor)
+  if (isIntel && /\bamd_iommu=off\b/.test(info.cmdline)) {
+    out.push({
+      id: "host-iommu-flag",
+      category: "Host Performance",
+      status: "warn",
+      summary: "Intel CPU detected with amd_iommu=off — IOMMU stays in DMA-FQ (10–21% host-pool prefill penalty)",
+      fixHint: "Replace amd_iommu=off with iommu=pt in your bootloader config and reboot.",
+    })
+  }
+  const swapGiB = info.swapUsedBytes / 1024 ** 3
+  if (info.swapUsedBytes > 1024 ** 3) {
+    out.push({
+      id: "host-swap-pressure",
+      category: "Host Performance",
+      status: "warn",
+      summary: `${swapGiB.toFixed(2)} GiB of swap is in use — host page faults can stall MoE/expert steps`,
+      fixHint: "Close heavy idle background apps or add RAM to keep host-pool pages resident.",
+    })
+  }
+  if (info.staleCtxEntries.length > 0) {
+    out.push({
+      id: "hermes-ctx-cache",
+      category: "Harness Sync",
+      status: "warn",
+      summary: `Stale Hermes context cache: ${info.staleCtxEntries.join(", ")}`,
+      fixHint: "Run: empyrean connect http://127.0.0.1:8098",
+    })
+  }
+  return out
 }
 
 export function generateSystemdUnit(opts: { preset: string; bindFlag: string; port: number }): string {

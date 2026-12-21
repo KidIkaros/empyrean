@@ -1,13 +1,15 @@
 // One model: what it is and how it is doing, in four views.
 import { Empty, StateBadge } from "@/components/bits"
 import { ModelActions } from "@/components/model-actions"
+import { Button } from "@/components/ui/button"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { MessageSquare } from "lucide-react"
 import type { FleetModel } from "@/lib/api"
 import { fBytes, fDur } from "@/lib/format"
 import { displayNameOf, hasOwnName } from "@/lib/names"
 import { loadElapsed } from "@/lib/notices"
 import { modelScope, useScope } from "@/lib/store"
-import { hrefOf, type Tab } from "@/lib/ui"
+import { chatHref, hrefOf, type Tab } from "@/lib/ui"
 import { Details } from "./details"
 import type { ReactNode } from "react"
 
@@ -68,6 +70,7 @@ export function ModelPage({ id, tab, model, readonly = false }: { id: string; ta
           {model && hasOwnName(model) && <span className="num text-sm text-muted-foreground">{model.id}</span>}
           <StateBadge state={model?.state} doing={model?.doing} progress={model?.load_progress} elapsed={model?.state === "loading" ? loadElapsed(model.id) : null} />
           {model && !readonly && <ModelActions model={model} />}
+          {model && <Button size="xs" variant="default" render={<a href={chatHref(model.id)} />}><MessageSquare className="size-3" />Chat with this model</Button>}
           <span className="text-sm text-muted-foreground">
             {[model?.file, where, model?.state === "resident" && model.vram_bytes_per_card ? fBytes(model.vram_bytes_per_card) + " per accelerator" : null, s?.uptime_s ? "up " + fDur(s.uptime_s) : null].filter(Boolean).join(" · ")}
           </span>

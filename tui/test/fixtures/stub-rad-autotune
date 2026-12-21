@@ -2,5 +2,9 @@
 # Test-double for rad-autotune: no GPU, no yaml writes. Records the invocation and exits 0.
 log="${RADTUI_STUB_LOG:-/tmp/radtui-stub-serve.log}"
 echo "autotune $*" >> "$log"
+if [ "$RADTUI_STUB_AUTOTUNE_FAIL" = "1" ]; then
+  echo "FATAL: host pin rejected — vram unstable" >&2
+  exit 1
+fi
 echo "stub autotune: analyzed container"
 exit 0

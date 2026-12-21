@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# stub-radcore — test-double for the empyrean-mesh rust binary. NEVER spawns real
+# anything: records argv (and whether the key traveled in env vs argv — the security
+# invariant) into $RADTUI_STUB_LOG, answers verbs with canned JSON.
+LOG="${RADTUI_STUB_LOG:-/tmp/radtui-test-isolation/radcore.log}"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+# argv on one line; key-carriage facts on the next — the pin reads both.
+echo "argv: $*" >> "$LOG"
+if [ -n "$RADIANCE_API_KEY" ]; then echo "env-key: present" >> "$LOG"; else echo "env-key: absent" >> "$LOG"; fi
+
+verb="${1:-}"
+case "$verb" in
+  telemetry)
+    cat <<'JSON'
+{"gpu":{"vram_used_bytes":1000,"vram_total_bytes":17095983104},"radiance":{"running":true,"port":8098,"pid":4242},"network":{},"tunnel":{}}
+JSON
+    exit 0
+    ;;
+  scan)
+    cat <<'JSON'
+{"roots":["/x"],"presets":[],"sources":[],"extra_rad_count":0}
+JSON
+    exit 0
+    ;;
+  preflight)
+    cat <<'JSON'
+{"ok":true,"estimated_tokens":65536,"notes":[]}
+JSON
+    exit 0
+    ;;
+  watch)
+    # a single telemetry line then exit — watch consumers read line-delimited json
+    echo '{"gpu":{"vram_used_bytes":1000,"vram_total_bytes":17095983104}}'
+    exit 0
+    ;;
+  tunnel)
+    sub="${2:-}"
+    case "$sub" in
+      status)
+        cat <<'JSON'
+{"suite":"0x0007 (PostLatticeDecaf448Dual)","identity_path":"/home/test/.config/empyrean/mesh/vallum-identity.json","public_line":"vallum1:0007:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","peers_file":"/home/test/.config/empyrean/mesh/peers.txt","authorized_peer_count":1,"running":true,"active_mode":"serve","listen_addr":"0.0.0.0:9443","target_addr":"127.0.0.1:8098","pid":4242,"sessions_total":7,"sessions_active":1}
+JSON
+        exit 0
+        ;;
+      allow)
+        echo '{"ok":true,"message":"pin authorized"}'
+        exit 0
+        ;;
+      stop)
+        echo '{"ok":true,"message":"stopped"}'
+        exit 0
+        ;;
+    esac
+    exit 0
+    ;;
+esac
+exit 0

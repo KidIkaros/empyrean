@@ -107,6 +107,7 @@ export interface RadcoreScanResult {
 
 export function findRadcoreBin(): string | null {
   const candidates = [
+    process.env.RADTUI_RADCORE_BIN || "",
     PATHS.radcoreBin,
     join(PATHS.appRoot, "radcore", "target", "release", "empyrean-mesh"),
     join(homedir(), ".local", "bin", "empyrean-mesh"),

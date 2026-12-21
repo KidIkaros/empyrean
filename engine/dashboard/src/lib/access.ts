@@ -10,6 +10,9 @@ export interface AccessFacts {
   loopback_keyless: boolean
   wildcard: boolean
   lan_addresses: string[]
+  keyless_subnets?: string[]
+  allow_hosts?: string[]
+  hostname?: string
   reach: "loopback" | "network" | "interface"
   /* the key itself is never in these facts — the engine stopped serving it when the keyring
    * landed: the caller's key and the configured key are different material now, and snippets
@@ -25,15 +28,35 @@ const hostOf = (h: string) => (h.includes(":") ? `[${h}]` : h)
 
 export function endpoints(f: AccessFacts): Endpoint[] {
   const base = (h: string) => `http://${hostOf(h)}:${f.port}`
+  const tsHosts = (f.allow_hosts ?? []).filter((h) => h.endsWith(".ts.net"))
   if (f.reach === "loopback") {
-    return [{ label: "This machine", url: base("127.0.0.1"), note: "loopback only — nothing else on the network can reach the server" }]
+    const out: Endpoint[] = [{ label: "This machine", url: base("127.0.0.1"), note: "loopback only — nothing else on the network can reach the server" }]
+    for (const h of tsHosts)
+      out.push({ label: "Tailscale HTTPS", url: `https://${h}:8443`, note: "tailnet serve tunnel" })
+    return out
   }
   if (f.reach === "interface") {
     return [{ label: "Bound interface", url: base(f.bind_host), note: "answers on this address only — not even loopback" }]
   }
   const out: Endpoint[] = [{ label: "This machine", url: base("127.0.0.1"), note: "wildcard bind answers everywhere" }]
-  for (const a of f.lan_addresses)
-    out.push({ label: "LAN", url: base(a), note: "any device on the network can use this" })
+  for (const a of f.lan_addresses) {
+    const isTs = a.startsWith("100.")
+    out.push({
+      label: isTs ? "Tailscale" : "LAN",
+      url: base(a),
+      note: isTs ? "any device on your tailnet can use this" : "any device on the local network can use this",
+    })
+  }
+  const mdnsHost = f.hostname?.trim().replace(/\.local\.?$/i, "")
+  if (mdnsHost && !f.lan_addresses.includes(mdnsHost) && !f.lan_addresses.includes(`${mdnsHost}.local`)) {
+    out.push({
+      label: "LAN (.local)",
+      url: base(`${mdnsHost}.local`),
+      note: "mDNS name — survives router DHCP IP changes",
+    })
+  }
+  for (const h of tsHosts)
+    out.push({ label: "Tailscale HTTPS", url: `https://${h}:8443`, note: "encrypted tailnet URL (tailscale serve)" })
   return out
 }
 
@@ -41,10 +64,21 @@ export interface Posture { tone: "ok" | "warn" | "bad"; headline: string; detail
 
 export function posture(f: AccessFacts): Posture {
   if (f.reach !== "loopback" && !f.keyed) {
+    /* Keyless and network-reachable is two different states by scoping: trusted subnets
+     * configured means someone deliberately drew the boundary — the adjudicated posture,
+     * reported as fact. No subnets at all means every caller on every network is in —
+     * the accident this page exists to catch, and it keeps its alarm. */
+    if (f.keyless_subnets && f.keyless_subnets.length) {
+      return {
+        tone: "ok",
+        headline: "Keyless, scoped to trusted networks",
+        detail: `peers inside ${f.keyless_subnets.join(", ")} count as the local operator — anyone on those networks can use the GPU and drive the fleet. Everything outside them is refused.`,
+      }
+    }
     return {
       tone: "bad",
-      headline: "Open to the network with no API key",
-      detail: "anyone who can reach this address can use the GPU — and read everything the keyless operator routes answer. Set server.api-key, or bind back to loopback.",
+      headline: "Open to every network with no scoping at all",
+      detail: "no keys, no trusted subnets — literally anyone who can reach this address can use the GPU and drive the fleet. Bind back to loopback, or scope it with server.keyless-subnet.",
     }
   }
   if (f.reach !== "loopback" && f.keyed) {
@@ -85,9 +119,12 @@ export function snippets(url: string, f: AccessFacts): Snippet[] {
   const api = url + "/v1"
   const auth = f.keyed ? ` -H "Authorization: Bearer $RADIANCE_API_KEY"` : ""
   return [
-    { label: "curl", cmd: `curl ${api}/models${auth}` },
+    { label: "Pair workstation (1-cmd)", cmd: `curl -fsSL ${url}/connect.sh | bash` },
+    { label: "Empyrean CLI connect", cmd: `empyrean connect ${url}` },
     { label: "OpenAI base URL", cmd: api },
     { label: "Anthropic base URL", cmd: url },
+    { label: "Hermes (omh)", cmd: `hermes chat --provider custom --base-url ${api} --api-key local -m active` },
+    { label: "curl", cmd: `curl ${api}/models${auth}` },
     ...(f.keyed
       ? [
           { label: "client env", cmd: `echo 'RADIANCE_API_KEY=<the minted key>' >> ~/.config/radiance/fleet.env` },

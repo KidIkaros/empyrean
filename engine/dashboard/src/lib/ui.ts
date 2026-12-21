@@ -30,22 +30,28 @@ export function setRange(s: number) { write("radiance.range", String(s)); range.
 export const useRange = () => useSyncExternalStore(range.subscribe, range.get)
 
 export type Tab = "performance" | "requests" | "sessions" | "details"
-export interface Route { model: string | null; tab: Tab; settings: boolean; logs: boolean; access: boolean }
+export interface Route { model: string | null; tab: Tab; chat: boolean; chatModel: string | null; hub: boolean; settings: boolean; logs: boolean; access: boolean }
 const TABS: Tab[] = ["performance", "requests", "sessions", "details"]
+const emptyRoute: Route = { model: null, tab: "performance", chat: false, chatModel: null, hub: false, settings: false, logs: false, access: false }
 function parse(): Route {
-  if (location.hash.startsWith("#/settings")) return { model: null, tab: "performance", settings: true, logs: false, access: false }
-  if (location.hash.startsWith("#/logs")) return { model: null, tab: "performance", settings: false, logs: true, access: false }
-  if (location.hash.startsWith("#/access")) return { model: null, tab: "performance", settings: false, logs: false, access: true }
+  if (location.hash.startsWith("#/settings")) return { ...emptyRoute, settings: true }
+  if (location.hash.startsWith("#/logs")) return { ...emptyRoute, logs: true }
+  if (location.hash.startsWith("#/access")) return { ...emptyRoute, access: true }
+  if (location.hash.startsWith("#/hub")) return { ...emptyRoute, hub: true }
+  const cm = /^#\/chat(?:\/([^/?#]+))?/.exec(location.hash)
+  if (cm) return { ...emptyRoute, chat: true, chatModel: cm[1] ? decodeURIComponent(cm[1]) : null }
   const m = /^#\/m\/([^/]+)(?:\/([a-z]+))?/.exec(location.hash)
-  if (!m) return { model: null, tab: "performance", settings: false, logs: false, access: false }
+  if (!m) return { ...emptyRoute }
   const tab = TABS.includes(m[2] as Tab) ? (m[2] as Tab) : "performance"
-  return { model: decodeURIComponent(m[1]), tab, settings: false, logs: false, access: false }
+  return { ...emptyRoute, model: decodeURIComponent(m[1]), tab }
 }
 let current = parse()
 const routeSubs = new Set<() => void>()
 window.addEventListener("hashchange", () => { current = parse(); routeSubs.forEach((f) => f()) })
 export const useRoute = () => useSyncExternalStore((f) => { routeSubs.add(f); return () => { routeSubs.delete(f) } }, () => current)
 export const hrefOf = (model: string | null, tab: Tab = "performance") => (model === null ? "#/" : "#/m/" + encodeURIComponent(model) + "/" + tab)
+export const chatHref = (model?: string | null) => (model ? "#/chat/" + encodeURIComponent(model) : "#/chat")
+export const hubHref = "#/hub"
 export const settingsHref = "#/settings"
 export const logsHref = "#/logs"
 export const accessHref = "#/access"

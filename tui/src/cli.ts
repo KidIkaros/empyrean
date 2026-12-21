@@ -2,6 +2,7 @@ import { spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { select, spinner } from "tui/prompt"
 import { PATHS, type RadTuiUserConfig } from "./config.ts"
+import { runConnectCommand } from "./connect.ts"
 import {
   buildUnifiedFitCatalog,
   detectHardwareProfile,
@@ -78,57 +79,46 @@ function colorize(enable: boolean, code: string, s: string): string {
 }
 
 export function formatHelpText(): string {
-  return `empyrean — the fleet's control surface (RX 9060 XT)
+  return `empyrean — Empyrean Studio & fleet CLI (RX 9060 XT)
 
 Usage:
-  empyrean                              Open the workspace TUI (tabs 1-6, Ctrl+K palette, ? help)
+  empyrean                              Open Empyrean Studio (the one unified control surface)
+  empyrean studio                       Ensure fleet is running and open Empyrean Studio app window
 
-Everyday lifecycle — the fleet is systemd-owned and self-healing:
-  empyrean start                        Bring the fleet up cold — models load when chosen or first requested
-  empyrean stop                         Graceful stop — prefix cache saved, VRAM released in seconds
-  empyrean restart                      The one you wanted: cache-saving stop + supervised start
-  empyrean status [--json]              Running state, residents, VRAM, live stats, tunnel, URLs
-  empyrean doctor [--json]              Diagnose engine, drives, ports, keyring, mesh, memory posture
-  empyrean test                         Live health/models/stats + one-shot inference proof
+Everyday lifecycle — systemd-owned, keyless on trusted networks:
+  empyrean start                        Bring the fleet up cold (models load on demand, unpinned)
+  empyrean stop                         Graceful stop — prefix cache saved, VRAM released
+  empyrean restart                      Cache-saving stop + supervised start
+  empyrean status [--json]              Running state, residents, VRAM, live stats, URLs
+  empyrean doctor [--json]              Diagnose engine, drives, ports, mesh, memory posture
+  empyrean logs [-f]                    View empyrean-fleet service logs
 
-Your models — canonical names only; what you choose is what runs:
-  empyrean fleet status                 Residents, states, queues — the chosen one shows CHOSEN
-  empyrean fleet choose <model-id>      The atomic switch: your choice pins, the rest retire gracefully.
-                                        The first inference joins the warm load — nothing else to manage.
-  empyrean fleet reload                 Hot-reload fleet.yaml without dropping clients
-  empyrean fleet warm|park|unload <id>  Manual residency control (choose covers the normal case)
+Dynamic models (no forced pinning):
   empyrean models                       Scan drives for .rad containers and convertible weights
+  empyrean load <model-id>              Load a model dynamically (unpinned — swaps cleanly)
+  empyrean unload <model-id>            Unload a model and free its VRAM
+  empyrean fleet status|reload          Inspect fleet state or hot-reload fleet.yaml
 
-Harness & endpoints:
-  empyrean url                          OpenAI /v1, Anthropic, dashboard, and harness wiring info
-  empyrean omh [opts]                   Launch the hermes harness against the fleet
-  empyrean omh-snippet                  YAML snippets for harness config on both machines
-
-Mesh — the post-quantum bridge to your other machines:
-  empyrean mesh                         Pair this machine, guided
-  empyrean tunnel status                Identity pin, peers, tunnel health
-  empyrean tunnel allow <pin>           Authorize a workstation's identity pin
-  empyrean tunnel serve|connect|stop    Manual tunnel control (normally systemd-run)
-
-Models in the making:
-  empyrean fit [--json] [--raw]         Hardware-fit scoring for HF repos and local drives
+Hub, conversion & tuning:
+  empyrean add <repo|path>              Pre-flight physics -> install/convert -> measured tune
+  empyrean add <repo|path> --plan-only  Honest fit, Dense-vs-MoE & speed advice before downloading
+  empyrean tune <model>                 Real measured auto-tune (rad-tune + A/B hillclimb + smell test)
+  empyrean tune <model> --fast          Instant static estimate (no GPU benchmark)
+  empyrean audit <model>                Security audit (garak agent pack or built-in quick probes)
+  empyrean evolve profile -m <rad>      Profile slowest libr4d HIP ops via rad-kbench
+  empyrean evolve run -m <rad> ...      Evolve one gfx1200 HIP kernel in an isolated worktree
   empyrean search <query>               Search Hugging Face ([RAD] vs [AUTO-CONVERT])
-  empyrean download <org/repo>          Download and convert to .rad
-  empyrean autotune <model.rad>         Generate optimal config, update fleet.yaml, hot-reload
+  empyrean pull <org/repo>              Download and convert to .rad
   empyrean convert ...                  Conversion pipeline access
+  empyrean fit [--json] [--raw]         Hardware-fit scoring for HF repos and local drives
 
-Diagnostics deep-cuts:
-  empyrean watch [--once]               Live VRAM, queue stalls, log tail
-  empyrean init [--resume]              Onboarding wizard
-  empyrean guide                        Plain-English daily cheat sheet
-  empyrean --version                    Version
-
-The truths worth knowing:
-  • The fleet self-heals: if the server dies, systemd restarts it (bounded: 3 tries per 10min).
-  • The pinned resident is immune to eviction and idle-unload — only your choose moves it.
-  • A refusal that names the chosen resident is the fleet working as designed, not breaking:
-    choose the model you want and the pin retires gracefully.
-  • journalctl --user -u empyrean-fleet -f is the live deep view.`
+Harness & remote access:
+  empyrean url                          OpenAI /v1, Anthropic, Tailscale & Studio URLs
+  empyrean connect <url> [--local-aux]  Wire Hermes/OMH & clear stale context caches
+  empyrean omh [opts]                   Launch Hermes against the fleet
+  empyrean tunnel status|serve|connect  Optional mesh tunnel controls
+  empyrean --legacy-tui                 Open the legacy terminal UI (deprecated)
+  empyrean --version                    Version`
 }
 
 export function formatGuideText(): string {
@@ -142,33 +132,35 @@ export function formatGuideText(): string {
    empyrean doctor                     When something smells wrong, start here
    journalctl --user -u empyrean-fleet -f   The live deep view
 
-2. Your models — canonical names, you run what you choose
-   empyrean fleet status               The chosen resident shows CHOSEN
-   empyrean fleet choose <model-id>    The atomic switch — pin moves, rest retire gracefully.
-                                       First inference joins the warm load; nothing to manage.
-   In the harness you just pick the model and talk — the choice follows automatically.
+2. Your models — role aliases & dynamic loading
+   empyrean models                       Scan drives for .rad containers and convertible weights
+   empyrean load <model-id>              Load a model dynamically (swaps cleanly, no forced pin)
+   empyrean unload <model-id>            Unload a model and free its VRAM
+   Role aliases (virtual pools):
+     • active    — routes to whatever model is already resident (never triggers a cold swap)
+     • flagship  — best reasoning/coding model (e.g. qwen4-35b-a3b-disciplined-i4r, 128K)
+     • fast      — quick daily / auxiliary model (e.g. gemma4-e4b / lfm3-coder)
 
-3. The truths that save you confusion
-   • The pinned resident never evicts, never idle-unloads — only your choose moves it.
-   • A refusal naming the chosen resident is the fleet WORKING, not breaking:
-     choose the model you want, or free host memory.
-   • qwen4-35b-a3b-disciplined-i4r is the flagship — 128k context, prefix-cached,
-     faster than the small models it once shared the box with.
-   • Aliases are deprecated — every model's only name is its canonical one.
+3. Defaults that prevent surprises
+   • defaults.ttl: 0 — models stay warm until you unload or swap them.
+   • qwen4-35b-a3b-disciplined-i4r is backed for full 128K context (131072) with prefix caching.
+   • Cross-project server-side memory augmentation is off so OMH manages project memory cleanly.
 
 4. Making models
-   empyrean search <query> | download <org/repo> | autotune <model.rad>
-                                  Find, pull, convert, tune — the pipeline wires itself into the fleet
+   empyrean add <repo|path> | tune <model> | audit <model>
+                                  Find, pull, convert, tune, and audit — or use Hub in Studio
 
-5. Harness & remote machines
+5. Harness & remote machines (one-command pairing)
    empyrean url                        Endpoint wiring info
-   empyrean tunnel status              Mesh health and identity
-   skygyard reaches the fleet through its own loopback tunnel — same commands, same truth.
+   empyrean connect http://<host>:8098 [--model active] [--local-aux]
+                                       Pairs Hermes/OMH and clears stale context caches
+   On another workstation without empyrean installed:
+     curl -fsSL http://<host>.local:8098/connect.sh | bash
 
 6. Your phone is a client already — zero setup
-   On the home wifi, open http://192.168.1.200:8098/dashboard in the phone browser:
+   On the home wifi, open http://<host>.local:8098/dashboard in the phone browser:
    the full control plane, no key, no app. Inference works the same way — any
-   OpenAI-compatible chat app pointed at http://192.168.1.200:8098/v1 just works.
+   OpenAI-compatible chat app pointed at http://<host>.local:8098/v1 just works.
    (The trusted-subnet posture is operator-adjudicated: anyone on the wifi is you.)
 `
 }
@@ -1067,9 +1059,9 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
     fsMkdir(PATHS.systemdUserDir, { recursive: true })
     fsWrite(unitPath, unitContent, "utf8")
     console.log(`Installed ${unitPath} (${preset}, ${bindFlag}, port ${port})`)
-    const reload = await runScriptCommand("systemctl", ["--user", "daemon-reload"])
+    const reload = await runScriptCommand(PATHS.systemctlBin, ["--user", "daemon-reload"])
     if (reload !== 0) return reload
-    const enable = await runScriptCommand("systemctl", ["--user", "enable", unitName])
+    const enable = await runScriptCommand(PATHS.systemctlBin, ["--user", "enable", unitName])
     if (enable !== 0) return enable
     console.log(`Enabled ${unitName}. Start when ready with: empyrean service start`)
     console.log(
@@ -1083,11 +1075,11 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
       console.error(`Service unit not installed (${unitPath}). Run: empyrean service install`)
       return 1
     }
-    return runScriptCommand("systemctl", ["--user", "start", unitName])
+    return runScriptCommand(PATHS.systemctlBin, ["--user", "start", unitName])
   }
 
   if (sub === "stop") {
-    return runScriptCommand("systemctl", ["--user", "stop", unitName])
+    return runScriptCommand(PATHS.systemctlBin, ["--user", "stop", unitName])
   }
 
   if (sub === "status") {
@@ -1095,17 +1087,17 @@ export async function cmdService(cfg: RadTuiUserConfig, args: string[]): Promise
       console.log(`Service unit not installed (${unitPath}). Run 'empyrean service install' to set it up.`)
       return 1
     }
-    return runScriptCommand("systemctl", ["--user", "status", unitName, "--no-pager"])
+    return runScriptCommand(PATHS.systemctlBin, ["--user", "status", unitName, "--no-pager"])
   }
 
   if (sub === "uninstall" || sub === "remove") {
-    await runScriptCommand("systemctl", ["--user", "stop", unitName])
-    await runScriptCommand("systemctl", ["--user", "disable", unitName])
+    await runScriptCommand(PATHS.systemctlBin, ["--user", "stop", unitName])
+    await runScriptCommand(PATHS.systemctlBin, ["--user", "disable", unitName])
     if (fsExists(unitPath)) {
       fsRm(unitPath, { force: true })
       console.log(`Removed ${unitPath}`)
     }
-    return runScriptCommand("systemctl", ["--user", "daemon-reload"])
+    return runScriptCommand(PATHS.systemctlBin, ["--user", "daemon-reload"])
   }
 
   console.error(
@@ -1543,12 +1535,182 @@ export async function cmdTunnel(cfg: RadTuiUserConfig, args: string[]): Promise<
   return 1
 }
 
+async function cmdStudio(cfg: RadTuiUserConfig): Promise<number> {
+  const port = cfg.port || 8098
+  const url = `http://127.0.0.1:${port}/`
+  const state = await fleetUnitState()
+  if (state !== "active") {
+    const rc = await fleetLifecycle("start", port)
+    if (rc !== 0) return rc
+  }
+  console.log(`Empyrean Studio: ${url}`)
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/admin/access`, { signal: AbortSignal.timeout(2000) })
+    if (r.ok) {
+      const a = (await r.json()) as { lan_addresses?: string[]; allow_hosts?: string[] }
+      for (const ip of a.lan_addresses ?? []) {
+        const label = ip.startsWith("100.") ? "Tailscale" : "LAN"
+        console.log(`  ${label}: http://${ip}:${port}/`)
+      }
+      for (const h of (a.allow_hosts ?? []).filter((x) => x.endsWith(".ts.net"))) {
+        console.log(`  Tailscale HTTPS: https://${h}:8443/`)
+      }
+    }
+  } catch {
+    /* access summary is best-effort */
+  }
+  const appBrowsers = ["google-chrome", "chromium", "chromium-browser", "brave-browser"]
+  let opened = false
+  for (const bin of appBrowsers) {
+    const check = await captureCommand("which", [bin])
+    if (check.code === 0 && check.out.trim()) {
+      const child = spawn(check.out.trim(), [`--app=${url}`], { detached: true, stdio: "ignore" })
+      child.unref()
+      opened = true
+      break
+    }
+  }
+  if (!opened) {
+    const xdg = await captureCommand("which", ["xdg-open"])
+    if (xdg.code === 0 && xdg.out.trim()) {
+      const child = spawn(xdg.out.trim(), [url], { detached: true, stdio: "ignore" })
+      child.unref()
+      opened = true
+    }
+  }
+  if (!opened) console.log(`  Open ${url} in your browser.`)
+  return 0
+}
+
 export async function dispatchCliSubcommand(
   args: string[],
   cfg: RadTuiUserConfig,
 ): Promise<{ handled: boolean; exitCode: number }> {
   const cmd = args[0]
   if (!cmd) return { handled: false, exitCode: 0 }
+
+  if (cmd === "studio" || cmd === "dashboard" || cmd === "open") {
+    const code = await cmdStudio(cfg)
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "load" || cmd === "unload") {
+    const code = await cmdFleet(cfg, [cmd, ...args.slice(1)])
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "logs") {
+    const follow = args.includes("-f") || args.includes("--follow")
+    const code = await runScriptCommand("journalctl", [
+      "--user",
+      "-u",
+      PATHS.fleetUnit,
+      "-n",
+      "100",
+      ...(follow ? ["-f"] : ["--no-pager"]),
+    ])
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "audit") {
+    const rest = args.slice(1)
+    const radAudit = pathJoin(PATHS.radianceRoot, "scripts", "rad-audit")
+    if (rest.includes("--install-garak")) {
+      const code = await runScriptCommand("python3", [radAudit, "--install-garak"])
+      return { handled: true, exitCode: code }
+    }
+    const model = rest.find((a) => !a.startsWith("-"))
+    if (!model) {
+      console.error("Usage: empyrean audit <model-id> [--pack auto|quick|agent|full] [--install-garak] [--json]")
+      return { handled: true, exitCode: 1 }
+    }
+    const pyArgs = [radAudit, "--model", model, "--base-url", `http://127.0.0.1:${cfg.port || 8098}/v1`]
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i]!
+      if (a === "--pack" && rest[i + 1]) pyArgs.push("--pack", rest[++i]!)
+      else if (a.startsWith("--pack=")) pyArgs.push(a)
+      else if (a === "--json") pyArgs.push("--json")
+    }
+    const code = await runScriptCommand("python3", pyArgs)
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "evolve") {
+    const radEvo = pathJoin(PATHS.radianceRoot, "scripts", "rad-evokernel")
+    const code = await runScriptCommand("python3", [radEvo, ...args.slice(1)])
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "add") {
+    const rest = args.slice(1)
+    const planOnly = rest.includes("--plan-only")
+    const noTune = rest.includes("--no-tune")
+    const asJson = rest.includes("--json")
+    const target = rest.find((a) => !a.startsWith("-"))
+    if (!target) {
+      console.error("Usage: empyrean add <hf-repo|local-path> [--plan-only] [--no-tune] [--json]")
+      return { handled: true, exitCode: 1 }
+    }
+    const radPrep = pathJoin(PATHS.radianceRoot, "scripts", "rad-prep")
+    const pyArgs = [radPrep, target]
+    if (planOnly) pyArgs.push("--plan-only")
+    else {
+      pyArgs.push("--go")
+      if (!noTune) pyArgs.push("--tune")
+    }
+    if (asJson) pyArgs.push("--json")
+    const code = await runScriptCommand("python3", pyArgs)
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "tune") {
+    const rest = args.slice(1)
+    if (rest.includes("--fast")) {
+      const filtered = rest.filter((a) => a !== "--fast")
+      const code = await cmdAutotune(cfg, filtered)
+      return { handled: true, exitCode: code }
+    }
+    let targetArg = ""
+    let skipNeedle = false
+    let maxExp = 0
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i]!
+      if (a === "--skip-needle") skipNeedle = true
+      else if (a === "--max-experiments" && rest[i + 1]) maxExp = Number(rest[++i]) || 0
+      else if (a.startsWith("--max-experiments=")) maxExp = Number(a.slice("--max-experiments=".length)) || 0
+      else if (!a.startsWith("-") && !targetArg) targetArg = a
+    }
+    if (!targetArg) {
+      console.error("Usage: empyrean tune <model.rad|model-id> [--fast] [--skip-needle] [--max-experiments N]")
+      return { handled: true, exitCode: 1 }
+    }
+    let radPath = targetArg
+    let modelName = ""
+    if (!fsExists(radPath)) {
+      const presets = discoverPresets()
+      const low = targetArg.toLowerCase()
+      const matched = presets.find(
+        (p) => p.radPath && (p.id.toLowerCase() === low || (p.fleetId && p.fleetId.toLowerCase() === low) || p.friendlyName.toLowerCase().includes(low)),
+      )
+      if (matched?.radPath) {
+        radPath = matched.radPath
+        modelName = matched.fleetId || matched.id
+      }
+    }
+    if (!fsExists(radPath)) {
+      console.error(`Could not find .rad file for '${targetArg}'`)
+      return { handled: true, exitCode: 1 }
+    }
+    if (!modelName) modelName = pathBasename(radPath).replace(/\.rad$/, "")
+    const hill = pathJoin(PATHS.radianceRoot, "scripts", "rad-hillclimb")
+    const pyArgs = [
+      hill,
+      "--model", radPath,
+      "--model-name", modelName,
+      "--apply",
+      "--unload-fleet",
+      "--run-rad-tune",
+      "--reload-fleet",
+    ]
+    if (skipNeedle) pyArgs.push("--skip-needle")
+    if (maxExp > 0) pyArgs.push("--max-experiments", String(maxExp))
+    const code = await runScriptCommand("python3", pyArgs)
+    return { handled: true, exitCode: code }
+  }
 
   if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     console.log(formatHelpText())
@@ -1587,6 +1749,10 @@ export async function dispatchCliSubcommand(
   }
   if (cmd === "url") {
     const code = await cmdUrl(cfg)
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "connect") {
+    const code = await runConnectCommand(args.slice(1))
     return { handled: true, exitCode: code }
   }
   if (cmd === "fit") {

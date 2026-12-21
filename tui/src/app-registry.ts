@@ -96,9 +96,9 @@ export function createAppRegistry(
       run: () => triggerSettingsRow("debug-probe") },
 
     /* chat */
-    { id: "chat-start", keys: ["s"], scope: "chat", label: "start qwen38",
+    { id: "chat-start", keys: ["s"], scope: "chat", label: "start serving",
       when: () => !ctx.telemetry.apiReady && ctx.chat.messages.length === 0,
-      run: () => startModelById("qwen38") },
+      run: () => startModelById(ctx.models.selectedId) },
     /* ctrl+r, not e: in the chat tab the input is nearly always focused, so a bare
      * letter is text — it can never fire. ctrl+letter falls through the input's
      * readline editing (ctrl+a/e/u/k/w/d are editing; r is free) into the registry */

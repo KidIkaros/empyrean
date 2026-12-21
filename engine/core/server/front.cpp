@@ -1566,7 +1566,11 @@ HttpResponse Front::models(const HttpRequest& q) {
                  * member's rewritten answer below does the same); a plain card keeps its id. */
                 json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "empyrean"},
                              {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
-                if (rt && rt->max_model_len > 0) card["max_model_len"] = rt->max_model_len;
+                if (rt && rt->max_model_len > 0) {
+                    card["max_model_len"] = rt->max_model_len;
+                    card["context_length"] = rt->max_model_len;
+                    card["context_window"] = rt->max_model_len;
+                }
                 const std::string caps = isv ? pool_caps_locked(r, rt)
                                              : (rt ? rt->card_caps() : std::string());
                 if (id.find(':') == std::string::npos && !caps.empty()) {
@@ -1674,6 +1678,10 @@ HttpResponse Front::models(const HttpRequest& q) {
                 /* The open engine's own card says what it serves; without one, the configured
                  * context stands in, so a client can size a session without loading the model. */
                 if (row.ctx > 0 && !card.contains("max_model_len")) card["max_model_len"] = row.ctx;
+                if (card.contains("max_model_len")) {
+                    if (!card.contains("context_length")) card["context_length"] = card["max_model_len"];
+                    if (!card.contains("context_window")) card["context_window"] = card["max_model_len"];
+                }
                 if (row.virt) {
                     card["virtual"] = true;
                     card["pool"] = virtual_members(row.name);

@@ -1,15 +1,12 @@
-// Settings and the debug surface. Everything here is either about how this browser talks to the
-// server (the key is the browser's, never the server's), or a read-only window into what the
-// page already knows (the raw fleet object) or did (the session action log). Nothing here edits
-// the server itself: fleet.yaml stays a text file edited with text surgery, validated by the
-// engine — no free-form config editing lives in the browser.
-import { useState } from "react"
+// Settings and diagnostics: memory sidecar status, server facts, session action log, and raw fleet JSON.
+// API-key lockouts are retired — no browser key panel lives here.
+import { useCallback, useEffect, useState } from "react"
+import { Check, Copy, Loader2 } from "lucide-react"
 import { Panel } from "@/components/bits"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { actionLog, useActionVersion } from "@/lib/actions"
-import { auth } from "@/lib/api"
+import { api } from "@/lib/api"
 import { fClock, fDur } from "@/lib/format"
 import { useFetched } from "@/lib/fetched"
 import { fleet as fleetScope, useScope } from "@/lib/store"
@@ -22,11 +19,11 @@ export function Settings() {
 
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6">
-      <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
+      <h1 className="text-xl font-semibold tracking-tight">Settings &amp; Diagnostics</h1>
+      <FleetQolPanel />
       <div className="grid gap-4 xl:grid-cols-2">
-        <AccessPanel />
         <MemoryPanel />
-        <Panel title="This server" description="What the page is connected to">
+        <Panel title="This server" description="Live engine runtime summary">
           <dl className="grid grid-cols-[9rem_1fr] gap-x-3 gap-y-2 text-sm">
             <dt className="text-muted-foreground">Version</dt>
             <dd className="font-mono text-xs leading-5">{live?.version ?? "–"}</dd>
@@ -34,8 +31,10 @@ export function Settings() {
             <dd>{live ? fDur(live.uptime_s) : "–"}</dd>
             <dt className="text-muted-foreground">Models configured</dt>
             <dd>{live?.models.filter((m) => m.adapter !== true).length ?? "–"}</dd>
+            <dt className="text-muted-foreground">Auth posture</dt>
+            <dd className="text-ok">Keyless on trusted networks (no lockouts)</dd>
             <dt className="text-muted-foreground">Page data</dt>
-            <dd className="text-muted-foreground">The overview reads /history, served from the sampler's memory — an open page costs the engine nothing.</dd>
+            <dd className="text-muted-foreground">Reads /history from memory — an open Studio tab costs the GPU nothing.</dd>
           </dl>
         </Panel>
       </div>
@@ -52,7 +51,7 @@ export function Settings() {
                   <TableHead>Model</TableHead>
                   <TableHead>Action</TableHead>
                   <TableHead>Outcome</TableHead>
-                  <TableHead className="pr-4">Server's words</TableHead>
+                  <TableHead className="pr-4">Server&apos;s words</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -76,6 +75,198 @@ export function Settings() {
   )
 }
 
+type FleetSettingsData = {
+  fleet_yaml?: string
+  default_ttl?: string
+  memory_configured?: boolean
+  virtuals?: Array<{ id: string; members: string[] }>
+  models?: Array<{ id: string; max_model_len: number }>
+}
+
+const TTL_PRESETS = [
+  { value: "0", label: "Never (0)" },
+  { value: "30m", label: "30m" },
+  { value: "1h", label: "1h" },
+  { value: "4h", label: "4h" },
+]
+
+const CTX_PRESETS = [
+  { value: 65536, label: "64K (65536)" },
+  { value: 131072, label: "128K (131072)" },
+]
+
+function FleetQolPanel() {
+  const [data, setData] = useState<FleetSettingsData | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [status, setStatus] = useState<{ ok: boolean; msg: string } | null>(null)
+  const [pickedModel, setPickedModel] = useState("")
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+
+  const refresh = useCallback(() => {
+    api<FleetSettingsData>("admin/settings")
+      .then((d) => { setData(d); setError(null) })
+      .catch((e: unknown) => { setError(e instanceof Error ? e.message : String(e)) })
+  }, [])
+
+  useEffect(() => {
+    refresh()
+    const timer = window.setInterval(() => { if (!document.hidden) refresh() }, 30000)
+    return () => window.clearInterval(timer)
+  }, [refresh])
+
+  const models = data?.models ?? []
+  const selectedId = pickedModel || models[0]?.id || ""
+  const selectedModel = models.find((m) => m.id === selectedId)
+  const activeTtl = data?.default_ttl ?? "0"
+
+  const applySetting = async (payload: Record<string, unknown>, label: string) => {
+    setSaving(true)
+    setStatus(null)
+    try {
+      await api<{ ok: boolean; default_ttl?: string }>("admin/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+      setStatus({ ok: true, msg: `Saved and hot-reloaded: ${label}` })
+      refresh()
+    } catch (e) {
+      setStatus({ ok: false, msg: e instanceof Error ? e.message : String(e) })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const copyAlias = (id: string) => {
+    void navigator.clipboard?.writeText(id).then(() => {
+      setCopiedId(id)
+      window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1400)
+    })
+  }
+
+  return (
+    <Panel
+      title="Fleet QoL controls"
+      description="Live fleet.yaml settings — validates and hot-reloads without restarting the server"
+    >
+      {error && <div className="mb-3 text-xs text-bad">Could not load settings: {error}</div>}
+      {!data && !error && <div className="text-sm text-muted-foreground">Loading fleet settings…</div>}
+      {data && (
+        <div className="flex flex-col gap-5 text-sm">
+          {/* Idle Auto-Unload TTL */}
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-medium">Idle auto-unload TTL</div>
+                <div className="text-xs text-muted-foreground">
+                  Set to Never (0) so loaded models stay warm until you unload or swap them.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {TTL_PRESETS.map((p) => (
+                  <Button
+                    key={p.value}
+                    size="sm"
+                    variant={activeTtl === p.value ? "default" : "outline"}
+                    disabled={saving}
+                    onClick={() => void applySetting({ default_ttl: p.value }, `default_ttl = ${p.value}`)}
+                  >
+                    {p.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Per-Model Context Quick-Adjust */}
+          {models.length > 0 && (
+            <div className="flex flex-col gap-2 border-t pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-medium">Per-model context window</div>
+                  <div className="text-xs text-muted-foreground">
+                    Adjust max-model-len and hot-reload (reconnect Hermes to clear cached values).
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={selectedId}
+                    onChange={(e) => setPickedModel(e.target.value)}
+                    aria-label="Select model for context adjustment"
+                    className="h-8 rounded-lg border border-input bg-transparent px-2.5 text-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
+                  >
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id} className="bg-popover text-popover-foreground">
+                        {m.id} ({m.max_model_len || "default"})
+                      </option>
+                    ))}
+                  </select>
+                  {CTX_PRESETS.map((p) => (
+                    <Button
+                      key={p.value}
+                      size="sm"
+                      variant={selectedModel?.max_model_len === p.value ? "default" : "outline"}
+                      disabled={saving || !selectedId}
+                      onClick={() =>
+                        void applySetting(
+                          { model: selectedId, max_model_len: p.value },
+                          `${selectedId} max-model-len = ${p.value}`,
+                        )
+                      }
+                    >
+                      {p.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Role Aliases */}
+          {data.virtuals && data.virtuals.length > 0 && (
+            <div className="flex flex-col gap-2 border-t pt-4">
+              <div>
+                <div className="font-medium">Role aliases (virtual pools)</div>
+                <div className="text-xs text-muted-foreground">
+                  Point Hermes or Skygyard at <span className="font-mono">active</span> to reuse whatever model is already warm in VRAM without triggering a cold swap.
+                </div>
+              </div>
+              <div className="flex flex-col divide-y rounded-lg border">
+                {data.virtuals.map((v) => (
+                  <div key={v.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <code className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-medium">{v.id}</code>
+                      <span className="truncate text-muted-foreground">{v.members.join(" → ")}</span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-xs"
+                      onClick={() => copyAlias(v.id)}
+                    >
+                      {copiedId === v.id ? <Check className="size-3 text-ok" /> : <Copy className="size-3" />}
+                      {copiedId === v.id ? "Copied" : "Copy"}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Status line */}
+          {(saving || status) && (
+            <div className={`flex items-center gap-2 text-xs ${status && !status.ok ? "text-bad" : status?.ok ? "text-ok" : "text-muted-foreground"}`}>
+              {saving && <Loader2 className="size-3.5 animate-spin" />}
+              {saving ? "Validating & reloading fleet.yaml…" : status?.msg}
+            </div>
+          )}
+        </div>
+      )}
+    </Panel>
+  )
+}
+
 type MemoryStatus = {
   configured?: boolean
   url?: string
@@ -92,10 +283,6 @@ type MemoryStatus = {
   compactor_errors?: string[]
 }
 
-/** Long-term memory: whether the server augments chat at all, and what the sidecar holds. The
- * figures are the sidecar's own /memory/status, fetched and cached server-side at /admin/memory —
- * the browser cannot reach the sidecar itself (another origin, and the wrong loopback over
- * tailnet), so the engine answers for it. */
 function MemoryPanel() {
   const { data, error } = useFetched<MemoryStatus>("/admin/memory", 15000)
   const configured = data?.configured === true
@@ -144,61 +331,13 @@ function MemoryPanel() {
           </dl>
         )}
         <p className="text-xs text-muted-foreground">
-          Retrieval and forgetting are deliberate operator acts: <span className="font-mono">scripts/rad-memory ask</span> and
-          <span className="font-mono"> forget</span> on the server, or radtui's Settings tab.
+          Query or forget archived entries via <span className="font-mono">scripts/rad-memory ask|forget</span>.
         </p>
       </div>
     </Panel>
   )
 }
 
-/** The browser's own key: set it, clear it, never display it. */
-function AccessPanel() {
-  const [, bump] = useState(0)
-  const [value, setValue] = useState("")
-  const [editing, setEditing] = useState(false)
-  const has = !!auth.key
-  return (
-    <Panel title="Access" description="This browser's API key — stored in this browser only, never shown after saving">
-      <div className="flex flex-col gap-3 text-sm">
-        <div className="flex items-center gap-2">
-          <span className={`inline-flex size-2 rounded-full ${has ? "bg-ok" : "bg-muted-foreground"}`} />
-          {has ? "A key is saved in this browser" : "No key saved in this browser"}
-        </div>
-        {editing ? (
-          <form
-            className="flex items-center gap-2"
-            onSubmit={(e) => {
-              e.preventDefault()
-              auth.set(value.trim())
-              setValue("")
-              setEditing(false)
-              bump((n) => n + 1)
-            }}
-          >
-            <Input type="password" autoFocus value={value} onChange={(e) => setValue(e.target.value)} placeholder="API key" autoComplete="off" className="h-8 max-w-72" />
-            <Button size="sm" type="submit" disabled={!value.trim()}>Save</Button>
-            <Button size="sm" variant="ghost" type="button" onClick={() => { setEditing(false); setValue("") }}>Cancel</Button>
-          </form>
-        ) : (
-          <div className="flex gap-2">
-            <Button size="sm" variant="outline" onClick={() => setEditing(true)}>{has ? "Replace key" : "Enter key"}</Button>
-            {has && (
-              <Button size="sm" variant="ghost" onClick={() => { auth.set(""); bump((n) => n + 1) }}>
-                Forget key
-              </Button>
-            )}
-          </div>
-        )}
-        <p className="text-xs text-muted-foreground">
-          Telemetry mode, conversion and memory controls live in radtui and fleet.yaml; this page covers only what the browser itself owns.
-        </p>
-      </div>
-    </Panel>
-  )
-}
-
-/** The raw fleet object, exactly as the sampler last reported it. */
 function RawFleetPanel() {
   const scope = useScope(fleetScope)
   const [open, setOpen] = useState(false)

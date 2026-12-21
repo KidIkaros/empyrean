@@ -148,8 +148,8 @@ export const PATHS = {
   systemctlBin: process.env.RADTUI_SYSTEMCTL || "systemctl",
   fleetUnit: process.env.RADTUI_FLEET_UNIT || "empyrean-fleet.service",
   radianceBin: join(RADIANCE_ROOT, "build", "bin", "empyrean"),
-  radConvertBin: join(RADIANCE_ROOT, "build", "bin", "rad-convert"),
-  radInfoBin: join(RADIANCE_ROOT, "build", "bin", "rad-info"),
+  radConvertBin: process.env.RADTUI_RAD_CONVERT_BIN || join(RADIANCE_ROOT, "build", "bin", "rad-convert"),
+  radInfoBin: process.env.RADTUI_RAD_INFO_BIN || join(RADIANCE_ROOT, "build", "bin", "rad-info"),
   radTuneBin: join(RADIANCE_ROOT, "build", "bin", "rad-tune"),
   radAutotuneBin: process.env.RADTUI_AUTOTUNE_BIN || join(RADIANCE_ROOT, "build", "bin", "rad-autotune"),
   radianceHome: process.env.RADIANCE_HOME || join(RADIANCE_ROOT, "build", "radiance_home"),
@@ -165,7 +165,7 @@ export const PATHS = {
   defaultHfDownloadDir: resolveDefaultHfDir(),
   omhProfileDir: join(homedir(), ".hermes", "profiles", "omh-tui"),
   hermesHomeDefault: join(homedir(), ".hermes"),
-  hfBin: "hf",
+  hfBin: process.env.RADTUI_HF_BIN || "hf",
   portlessBin: join(APP_ROOT, "node_modules", ".bin", "portless"),
   nativeBin: join(APP_ROOT, "dist", "empyrean-tui"),
   userConfigDir: join(homedir(), ".config", "empyrean-tui"),
@@ -173,7 +173,7 @@ export const PATHS = {
   envFile: join(homedir(), ".config", "empyrean-tui", "env"),
   radianceFleetEnvFile: process.env.RADTUI_FLEET_ENV_FILE || join(homedir(), ".config", "empyrean", "fleet.env"),
   empyreanFleetEnvFile: process.env.RADTUI_EMPYREAN_FLEET_ENV_FILE || join(homedir(), ".config", "empyrean", "fleet.env"),
-  systemdUserDir: join(homedir(), ".config", "systemd", "user"),
+  systemdUserDir: process.env.RADTUI_SYSTEMD_USER_DIR || join(homedir(), ".config", "systemd", "user"),
 } as const
 
 export function readEnvFileValue(path: string, key: string): string {

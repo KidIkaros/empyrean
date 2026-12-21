@@ -161,7 +161,7 @@ namespace {
 std::mutex              g_ring_mu;
 std::vector<LogRingEntry> g_ring;
 uint64_t                g_ring_seq = 0;
-constexpr size_t        kRingCap = 1024;
+constexpr size_t        kRingCap = 4096;
 }  /* namespace */
 
 void log_emit(Log l, const char* file, int line, const char* fmt, ...) {

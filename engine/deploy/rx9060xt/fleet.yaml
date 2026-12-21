@@ -4,7 +4,11 @@ server:
   host: 0.0.0.0
   port: 8098
   capabilities-cache: ${RADIANCE_STATE_DIR}/capabilities-cache.json
-  memory-url: http://127.0.0.1:18100
+  # memory-url disabled (2026-12-21): OMH/Hermes has its own project-aware memory; leaving the
+  # shared "default" namespace sidecar active silently augmented 86% of requests with unrelated
+  # projects (causing drift after compaction) and mutated the 42K system prompt prefix (busting
+  # KV prefix cache). empyrean-memory.service and its SQLite DB remain intact on disk.
+  # memory-url: http://127.0.0.1:18100
   # the keyless local operator is the adjudicated posture (2026-12-18, post-migration
   # reversal): single-user box — loopback PEERS need no key.
   # the browser drive-by defense holds independently of either.
@@ -13,12 +17,32 @@ server:
   # (192.168.1.200) we can make keys optional — I dont think anyone on my network would do
   # anything malicious, and that would be the easisest way to connect." Home-LAN peers count
   # as the local operator under the same three legs as loopback (no foreign Origin, a Host
-  # naming the box — the LAN IP literal passes). What this does NOT change: tailnet-direct
-  # clients stay keyed (100.64.0.0/10 is not listed), and the mesh ingress never reads this —
+  # naming the box — the LAN IP literal passes). The mesh ingress never reads this —
   # socket identity grants nothing there whatever it carries. Anyone who joins the home wifi
   # IS a full operator here; that is the operator's accepted risk for the easiest connection.
+  # tailnet admission (2026-12-20, operator directive — "the dashboard won't let me use it
+  # without an api key, disable that shit"): keys are retired, so the keyed tailnet-direct
+  # posture had become a lockout with no credential that could ever open it. 100.64.0.0/10
+  # (the tailscale CGNAT range) now counts as the local operator exactly like the home LAN —
+  # the tailnet is the operator's own devices; anyone on it is a full operator here.
   keyless-subnet:
     - 192.168.1.0/24
+    - 100.64.0.0/10
+    - 192.168.0.0/16
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+  # the tailscale-serve tunnel name (2026-12-20): tailscale serve proxies
+  # https://domain.tail486f2c.ts.net:8443 → 127.0.0.1:8098, so the socket leg IS loopback —
+  # but the browser's Host is the ts.net name, which failed the Host leg and degraded the
+  # dashboard into read-only with a keyed-era lie of a message. The TUI's Access tab
+  # advertises this URL as THE web dashboard, so every human following directions hit the
+  # wall. The name is tailnet-DNS-owned — no foreign page can put it in a browser's Host —
+  # so allow-hosting it does not weaken the rebinding defense. Same admitted-operator
+  # posture as the tailnet subnet above, one hop more precise.
+  allow-host:
+    - domain.tail486f2c.ts.net
+    - domain
+    - domain.local
   # ADR-0076: the mesh ingress — radcore's tunnel target. never keyless; scope comes only
   # from pin attestation or bearer keys. mesh peers authenticate by handshake identity.
   mesh-port: 8099
@@ -36,7 +60,7 @@ scheduler:
 
 defaults:
   preload: false
-  ttl: 20m
+  ttl: 0   # 0 = stay warm until explicitly unloaded or swapped by groups.gpu0-exclusive (no surprise idle unloads)
   park: unload
   sched-policy: throughput
   sched-max-wait-ms: 60000
@@ -45,7 +69,7 @@ defaults:
 models:
   qwen3.8-27b-iq3r-s-v4:
     model: /home/mo/.local/share/empyrean/fast/qwen3.8-27b-iq3r-s-v4.rad
-    max-model-len: 65536
+    max-model-len: 131072
     max-num-seqs: 2
     kv-cache-dtype: i4r
     vision-tower-placement: ram
@@ -62,6 +86,7 @@ models:
     metadata:
       display_name: Qwen 3.8 27B (DFlash2)
       role: primary
+      storage: nvme
       autotuned: true
       arch: qwen35
       autotune-kv-tokens: 131072
@@ -83,6 +108,7 @@ models:
     metadata:
       display_name: MiniCPM5 2B Uncensored (converted in-house, DSpark)
       role: tiny-fast-uncensored
+      storage: usb
 
   lfm3-1.7b-uncensored-iq8r:
     model: /home/mo/.local/share/empyrean/fast/lfm3-1.7b-uncensored-iq8r.rad
@@ -94,6 +120,7 @@ models:
     metadata:
       display_name: LFM3 1.7B Uncensored (converted in-house)
       role: tiny-fast-uncensored
+      storage: usb
 
   nanbeige-3b-iq8r:
     # Nanbeige4.3-3B — the measured-best delegation executor (3/3 probe coding vs the lfms' 2/3,
@@ -111,18 +138,20 @@ models:
     metadata:
       display_name: Nanbeige4.3 3B Looped (converted in-house)
       role: executor
+      storage: usb
       arch: nanbeige
 
   lfm3-coder-iq8r:
     model: /home/mo/.local/share/empyrean/fast/lfm3-coder-iq8r.rad
     priority: 3
-    kv-cache-dtype: i8  # anatomy identical to the uncensored conversion — same recipe
+    kv-cache-dtype: i8
     max-model-len: 65536
     max-num-seqs: 2
     spec-ngram: 3
     metadata:
       display_name: LFM3 1.7B Coder — Claude-distilled (converted in-house)
       role: tiny-fast-coder
+      storage: nvme
 
   gemma4-e4b-uncensored-w4a8:
     model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-uncensored-w4a8.rad
@@ -135,6 +164,7 @@ models:
     metadata:
       display_name: Gemma 4 E4B Uncensored (converted in-house)
       role: fast-uncensored
+      storage: usb
 
   gemma4-e4b-w4a8:
     model: /home/mo/.local/share/empyrean/fast/gemma4-e4b-w4a8.rad
@@ -145,65 +175,66 @@ models:
     metadata:
       display_name: Gemma 4 E4B (Fast + Vision)
       role: fast
+      storage: usb
 
-  # BLOCKED upstream #1389: trellis-encoded experts have no gfx12xx device kernels in 2.10.1
-  # (fails at startup with 'device bands resolved to no kernel'). sizing below is correct for
-  # this box's host-floor once the kernel lands; disciplined-i4r serves because its recipe used plain i4.
-  qwen4-35b-a3b-iq6r-df2:
-    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-df2.rad
-    priority: 5
-    max-model-len: 65536
-    max-num-seqs: 1
-    kv-cache-dtype: i8
-    placement: expert_tiered
-    weights-disk-tier: false
-    host-pool-mib: 14336
-    expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
-    expert-pin-top: 0.34
-    vision-tower-placement: ram
-    control-vector: off
-    checkpoint-slots: 8
-    checkpoint-dtype: bf16
-    metadata:
-      display_name: Qwen 4 35B MoE DFlash2 [won't start — upstream #1389]
-      role: moe
+  # Quarantined (upstream #1389: no gfx12xx trellis expert kernels in 2.10.1)
+  # (fails at startup with 'device bands resolved to no kernel'). sizing below is kept for
+  # reference once the kernel lands; disciplined-i4r serves because its recipe used plain i4.
+  # qwen4-35b-a3b-iq6r-df2:
+  #   model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-df2.rad
+  #   priority: 5
+  #   max-model-len: 65536
+  #   max-num-seqs: 1
+  #   kv-cache-dtype: i8
+  #   placement: expert_tiered
+  #   weights-disk-tier: false
+  #   host-pool-mib: 14336
+  #   expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
+  #   expert-pin-top: 0.34
+  #   vision-tower-placement: ram
+  #   control-vector: off
+  #   checkpoint-slots: 8
+  #   checkpoint-dtype: bf16
+  #   metadata:
+  #     display_name: Qwen 4 35B MoE DFlash2 [won't start — upstream #1389]
+  #     role: moe
 
-  qwen4-35b-a3b-iq6r:
-    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-mtp-ple8.rad
-    priority: 5
-    max-model-len: 65536
-    max-num-seqs: 1
-    kv-cache-dtype: i8
-    placement: expert_tiered
-    weights-disk-tier: false
-    host-pool-mib: 14336
-    vision-tower-placement: ram
-    control-vector: off
-    checkpoint-slots: 8
-    checkpoint-dtype: bf16
-    metadata:
-      display_name: Qwen 4 35B MoE MTP [won't start — upstream #1389]
-      role: moe
+  # qwen4-35b-a3b-iq6r:
+  #   model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-iq6r-mtp-ple8.rad
+  #   priority: 5
+  #   max-model-len: 65536
+  #   max-num-seqs: 1
+  #   kv-cache-dtype: i8
+  #   placement: expert_tiered
+  #   weights-disk-tier: false
+  #   host-pool-mib: 14336
+  #   vision-tower-placement: ram
+  #   control-vector: off
+  #   checkpoint-slots: 8
+  #   checkpoint-dtype: bf16
+  #   metadata:
+  #     display_name: Qwen 4 35B MoE MTP [won't start — upstream #1389]
+  #     role: moe
 
-  qwen4-35b-a3b-uncensored-iq4r-v4:
-    model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-uncensored-iq4r-v4.rad
-    priority: 5
-    max-model-len: 65536
-    max-num-seqs: 1
-    kv-cache-dtype: i8
-    placement: expert_tiered
-    weights-disk-tier: false
-    host-pool-mib: 10240
-    ngram-placement: disk
-    expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
-    expert-pin-top: 0.34
-    vision-tower-placement: ram
-    checkpoint-slots: 8
-    checkpoint-dtype: bf16
-    num-speculative-tokens: 2
-    metadata:
-      display_name: Qwen 4 35B Uncensored [won't start — upstream #1389]
-      role: moe-uncensored
+  # qwen4-35b-a3b-uncensored-iq4r-v4:
+  #   model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-uncensored-iq4r-v4.rad
+  #   priority: 5
+  #   max-model-len: 65536
+  #   max-num-seqs: 1
+  #   kv-cache-dtype: i8
+  #   placement: expert_tiered
+  #   weights-disk-tier: false
+  #   host-pool-mib: 10240
+  #   ngram-placement: disk
+  #   expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
+  #   expert-pin-top: 0.34
+  #   vision-tower-placement: ram
+  #   checkpoint-slots: 8
+  #   checkpoint-dtype: bf16
+  #   num-speculative-tokens: 2
+  #   metadata:
+  #     display_name: Qwen 4 35B Uncensored [won't start — upstream #1389]
+  #     role: moe-uncensored
 
   qwen4-35b-a3b-disciplined-i4r:
     model: /home/mo/.local/share/empyrean/fast/qwen4-35b-a3b-disciplined-i4r.rad
@@ -217,15 +248,16 @@ models:
     host-pool-mib: 9216
     ngram-placement: disk
     expert-profile: ${RADIANCE_DEPLOY_DIR}/qwen4-35b-expert-profile.json
-    expert-pin-top: 0.34
+    expert-pin-top: 0.38
     checkpoint-slots: auto   # 2026-12-20: fixed 4 caused store_full eviction of the session ladder (mem_test's agent-load invariant); auto sizes the policy floor against real host room
-    prefix-cache-mib: 512   # 2026-12-19 operator-approved: the harness system prefix is ~32k tokens (~440 MiB KV at i8) — one tier copy serves every new session; saves 100s cold prefill per session
+    prefix-cache-mib: 1536   # 2026-12-21: raised from 512 so OMH's 41.8K-token / 746 MiB prefix never evicts
     prefix-cache-save: ${RADIANCE_STATE_DIR}/disciplined-prefix.cache
     checkpoint-dtype: bf16
     override-chat-template: ${RADIANCE_DEPLOY_DIR}/../chat-templates/qwen4.jinja
     metadata:
       display_name: Qwen 4 35B Disciplined (MTP-drafted)
       role: moe
+      storage: usb
 
   inkling-2-mini-iq4r-v4:
     model: /home/mo/.local/share/empyrean/fast/inkling-2-mini-iq4r-v4.rad
@@ -304,6 +336,42 @@ models:
       autotune-kv-mib: 5914
       arch: nanbeige
 
+  spark-x2.6-4b-radiance-bf16-dspark:
+    model: /home/mo/.local/share/empyrean/fast/spark-x2.6-4b-radiance-bf16-dspark.rad
+    max-model-len: 65536
+    max-num-seqs: 1
+    kv-cache-dtype: i6r
+    reasoning-effort: medium
+    reasoning-effort-budgets:
+      low: {min-tokens: 0, max-tokens: 1024}
+      medium: {min-tokens: 0, max-tokens: 4096}
+      xhigh: {min-tokens: 0, max-tokens: 8192}
+    metadata:
+      autotuned: true
+      autotune-kv-tokens: 65536
+      autotune-kv-mib: 3595
+      arch: spark25
+
+  # Stable role aliases (virtual pools): harnesses pointed at `active` stay on the
+  # already-resident GPU model without triggering an accidental cold swap.
+  active:
+    pool: [qwen4-35b-a3b-disciplined-i4r, qwen3.8-27b-iq3r-s-v4, gemma4-e4b-uncensored-w4a8, lfm3-coder-iq8r]
+    metadata:
+      display_name: Active Resident (no-swap alias)
+      role: alias
+
+  flagship:
+    pool: [qwen4-35b-a3b-disciplined-i4r, qwen3.8-27b-iq3r-s-v4]
+    metadata:
+      display_name: Flagship Reasoning & Coding
+      role: alias
+
+  fast:
+    pool: [gemma4-e4b-uncensored-w4a8, lfm3-coder-iq8r, minicpm5-2b-uncensored-iq8r]
+    metadata:
+      display_name: Fast Daily / Auxiliary
+      role: alias
+
 groups:
   gpu0-exclusive:
-    exclusive: [qwen3.8-27b-iq3r-s-v4, gemma4-e4b-w4a8, qwen4-35b-a3b-iq6r-df2, qwen4-35b-a3b-iq6r, inkling-2-mini-iq4r-v4, ling-3.0-tiny-iq8r, inkling-2-mini-abliterated-iq4r-v4, nanbeige-3b-iq8r-df2]
+    exclusive: [qwen3.8-27b-iq3r-s-v4, qwen4-35b-a3b-disciplined-i4r, gemma4-e4b-uncensored-w4a8, gemma4-e4b-w4a8, minicpm5-2b-uncensored-iq8r, lfm3-1.7b-uncensored-iq8r, lfm3-coder-iq8r, nanbeige-3b-iq8r, inkling-2-mini-iq4r-v4, ling-3.0-tiny-iq8r, inkling-2-mini-abliterated-iq4r-v4, nanbeige-3b-iq8r-df2, spark-x2.6-4b-radiance-bf16-dspark]

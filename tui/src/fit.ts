@@ -625,7 +625,7 @@ export const OFFICIAL_RADIANCE_HF_CATALOG: readonly CuratedRadianceModelSpec[] =
     repoId: "StillDeadcode/muse-glimmer-30b-iq8r-dflash",
     maxCtx: 65536,
     kvRecommended: "i8",
-    notes: "Full 8-bit Muse Glimmer multimodal MoE + DFlash2.",
+    notes: "Full 8-bit Muse Glimmer 30B dense multimodal + DFlash2 (exceeds 16 GiB VRAM — spills over PCIe unless IQ3R + vision in RAM).",
   },
   {
     id: "hf:gostar77/hy-memory-30b-a3b-radiance",

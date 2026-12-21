@@ -20,17 +20,27 @@ dashboard is THE control plane; every other surface is shaped around it.
   it cannot drift from engine truth. It owns the full control vocabulary
   (choose/park/unload/pin/load) and the keyring surface.
 - **The TUI is the workshop, not a control plane.** Download/convert/fit/autotune/
-  mesh/onboarding — asset-pipeline and machine-setup work — plus READ-ONLY fleet
-  observability. Model control was stripped (2eec1344): no load/unload/hot-swap/
-  choose gestures survive. Two deliberate exceptions: process supervision (fleet
+  mesh/onboarding — asset-pipeline and machine-setup work — plus fleet observability.
+  Model control was stripped (2eec1344), then choose alone was restored by operator
+  reversal the same day (see the superseded bullet below — it is the adjudicated
+  truth): the TUI fires ONLY the one-shot choose verb, never load/unload/park/pin.
+  Two deliberate exceptions: process supervision (fleet
   start/stop is machine-ops, not model control — [x] and cold-fleet Enter stay),
   and the keyring surface — the root-of-trust recovery path for when browser
   storage is lost or a rotation strands the operator (95.1% mutation kill;
   deleting it buys zero clarity and destroys the best-tested surface).
-- **The TUI teaches rather than controls.** Enter on a fleet-native row copies the
-  exact `empyrean fleet choose <id>` command and explains — the terminal-native
-  deep link. CLI verbs are one-shot stateless gestures over the same API, not a
-  plane. Hermes is the choose-follower: interactive main-turn requests fire the
+- **The TUI teaches rather than controls — SUPERSEDED 2026-12-20 (operator reversal,
+  same day).** The operator dogfooded the copy-command design and ruled it a runaround:
+  "how about some actual interface buttons instead of cheap ass keyboard keys?" The
+  copy-teach gesture is dead. Enter/click Choose on a cold fleet-native row now fires
+  the exact one-shot stateless choose verb the dashboard button and the CLI fire —
+  which the law always blessed as NOT-a-plane — so there is still one authority and
+  zero divergence, but the gesture does the thing instead of teaching an errand.
+  Fleet-down activation chains the choose automatically once systemd brings the unit
+  up. The CLI command stays visible in the detail panel as passive teaching. The rest
+  of the law stands untouched: the dashboard is the strict-superset plane, the TUI
+  holds no fleet state, and unload/park/pin gestures still live in the dashboard
+  alone. Hermes is the choose-follower: interactive main-turn requests fire the
   atomic choose; background and auxiliary traffic never does.
 - **The naming law:** `Display Name · canonical-id` — display name primary, the
   canonical id always beside it, the same arrangement on every surface, nothing

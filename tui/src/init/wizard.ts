@@ -43,7 +43,7 @@ const bold = (s: string) => `${B}${s}${R}`
 function banner(): void {
   console.log()
   console.log(ember(bold("  EMPYREAN")) + stone(" — local inference, post-quantum mesh, AMD hardware justice"))
-  console.log(stone("  onboarding wizard — resumable at any point with ") + ember("empyrean-tui init --resume"))
+  console.log(stone("  onboarding wizard — resumable at any point with ") + ember("empyrean init --resume"))
   console.log()
 }
 
@@ -209,7 +209,7 @@ async function chapterModels(ctx: WizardRun): Promise<ChapterResult & { chosen?:
     for (const line of emptyFlame) console.log(stone("  " + line))
     console.log()
     console.log(stone("  no models on the scanned drives. the hub has pre-built .rad containers;"))
-    console.log(stone("  use ") + ember("empyrean-tui hub") + stone(" once the fleet is up, or place files and re-run init --resume."))
+    console.log(stone("  use ") + ember("empyrean hub") + stone(" once the fleet is up, or place files and re-run init --resume."))
     return { ok: false, skipped: true, note: "nothing to adopt yet" }
   }
   const ready = found.filter((m) => m.form === "rad")
@@ -241,7 +241,7 @@ async function chapterModels(ctx: WizardRun): Promise<ChapterResult & { chosen?:
   if (yes) {
     if (convertible.length) {
       console.log(stone(`  ${convertible.length} convertible artefact(s) noted — conversion is an intentional act:`))
-      console.log(stone("  re-run ") + ember("empyrean-tui init") + stone(" interactively when you choose which."))
+      console.log(stone("  re-run ") + ember("empyrean init") + stone(" interactively when you choose which."))
     }
     return { ok: true, chosen: [] }
   }
@@ -479,7 +479,7 @@ async function chapterMesh(ctx: WizardRun): Promise<ChapterResult> {
   }
   if (yes) {
     console.log(stone("  pairing is inherently interactive — skipped in --yes mode."))
-    console.log(stone("  run ") + ember("empyrean-tui mesh") + stone(" later to pair a second machine."))
+    console.log(stone("  run ") + ember("empyrean mesh") + stone(" later to pair a second machine."))
     return { ok: true, skipped: true }
   }
   console.log(stone("  a mesh lets your other machines use this fleet through a post-quantum tunnel."))
@@ -488,14 +488,14 @@ async function chapterMesh(ctx: WizardRun): Promise<ChapterResult> {
   const role = await select({
     message: "what is this machine?",
     items: [
-      { value: "standalone", label: "standalone — no mesh for now (empyrean-tui mesh reopens this later)" },
+      { value: "standalone", label: "standalone — no mesh for now (empyrean mesh reopens this later)" },
       { value: "host", label: "host — this machine serves the fleet; others connect to it" },
       { value: "join", label: "join — this machine borrows a fleet hosted elsewhere" },
     ],
   })
   if (role === "host") return meshHostFlow(meshBin, st)
   if (role === "join") return meshJoinFlow(meshBin)
-  console.log(stone("  standalone it is — ") + ember("empyrean-tui mesh") + stone(" reopens this when a second machine arrives."))
+  console.log(stone("  standalone it is — ") + ember("empyrean mesh") + stone(" reopens this when a second machine arrives."))
   return { ok: true, skipped: true }
 }
 
@@ -588,7 +588,7 @@ async function meshJoinFlow(meshBin: string): Promise<ChapterResult> {
   return { ok: true }
 }
 
-/* standalone pairing entry — `empyrean-tui mesh`. pairing is not init-state business:
+/* standalone pairing entry — `empyrean mesh`. pairing is not init-state business:
  * a machine paired today and unpaired tomorrow should not confuse --resume bookkeeping,
  * so the standalone path skips state entirely and just runs the flow. */
 export async function runMeshStandalone(repoRoot: string): Promise<number> {
@@ -636,7 +636,7 @@ async function chapterCeremony(ctx: WizardRun): Promise<ChapterResult> {
   if (!fleetUp) {
     spin.stop("fleet not answering yet")
     console.log()
-    console.log(stone("  start it when ready — ") + ember("empyrean-tui start") + stone(" — then the moment this was all for:"))
+    console.log(stone("  start it when ready — ") + ember("empyrean start") + stone(" — then the moment this was all for:"))
     console.log(stone("  ask it anything. those are your GPU's words, in your house, under your keys."))
     console.log()
     console.log(stone("  empyrean is built for the hardware they ignored."))
@@ -739,7 +739,7 @@ async function leaderboardMoment(ctx: WizardRun, fleetModel: string): Promise<vo
     kvDtype: (serving?.kv ?? "i4r") as never,
     decode: measured.samples,
     handle,
-    harnessLabel: "empyrean-tui wizard ceremony — fixed-prompt greedy series",
+    harnessLabel: "empyrean wizard ceremony — fixed-prompt greedy series",
     correctnessDetail: `degeneration screen clean over ${measured.screenedRuns} visible completion(s) — word/char dominance test, fixed-prompt greedy`,
   })
   if (privacyProblems.length) {
@@ -868,7 +868,7 @@ export async function runWizard(opts: { resume?: boolean; yes?: boolean; repoRoo
     if (!result.skipped) {
       console.log()
       console.log(crimson(`  chapter ${id} could not complete${result.note ? ` — ${result.note}` : ""}.`))
-      console.log(stone("  fix the cause and re-run: empyrean-tui init --resume"))
+      console.log(stone("  fix the cause and re-run: empyrean init --resume"))
       return false
     }
     markComplete(state, id)

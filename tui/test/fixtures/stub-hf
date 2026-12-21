@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# stub-hf — test-double for the Hugging Face CLI. NEVER touches the network: logs every
+# invocation to $RADTUI_STUB_LOG and answers the verbs the download pipeline uses with
+# canned/env-controlled truth. Same fleet-killer isolation discipline as stub-systemctl.
+LOG="${RADTUI_STUB_LOG:-/tmp/radtui-test-isolation/hf.log}"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+echo "$*" >> "$LOG"
+
+case "$1" in
+  auth)
+    # hf auth whoami
+    echo "user=stubtester"
+    exit 0
+    ;;
+  models)
+    sub="${2:-}"
+    if [ "$sub" = "ls" ]; then
+      # canned search plane: env override or default two-row set
+      if [ -n "$RADTUI_STUB_HF_LS_JSON" ]; then
+        echo "$RADTUI_STUB_HF_LS_JSON"
+      else
+        cat <<'JSON'
+[{"id":"empyrean/inkling-2-mini-iq4r-v4","likes":42,"downloads":1337,"library_name":"empyrean","tags":["empyrean"]},{"id":"unsloth/qwen3-8b-gguf","likes":10,"downloads":500,"tags":["gguf"]}]
+JSON
+      fi
+      exit 0
+    fi
+    if [ "$sub" = "info" ]; then
+      # hf models info <repo> --expand siblings,config,usedStorage,gated --json
+      if [ -n "$RADTUI_STUB_HF_INFO_JSON" ]; then
+        echo "$RADTUI_STUB_HF_INFO_JSON"
+      else
+        cat <<'JSON'
+{"id":"empyrean/inkling-2-mini-iq4r-v4","siblings":[{"rfilename":"inkling-2-mini-iq4r-v4.rad"},{"rfilename":"README.md"}],"config":{"model_type":"inkling"},"used_storage":2400000000,"gated":false}
+JSON
+      fi
+      exit 0
+    fi
+    exit 0
+    ;;
+  download)
+    # hf download <repo> [file] [--local-dir D] [--dry-run] — simulate the payload:
+    # create the local dir and drop the named file so pipeline logic sees the truth.
+    if [ "$RADTUI_STUB_HF_DOWNLOAD_FAIL" = "1" ]; then
+      echo "simulated network failure" >&2
+      exit 1
+    fi
+    repo="$2"; shift 2
+    file=""
+    localdir=""
+    dryrun=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --local-dir) localdir="$2"; shift 2 ;;
+        --dry-run) dryrun=1; shift ;;
+        --exclude) shift 2 ;;
+        *) file="$1"; shift ;;
+      esac
+    done
+    [ -n "$localdir" ] && mkdir -p "$localdir"
+    if [ "$dryrun" = "1" ]; then
+      echo "dry-run: would download $repo"
+      exit 0
+    fi
+    # payload must pass the verifier's real size gate (64 MiB) — sparse files cost
+    # nothing on disk but read as their apparent size, exactly like a real download's shape
+    if [ -n "$file" ] && [ -n "$localdir" ]; then
+      truncate -s 100M "$localdir/$file"
+    elif [ -n "$localdir" ]; then
+      truncate -s 100M "$localdir/model.safetensors"
+    fi
+    echo "download complete"
+    exit 0
+    ;;
+esac
+exit 0

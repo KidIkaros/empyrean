@@ -1,0 +1,21 @@
+[Unit]
+Description=Empyrean Studio & Inference Fleet
+After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=forking
+PIDFile=%t/empyrean-fleet.pid
+Environment=EMPYREAN_FLEET_YAML=%h/.config/empyrean/fleet.yaml
+Environment=EMPYREAN_MODELS_DIR=%h/models/radiance-rad
+Environment=EMPYREAN_STATE_DIR=%h/.cache/empyrean
+ExecStart=ENGINE_SCRIPTS_DIR_PLACEHOLDER/empyrean-serve.sh start --host 0.0.0.0 --port 8098
+ExecStop=ENGINE_SCRIPTS_DIR_PLACEHOLDER/empyrean-serve.sh stop
+TimeoutStartSec=240
+TimeoutStopSec=150
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target

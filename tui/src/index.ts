@@ -176,7 +176,7 @@ function auditAgentAction(entry: Record<string, unknown>): void {
 async function runCli(): Promise<void> {
   const userConfigForAgent = loadUserConfig()
   const agent = agentServer({
-    name: "empyrean-tui",
+    name: "empyrean",
     allow: (action) => {
       const mode = userConfigForAgent.agentAccess ?? "full"
       const permitted = mode === "full"
@@ -196,7 +196,12 @@ async function runCli(): Promise<void> {
 
   const args = process.argv.slice(2)
   const userConfig = loadUserConfig()
-  if (args.length > 0) {
+  if (args.length === 0) {
+    const res = await dispatchCliSubcommand(["studio"], userConfig)
+    if (res.exitCode !== 0) process.exitCode = res.exitCode
+    return
+  }
+  if (args[0] !== "--legacy-tui") {
     const res = await dispatchCliSubcommand(args, userConfig)
     if (res.handled) {
       if (res.exitCode !== 0) process.exitCode = res.exitCode

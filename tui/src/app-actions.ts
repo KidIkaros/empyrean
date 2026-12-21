@@ -9,7 +9,7 @@ import type { Frame } from "tui"
 import type { BindMode } from "./config.ts"
 import { PATHS, saveUserConfig } from "./config.ts"
 import { findRadcoreBin, runRadcorePreflight } from "./radcore.ts"
-import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, mergeEndpointRows, discoverPresets, getDisplayHost, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel,
+import { canUseNativeFleetForPreset, containerSupportCached, discoverConvertSources, mergeEndpointRows, discoverPresets, getDisplayHost, pollTelemetry, resolveBindHost, runRadAutotune, runRadConvertPlanCheck, diagnoseServerStartFailure, startRadianceServer, stopRadianceServer, testRadianceApi, verifyFleetHasModel, manageFleetModel,
   mergeTelemetrySnapshot,
 } from "./system.ts"
 import { startSupervisedFleet } from "./fleet-control.ts"
@@ -166,24 +166,32 @@ export function createAppActions(
     )
   }
 
-  /* The one-plane law: model control (choose/unload/park/pin) lives in the web dashboard,
-   * mirrored by the stateless CLI one-shots. The TUI is the workshop — it observes fleet
-   * state and teaches the law, but never moves a model itself. Activation of a cold fleet
-   * model therefore copies the exact one-shot verb to the clipboard: the terminal-native
-   * deep-link. In headless harnesses there is no frame and the guidance still lands. */
-  const teachFleetControl = (fleetId: string, friendly: string) => {
-    const cmd = `empyrean fleet choose ${fleetId}`
-    deps.getFrame()?.copy(cmd)
-    notify(
-      deps.getFrame()
-        ? `Copied: ${cmd} — paste in a shell, or choose ${friendly} in the Web Dashboard`
-        : `${cmd} — or choose ${friendly} in the Web Dashboard`,
-    )
+  /* Fleet-model choose — the one-plane law as re-adjudicated 2026-12-20: the operator found
+   * the copy-command teaching design a runaround ("how about some actual interface buttons
+   * instead of cheap ass keyboard keys?"). Activation fires the exact one-shot stateless
+   * choose the dashboard button and the CLI verb fire — one fleet API, one authority, no
+   * state held here, nothing to diverge. The CLI verb stays visible in the detail panel as
+   * passive teaching; the gesture itself does the thing. Failure messages surface the
+   * engine's own remedy text, never a bare status. */
+  const chooseFleetModel = (fleetId: string, friendly: string) => {
+    ctx.models.busyMessage = `Choosing ${friendly} — pinning it, the rest retire gracefully...`
+    notify(`Choosing ${friendly}...`)
+    hooks?.redraw?.()
+    void manageFleetModel(ctx.userConfig, ctx.telemetry, fleetId, "choose").then((res) => {
+      ctx.models.busyMessage = ""
+      void triggerTelemetryRefresh()
+      notify(
+        res.ok
+          ? `${friendly} chosen — warming now, the first inference joins the load`
+          : `choose failed: ${res.message}`,
+      )
+      hooks?.redraw?.()
+    })
   }
 
   /* The scratch dev-server launch path — workshop-only, for trying an artifact the fleet
-   * has never adopted. Fleet-native presets never reach it: their activation teaches the
-   * one-plane law instead of launching anything. */
+   * has never adopted. Fleet-native presets never reach it: their activation fires the
+   * fleet's own choose verb instead of launching anything. */
   const launchTargetModel = (targetId: string, friendly: string) => {
     const preset = effectivePresets().find((p) => p.id === targetId)
     const rawTarget =
@@ -273,8 +281,9 @@ export function createAppActions(
           notify(`${friendly} is still loading into VRAM...`)
           return
         }
-        /* cold/standby/parked: the one-plane law — activation teaches, never chooses. */
-        teachFleetControl(fm.id, friendly)
+        /* cold/standby/parked: activation chooses — the same one-shot verb the dashboard
+         * button and CLI fire. */
+        chooseFleetModel(fm.id, friendly)
         return
       }
       if (preset?.radPath) {
@@ -304,10 +313,8 @@ export function createAppActions(
      * Process supervision is host territory — the systemd unit is the fleet's one authority. */
     if (canNativeAutoSwitch) {
       if (!ctx.telemetry.serverRunning) {
-        const chooseCmd = `empyrean fleet choose ${preset?.fleetId}`
-        deps.getFrame()?.copy(chooseCmd)
         ctx.models.busyMessage = `Starting the fleet (systemd, cold)...`
-        notify(`Starting the fleet — it comes up cold: nothing loads until you choose`)
+        notify(`Starting the fleet — ${friendly} is chosen the moment it answers`)
         startSupervisedFleet(
           (line) => {
             ctx.models.busyMessage = line
@@ -322,11 +329,36 @@ export function createAppActions(
                 ctx.models.returnToNetworkAfterStart = false
                 ctx.screen = "network"
               }
-              notify(
-                deps.getFrame()
-                  ? `Fleet is up — nothing loaded yet. Copied: ${chooseCmd} · or choose ${friendly} in the Web Dashboard`
-                  : `Fleet is up — nothing loaded yet. Choose ${friendly} in the dashboard or: ${chooseCmd}`,
-              )
+              /* the activation already said what it wanted — chain the choose as soon as
+               * the fleet answers rather than handing the operator a second errand. systemd
+               * returns at unit-start, not engine-ready, so the first attempts may refuse. */
+              const fleetId = preset?.fleetId
+              if (!fleetId) {
+                notify("Fleet is up — nothing loaded yet")
+              } else {
+                let attempts = 0
+                const tryChoose = () => {
+                  void manageFleetModel(ctx.userConfig, ctx.telemetry, fleetId, "choose").then((res) => {
+                    if (res.ok) {
+                      notify(`${friendly} chosen — warming now, the first inference joins the load`)
+                      void triggerTelemetryRefresh()
+                      return
+                    }
+                    if (res.status === 0 && ++attempts < 20) {
+                      ctx.models.busyMessage = `Fleet is booting — choosing ${friendly} when it answers (${attempts})...`
+                      hooks?.redraw?.()
+                      setTimeout(tryChoose, 1500)
+                      return
+                    }
+                    ctx.models.busyMessage = ""
+                    notify(`fleet is up but choose failed: ${res.message}`)
+                    void triggerTelemetryRefresh()
+                  })
+                }
+                ctx.models.busyMessage = `Fleet is booting — choosing ${friendly} when it answers...`
+                hooks?.redraw?.()
+                setTimeout(tryChoose, 1000)
+              }
             } else {
               notify(`Could not start the fleet — journalctl --user -u empyrean-fleet.service has the why`)
             }
