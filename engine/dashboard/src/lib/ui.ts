@@ -30,10 +30,11 @@ export function setRange(s: number) { write("radiance.range", String(s)); range.
 export const useRange = () => useSyncExternalStore(range.subscribe, range.get)
 
 export type Tab = "performance" | "requests" | "sessions" | "details"
-export interface Route { model: string | null; tab: Tab; chat: boolean; chatModel: string | null; hub: boolean; settings: boolean; logs: boolean; access: boolean }
+export interface Route { model: string | null; tab: Tab; chat: boolean; chatModel: string | null; hub: boolean; settings: boolean; logs: boolean; access: boolean; setup: boolean }
 const TABS: Tab[] = ["performance", "requests", "sessions", "details"]
-const emptyRoute: Route = { model: null, tab: "performance", chat: false, chatModel: null, hub: false, settings: false, logs: false, access: false }
+const emptyRoute: Route = { model: null, tab: "performance", chat: false, chatModel: null, hub: false, settings: false, logs: false, access: false, setup: false }
 function parse(): Route {
+  if (location.hash.startsWith("#/setup")) return { ...emptyRoute, setup: true }
   if (location.hash.startsWith("#/settings")) return { ...emptyRoute, settings: true }
   if (location.hash.startsWith("#/logs")) return { ...emptyRoute, logs: true }
   if (location.hash.startsWith("#/access")) return { ...emptyRoute, access: true }
@@ -55,3 +56,4 @@ export const hubHref = "#/hub"
 export const settingsHref = "#/settings"
 export const logsHref = "#/logs"
 export const accessHref = "#/access"
+export const setupHref = "#/setup"

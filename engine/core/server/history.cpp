@@ -351,21 +351,37 @@ void History::Series::write(json& out, double since) const {
 
 /* ------------------------------------------------------------------ samples */
 
-void History::track_requests(Model& m, const json& stats, double t) {
+void History::track_requests(const std::string& model_id, Model& m, const json& stats, double t) {
     auto finish = [&](const json& r) {
-        const double fresh = num0(r, "prompt") - num0(r, "cached");
+        const double prompt = num0(r, "prompt"), cached = num0(r, "cached");
+        const double fresh = prompt - cached;
         const double pf = num(r, "prefill_s"), ttft = num(r, "ttft_s"), tps = num(r, "tps");
         json h;
         h["id"] = text(r, "id");
         if (!text(r, "lora").empty()) h["lora"] = text(r, "lora");
         if (!text(r, "session_id").empty()) h["session_id"] = text(r, "session_id");
-        h["prompt"] = num0(r, "prompt");
+        h["prompt"] = prompt;
         h["out"] = num0(r, "output");
         h["ctx"] = num0(r, "ctx");
         if (std::isfinite(ttft)) h["ttft"] = ttft; else h["ttft"] = nullptr;
         if (pf > 0 && fresh > 0) h["pf"] = round4(fresh / pf); else h["pf"] = nullptr;
         if (tps > 0) h["tps"] = round4(tps); else h["tps"] = nullptr;
         h["at"] = (int64_t)std::llround(t * 1000.0);
+        if (model_id.find(':') == std::string::npos) {
+            json tq = {
+                { "model", model_id },
+                { "prompt", prompt },
+                { "cached", cached },
+                { "out", num0(r, "output") },
+                { "ctx", num0(r, "ctx") },
+                { "at", h["at"] },
+            };
+            if (std::isfinite(ttft)) tq["ttft"] = ttft;
+            if (pf > 0 && fresh > 0) tq["pf"] = round4(fresh / pf);
+            if (tps > 0) tq["tps"] = round4(tps);
+            telemetry_queue_.push_back(std::move(tq));
+            if (telemetry_queue_.size() > 2000) telemetry_queue_.pop_front();
+        }
         m.finished.push_back(std::move(h));
         if (m.finished.size() > (size_t)kRequests) m.finished.pop_front();
     };
@@ -415,9 +431,21 @@ void History::model_sample(const std::string& id, const json& stats, double t, s
                 if (const double v = num(c, k); std::isfinite(v)) row.emplace_back(col + card, v);
         }
     m.series.push(t, row);
-    track_requests(m, stats, t);
+    track_requests(id, m, stats, t);
     m.prev = stats;
     m.prev_t = t;
+}
+
+std::vector<json> History::take_finished_requests() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<json> out;
+    if (telemetry_queue_.empty()) return out;
+    out.reserve(telemetry_queue_.size());
+    while (!telemetry_queue_.empty()) {
+        out.push_back(std::move(telemetry_queue_.front()));
+        telemetry_queue_.pop_front();
+    }
+    return out;
 }
 
 void History::fleet_sample(const json& fleet, double t, std::string body) {

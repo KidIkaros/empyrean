@@ -33,11 +33,31 @@ git clone https://github.com/KidIkaros/empyrean.git
 cd empyrean
 ./install.sh          # detects your gfx target, builds engine, installs CLI & systemd service
 empyrean              # opens Empyrean Studio in your browser/app window
+empyrean setup        # hardware tier, recommendations, and local harness wiring
 empyrean doctor       # verifies GPU, IOMMU, swap, ports, and harness cache hygiene
 ```
 
 Use `./install.sh --dry-run` to preview every step first, or `--skip-build` / `--no-service`
 if you already built the engine or prefer running `engine/scripts/empyrean-serve.sh` manually.
+
+> **New here?** Read the full **[Operator & Setup Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** for Empyrean Studio walkthroughs, remote workstation pairing (LAN mDNS & Tailscale HTTPS), power-user sliders, Alpha Telemetry, CLI reference, and troubleshooting.
+
+## empyrean studio
+
+One unified, keyless web UI embedded directly inside the engine binary (served at `http://127.0.0.1:8098/`):
+
+| Fleet Overview | Onboarding & Setup (`#/setup`) |
+| :---: | :---: |
+| ![Empyrean Studio Fleet Overview](docs/assets/screenshots/studio-fleet.png) | ![Empyrean Studio Onboarding & Setup](docs/assets/screenshots/studio-setup.png) |
+| **Power-User Sliders & Alpha Telemetry (`#/settings`)** | **Chat Playground (`#/chat`)** |
+| ![Empyrean Studio Power-User Sliders & Alpha Telemetry](docs/assets/screenshots/studio-settings.png) | ![Empyrean Studio Chat Playground](docs/assets/screenshots/studio-chat.png) |
+
+### what's new
+- **Onboarding & Setup (`#/setup` & `empyrean setup`)** — live GPU/CPU/RAM/disk monitor, hardware tiering, model & setting recommendations, 1-click harness auto-wiring (`Hermes`, `OMH`, `OpenCode`, `Aider`) with backups, remote workstation 1-liners, and a live GPU smoke test.
+- **Power-User Tuning Sliders (`#/settings`)** — live Idle TTL, context window (`8K–256K`), GPU/host memory pools, prefix cache, concurrency, KV dtype (`bf16`/`i8`/`i6r`/`i4r`), speculative draft tokens, MoE expert pinning, sampling defaults, and reasoning effort. Validates via `--check`, hot-reloads atomically, and mirrors back to source `fleet.yaml`.
+- **Local Alpha-Tester Telemetry (`#/settings` & `empyrean telemetry`)** — zero prompts, keys, or client IPs; tracks per-model P50/P95 decode `tok/s`, TTFT, peak context, draft acceptance, load times/failures, setting changes, and feedback notes with JSONL & weekly JSON export.
+- **Upward Context Expansion (`empyrean tune --all`)** — live-verified **`qwen4-35b-a3b-disciplined-i4r` at 192K context (`196,608`, 100% KV backed, `91.7 tok/s` code)** on a single 16 GiB RX 9060 XT, plus upgraded context headroom across 5 other fleet models.
+- **Dense `layer_offload` + DFlash2 fixes & Hermes v1.0.8 `/connect.sh`** — keeps interleaved DFlash2 drafter layers 100% VRAM-resident during dense offload, detects HTTPS schemes automatically (`.ts.net:8443` / `X-Forwarded-Proto`), and uses blank-line-safe YAML surgery to wire `custom:empyrean` without plugins.
 
 ## understanding your fleet
 

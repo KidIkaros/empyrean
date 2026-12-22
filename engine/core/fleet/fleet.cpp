@@ -3,6 +3,8 @@
 #include "fleet/broker.h"
 #include "fleet/caps_cache.h"
 #include "fleet/policy.h"
+#include "fleet/setup.h"
+#include "fleet/telemetry.h"
 #include "engine.h"
 #include "engine_hostmem.h"
 #include "gpu_family.h"
@@ -987,6 +989,8 @@ private:
     void   publish_view();
     /* The dashboard's hour of history (server/history.h), sampled by history_loop(). */
     server::History   history_;
+    /* Local-only alpha-tester telemetry collector (zero prompts/keys/IPs). */
+    AlphaTelemetry    telemetry_;
     const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
     /* The credential store the gate authenticates against and the admin key routes manage.
      * Constructed ahead of front_ so transport_options can hand the same instance to the
@@ -1045,6 +1049,7 @@ Fleet::Fleet(FleetConfig fc)
       keyring_(server::keyring_open(fc_.models.front().cfg.api_key, fc_.keyring_path)),
       front_(transport_options(fc_, keyring_), fc_.keepalive_ms) {
     publish_view();
+    telemetry_.init();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
     sweep_buffers_keep(fc_.keep_sweep_buffers_enabled());
@@ -4424,6 +4429,13 @@ void Fleet::history_loop() {
     /* The adapter children sampled under each model's name, so that their series close with the
      * model and a child no longer served is dropped. */
     std::map<std::string, std::set<std::string>> kids;
+    bool session_logged = false;
+    std::map<std::string, std::string> prev_state;
+    std::map<std::string, double> last_accept;
+    std::map<std::string, double> last_tok_step;
+    std::map<std::string, double> last_exp_hit;
+    json last_fleet;
+    auto next_hb = clock::now() + std::chrono::seconds(std::max(15, telemetry_.sample_interval_s()));
     while (!g_stop.load() && !front_.stopping()) {
         const double t = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
         const bool watched = history_.watched(3.0);
@@ -4431,7 +4443,63 @@ void Fleet::history_loop() {
         const bool row = due || watched;
         if (row) {
             const json f = status(/*probe_idle_cards=*/watched);
+            last_fleet = f;
             history_.fleet_sample(f, t, f.dump());
+            if (!session_logged) {
+                session_logged = true;
+                json hw = { { "models_configured", 0 } };
+                if (f.contains("models") && f["models"].is_array()) {
+                    int cnt = 0;
+                    for (const json& m : f["models"])
+                        if (!(m.contains("adapter") && m["adapter"].is_boolean() && m["adapter"].get<bool>()))
+                            ++cnt;
+                    hw["models_configured"] = cnt;
+                }
+                if (f.contains("cards") && f["cards"].is_array() && !f["cards"].empty()) {
+                    const json& c0 = f["cards"][0];
+                    if (c0.contains("name")) hw["gpu_name"] = c0["name"];
+                    if (c0.contains("vram_bytes")) hw["vram_total_bytes"] = c0["vram_bytes"];
+                }
+                if (!card_arch_.empty()) hw["gpu_arch"] = card_arch_.begin()->second;
+                const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+                if (pages > 0 && page > 0) hw["host_ram_total_bytes"] = (int64_t)pages * (int64_t)page;
+                telemetry_.record_session_start(RAD_VERSION, hw);
+            }
+            if (f.contains("models") && f["models"].is_array()) {
+                for (const json& m : f["models"]) {
+                    if (!m.contains("id") || !m["id"].is_string() ||
+                        !m.contains("state") || !m["state"].is_string())
+                        continue;
+                    if (m.contains("adapter") && m["adapter"].is_boolean() && m["adapter"].get<bool>())
+                        continue;
+                    const std::string mid = m["id"].get<std::string>();
+                    if (front_.is_virtual(mid)) continue;
+                    const std::string st = m["state"].get<std::string>();
+                    auto it = prev_state.find(mid);
+                    if (it == prev_state.end()) {
+                        prev_state[mid] = st;
+                        if (st != "cold") {
+                            const double ls = m.contains("load_seconds") && m["load_seconds"].is_number()
+                                ? m["load_seconds"].get<double>() : 0.0;
+                            const int64_t vb = m.contains("vram_bytes_per_card") && m["vram_bytes_per_card"].is_number()
+                                ? m["vram_bytes_per_card"].get<int64_t>() : 0;
+                            const std::string err = m.contains("error") && m["error"].is_string()
+                                ? m["error"].get<std::string>() : "";
+                            telemetry_.record_lifecycle(mid, "cold", st, ls, vb, err);
+                        }
+                    } else if (it->second != st) {
+                        const std::string old_s = it->second;
+                        it->second = st;
+                        const double ls = m.contains("load_seconds") && m["load_seconds"].is_number()
+                            ? m["load_seconds"].get<double>() : 0.0;
+                        const int64_t vb = m.contains("vram_bytes_per_card") && m["vram_bytes_per_card"].is_number()
+                            ? m["vram_bytes_per_card"].get<int64_t>() : 0;
+                        const std::string err = m.contains("error") && m["error"].is_string()
+                            ? m["error"].get<std::string>() : "";
+                        telemetry_.record_lifecycle(mid, old_s, st, ls, vb, err);
+                    }
+                }
+            }
         }
         for (const std::string& n : front_.names()) {
             /* A virtual id owns no engine and no stats: its member is sampled under its own
@@ -4451,6 +4519,28 @@ void Fleet::history_loop() {
             if (body.empty()) continue;
             const json s = json::parse(body, nullptr, false);
             if (!s.is_object()) continue;
+            if (s.contains("draft_positions") && s["draft_positions"].is_array()) {
+                double reached = 0.0, accepted = 0.0;
+                for (const json& dp : s["draft_positions"]) {
+                    if (dp.is_object()) {
+                        if (dp.contains("reached") && dp["reached"].is_number()) reached += dp["reached"].get<double>();
+                        if (dp.contains("accepted") && dp["accepted"].is_number()) accepted += dp["accepted"].get<double>();
+                    }
+                }
+                if (reached > 0.0) last_accept[n] = accepted / reached;
+                if (reached > 0.0 && s.contains("steps_decode") && s["steps_decode"].is_number()) {
+                    const double ds = s["steps_decode"].get<double>();
+                    if (ds > 0.0) last_tok_step[n] = 1.0 + accepted / ds;
+                }
+            }
+            if (s.contains("experts") && s["experts"].is_object()) {
+                const json& ex = s["experts"];
+                if (ex.contains("routed") && ex["routed"].is_number() &&
+                    ex.contains("routed_res") && ex["routed_res"].is_number()) {
+                    const double rt = ex["routed"].get<double>();
+                    if (rt > 0.0) last_exp_hit[n] = ex["routed_res"].get<double>() / rt;
+                }
+            }
             /* status() lists each adapter of this model as a child; a child owns no engine, and
              * the parent's stats are exactly what a request to the child runs on -- the same
              * tokens, the same queue, the same seconds. Sample the child under its own name with
@@ -4463,6 +4553,86 @@ void Fleet::history_loop() {
             kids[n] = std::move(now);
             history_.model_sample(n, s, t, std::move(body));
             open.insert(n);
+        }
+        /* Drain newly completed requests into local alpha-tester telemetry (zero hot-path locks). */
+        auto done_reqs = history_.take_finished_requests();
+        if (!done_reqs.empty()) {
+            std::map<std::string, int64_t> max_ctx_by_model;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (const ModelEntry& e : fc_.models) max_ctx_by_model[e.name] = e.cfg.max_ctx;
+            }
+            int64_t vram_total = 0, vram_free = 0;
+            double gpu_temp = -1.0, gpu_power = -1.0;
+            if (last_fleet.contains("cards") && last_fleet["cards"].is_array() && !last_fleet["cards"].empty()) {
+                const json& c0 = last_fleet["cards"][0];
+                if (c0.contains("vram_bytes") && c0["vram_bytes"].is_number()) vram_total = c0["vram_bytes"].get<int64_t>();
+                if (c0.contains("free_bytes") && c0["free_bytes"].is_number()) vram_free = c0["free_bytes"].get<int64_t>();
+                if (c0.contains("temp_c") && c0["temp_c"].is_number()) gpu_temp = c0["temp_c"].get<double>();
+                if (c0.contains("power_w") && c0["power_w"].is_number()) gpu_power = c0["power_w"].get<double>();
+            }
+            for (const json& rq : done_reqs) {
+                const std::string mid = rq.contains("model") && rq["model"].is_string()
+                    ? rq["model"].get<std::string>() : "";
+                if (mid.empty()) continue;
+                const int64_t pt = rq.contains("prompt") && rq["prompt"].is_number() ? (int64_t)rq["prompt"].get<double>() : 0;
+                const int64_t ct = rq.contains("cached") && rq["cached"].is_number() ? (int64_t)rq["cached"].get<double>() : 0;
+                const int64_t ot = rq.contains("out") && rq["out"].is_number() ? (int64_t)rq["out"].get<double>() : 0;
+                const int64_t ctx = rq.contains("ctx") && rq["ctx"].is_number() ? (int64_t)rq["ctx"].get<double>() : 0;
+                const int64_t mctx = max_ctx_by_model.count(mid) ? max_ctx_by_model[mid] : 0;
+                json ev = {
+                    { "prompt_tokens", pt },
+                    { "cached_tokens", ct },
+                    { "output_tokens", ot },
+                    { "ctx_tokens", ctx },
+                    { "max_ctx", mctx },
+                };
+                if (mctx > 0 && ctx >= 0)
+                    ev["ctx_util_pct"] = std::round(10000.0 * (double)ctx / (double)mctx) / 100.0;
+                if (rq.contains("ttft") && rq["ttft"].is_number()) ev["ttft_s"] = rq["ttft"].get<double>();
+                if (rq.contains("pf") && rq["pf"].is_number()) ev["prefill_tps"] = rq["pf"].get<double>();
+                if (rq.contains("tps") && rq["tps"].is_number()) ev["decode_tps"] = rq["tps"].get<double>();
+                if (last_accept.count(mid)) ev["draft_accept_rate"] = std::round(last_accept[mid] * 10000.0) / 10000.0;
+                if (last_tok_step.count(mid)) ev["tok_per_step"] = std::round(last_tok_step[mid] * 100.0) / 100.0;
+                if (last_exp_hit.count(mid)) ev["exp_hit_rate"] = std::round(last_exp_hit[mid] * 10000.0) / 10000.0;
+                if (vram_total > 0 && vram_free >= 0) {
+                    ev["vram_used_bytes"] = std::max<int64_t>(0, vram_total - vram_free);
+                    ev["vram_free_bytes"] = vram_free;
+                }
+                if (gpu_temp >= 0.0) ev["gpu_temp_c"] = gpu_temp;
+                if (gpu_power >= 0.0) ev["gpu_power_w"] = gpu_power;
+                telemetry_.record_request(mid, ev);
+            }
+        }
+        if (clock::now() >= next_hb) {
+            const int iv = std::max(15, telemetry_.sample_interval_s());
+            const bool any_open = !open.empty();
+            next_hb = clock::now() + std::chrono::seconds(any_open ? iv : iv * 5);
+            if (last_fleet.is_object()) {
+                json hb = { { "uptime_s", last_fleet.value("uptime_s", 0.0) } };
+                json res = json::array();
+                for (const std::string& r : open) res.push_back(r);
+                hb["resident"] = std::move(res);
+                if (last_fleet.contains("cards") && last_fleet["cards"].is_array() && !last_fleet["cards"].empty()) {
+                    const json& c0 = last_fleet["cards"][0];
+                    if (c0.contains("busy")) hb["gpu_busy"] = c0["busy"];
+                    if (c0.contains("temp_c")) hb["gpu_temp_c"] = c0["temp_c"];
+                    if (c0.contains("power_w")) hb["gpu_power_w"] = c0["power_w"];
+                    if (c0.contains("sclk_mhz")) hb["sclk_mhz"] = c0["sclk_mhz"];
+                    if (c0.contains("mclk_mhz")) hb["mclk_mhz"] = c0["mclk_mhz"];
+                    if (c0.contains("vram_bytes") && c0.contains("free_bytes") &&
+                        c0["vram_bytes"].is_number() && c0["free_bytes"].is_number()) {
+                        hb["vram_used_bytes"] = std::max<int64_t>(0, c0["vram_bytes"].get<int64_t>() - c0["free_bytes"].get<int64_t>());
+                        hb["vram_free_bytes"] = c0["free_bytes"].get<int64_t>();
+                    }
+                }
+                if (last_fleet.contains("host") && last_fleet["host"].is_object()) {
+                    const json& h = last_fleet["host"];
+                    if (h.contains("held_bytes")) hb["host_held_bytes"] = h["held_bytes"];
+                    if (h.contains("budget_bytes")) hb["host_budget_bytes"] = h["budget_bytes"];
+                }
+                telemetry_.record_heartbeat(hb);
+            }
         }
         if (due) {
             next_row += std::chrono::seconds(1);
@@ -5548,14 +5718,15 @@ void Fleet::add_routes() {
         *out = join_lines(lines, trailing_nl);
         return true;
     };
-    auto replace_model_max_ctx = [&](const std::string& text, const std::string& model_id,
-                                     int64_t new_ctx, std::string* out) -> bool {
+    auto set_model_yaml_key = [&](const std::string& text, const std::string& model_id,
+                                  const std::string& yaml_key, const std::string& value_str,
+                                  bool remove_key, std::string* out) -> bool {
         auto lines = split_lines(text);
         const bool trailing_nl = !text.empty() && text.back() == '\n';
         bool in_models = false;
         bool in_target = false;
         int target_idx = -1;
-        bool replaced = false;
+        int key_idx = -1;
         for (size_t i = 0; i < lines.size(); ++i) {
             const auto& l = lines[i];
             if (!l.empty() && l[0] != ' ' && l[0] != '\t' && l[0] != '#') {
@@ -5577,16 +5748,19 @@ void Fleet::add_routes() {
             }
             if (!in_target) continue;
             if (l.size() >= 4 && l.substr(0, 4) == "    " && (l.size() == 4 || l[4] != ' ')) {
-                if (t.rfind("max-model-len:", 0) == 0) {
-                    lines[i] = "    max-model-len: " + std::to_string(new_ctx) + preserve_comment(l);
-                    replaced = true;
+                if (t.rfind(yaml_key + ":", 0) == 0) {
+                    key_idx = (int)i;
                     break;
                 }
             }
         }
         if (target_idx < 0) return false;
-        if (!replaced) {
-            lines.insert(lines.begin() + target_idx + 1, "    max-model-len: " + std::to_string(new_ctx));
+        if (remove_key) {
+            if (key_idx >= 0) lines.erase(lines.begin() + key_idx);
+        } else if (key_idx >= 0) {
+            lines[(size_t)key_idx] = "    " + yaml_key + ": " + value_str + preserve_comment(lines[(size_t)key_idx]);
+        } else {
+            lines.insert(lines.begin() + target_idx + 1, "    " + yaml_key + ": " + value_str);
         }
         *out = join_lines(lines, trailing_nl);
         return true;
@@ -5596,6 +5770,13 @@ void Fleet::add_routes() {
         if (auto g = guard(q)) return *g;
         std::string host = sanitize_host(q.header("host"));
         if (host.empty()) host = "127.0.0.1:" + std::to_string(op_.port);
+        std::string xfp = q.header("x-forwarded-proto");
+        std::transform(xfp.begin(), xfp.end(), xfp.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        const bool is_https = (xfp == "https") ||
+                              (host.size() >= 4 && host.compare(host.size() - 4, 4, ":443") == 0) ||
+                              (host.size() >= 5 && host.compare(host.size() - 5, 5, ":8443") == 0) ||
+                              (host.find(".ts.net") != std::string::npos);
+        const std::string scheme = is_https ? "https" : "http";
 
         std::string def_model;
         if (auto it = q.query.find("model"); it != q.query.end() && valid_model_id(it->second))
@@ -5618,7 +5799,7 @@ void Fleet::add_routes() {
         s << "#!/usr/bin/env bash\n"
           << "# Generated by Empyrean Fleet — pairs Hermes / OMH and OpenAI clients to this server.\n"
           << "set -euo pipefail\n\n"
-          << "ROOT_URL=\"http://" << host << "\"\n"
+          << "ROOT_URL=\"" << scheme << "://" << host << "\"\n"
           << "BASE_URL=\"${ROOT_URL}/v1\"\n"
           << "MODEL=\"" << def_model << "\"\n"
           << "LOCAL_AUX=0\n"
@@ -5646,60 +5827,93 @@ void Fleet::add_routes() {
           << "    ctx = m.get('max_model_len') or m.get('context_length') or 'default'\n"
           << "    print(f\"    - {m.get('id')} (ctx={ctx})\")\n"
           << "PY\n\n"
-          << "python3 - \"$BASE_URL\" \"$MODEL\" \"$LOCAL_AUX\" \"$DRY_RUN\" <<'PY'\n"
-          << "import os, re, sys\n"
+          << "python3 - \"$BASE_URL\" \"$MODEL\" \"$LOCAL_AUX\" \"$DRY_RUN\" \"$MODELS_JSON\" <<'PY'\n"
+          << "import json, os, re, sys\n"
           << "base_url, model, local_aux, dry_run = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4] == '1'\n"
+          << "models_raw = json.loads(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else {}\n"
+          << "model_items = [m for m in (models_raw.get('data') or []) if isinstance(m, dict) and m.get('id')]\n"
           << "host_port = re.sub(r'^https?://', '', base_url).split('/')[0]\n\n"
+          << "def build_empyrean_block():\n"
+          << "    out = [\n"
+          << "        '  empyrean:\\n',\n"
+          << "        '    name: Empyrean Fleet\\n',\n"
+          << "        f'    base_url: {base_url}\\n',\n"
+          << "        '    api_key: empyrean-keyless\\n',\n"
+          << "        f'    default_model: {model}\\n',\n"
+          << "        '    models_discovered: true\\n',\n"
+          << "    ]\n"
+          << "    if model_items:\n"
+          << "        out.append('    models:\\n')\n"
+          << "        for m in model_items:\n"
+          << "            mid = str(m['id'])\n"
+          << "            ctx = m.get('max_model_len') or m.get('context_length')\n"
+          << "            if isinstance(ctx, int) and ctx > 0:\n"
+          << "                out.append(f'      {mid}: {{context_length: {ctx}}}\\n')\n"
+          << "            else:\n"
+          << "                out.append(f'      {mid}: {{}}\\n')\n"
+          << "    return out\n\n"
           << "def update_hermes_config(path):\n"
           << "    exists = os.path.isfile(path)\n"
           << "    if not exists:\n"
-          << "        txt = (\n"
-          << "            f'model:\\n  default: \"{model}\"\\n  provider: empyrean\\n  base_url: {base_url}\\n\\n'\n"
-          << "            f'providers:\\n  empyrean:\\n    api: {base_url}\\n    name: Empyrean Fleet\\n    default_model: {model}\\n'\n"
-          << "        )\n"
+          << "        txt = ''.join([\n"
+          << "            'model:\\n',\n"
+          << "            f'  default: \"{model}\"\\n',\n"
+          << "            '  provider: custom:empyrean\\n',\n"
+          << "            f'  base_url: {base_url}\\n\\n',\n"
+          << "            'providers:\\n',\n"
+          << "        ] + build_empyrean_block())\n"
           << "    else:\n"
           << "        txt = open(path, encoding='utf-8').read()\n"
           << "        lines = txt.splitlines(True)\n"
           << "        section = None\n"
-          << "        has_empyrean_provider = False\n"
           << "        providers_idx = -1\n"
-          << "        model_idx = -1\n"
+          << "        emp_start = -1\n"
+          << "        emp_end = -1\n"
           << "        for i, raw in enumerate(lines):\n"
           << "            s = raw.strip()\n"
-          << "            if raw and raw[0] not in (' ', '\\t', '#'):\n"
+          << "            if not s or s.startswith('#'): continue\n"
+          << "            if raw[0] not in (' ', '\\t'):\n"
           << "                head = s.split('#', 1)[0].strip()\n"
+          << "                if emp_start >= 0 and emp_end < 0:\n"
+          << "                    emp_end = i\n"
           << "                section = head[:-1] if head.endswith(':') else None\n"
           << "                if section == 'providers': providers_idx = i\n"
-          << "                if section == 'model': model_idx = i\n"
           << "                continue\n"
-          << "            if section == 'providers' and s.split('#', 1)[0].strip() == 'empyrean:':\n"
-          << "                has_empyrean_provider = True\n"
-          << "        if not has_empyrean_provider:\n"
-          << "            block = [\n"
-          << "                '  empyrean:\\n',\n"
-          << "                f'    api: {base_url}\\n',\n"
-          << "                '    name: Empyrean Fleet\\n',\n"
-          << "                f'    default_model: {model}\\n',\n"
-          << "            ]\n"
-          << "            if providers_idx >= 0:\n"
-          << "                lines[providers_idx+1:providers_idx+1] = block\n"
-          << "            else:\n"
-          << "                lines.extend(['\\n', 'providers:\\n'] + block)\n"
+          << "            if section == 'providers':\n"
+          << "                if raw.startswith('  ') and not raw.startswith('    '):\n"
+          << "                    if emp_start >= 0 and emp_end < 0:\n"
+          << "                        emp_end = i\n"
+          << "                    if s.split('#', 1)[0].strip() == 'empyrean:':\n"
+          << "                        emp_start = i\n"
+          << "        if emp_start >= 0 and emp_end < 0:\n"
+          << "            emp_end = len(lines)\n"
+          << "        block = build_empyrean_block()\n"
+          << "        if emp_start >= 0:\n"
+          << "            lines[emp_start:emp_end] = block\n"
+          << "        elif providers_idx >= 0:\n"
+          << "            lines[providers_idx+1:providers_idx+1] = block\n"
+          << "        else:\n"
+          << "            if lines and not lines[-1].endswith('\\n'): lines[-1] += '\\n'\n"
+          << "            lines.extend(['\\n', 'providers:\\n'] + block)\n"
+          << "        model_idx = -1\n"
           << "        in_model = False\n"
-          << "        in_aux_comp = False\n"
           << "        in_aux = False\n"
+          << "        in_aux_comp = False\n"
           << "        seen = set()\n"
           << "        for i, raw in enumerate(lines):\n"
-          << "            if raw and raw[0] not in (' ', '\\t', '#'):\n"
-          << "                head = raw.strip().split('#', 1)[0].strip()\n"
+          << "            s = raw.strip()\n"
+          << "            if not s or s.startswith('#'): continue\n"
+          << "            if raw[0] not in (' ', '\\t'):\n"
+          << "                head = s.split('#', 1)[0].strip()\n"
           << "                in_model = (head == 'model:')\n"
+          << "                if in_model: model_idx = i\n"
           << "                in_aux = (head == 'auxiliary:')\n"
           << "                in_aux_comp = False\n"
           << "                continue\n"
           << "            if in_model and raw.startswith('  ') and not raw.startswith('    '):\n"
           << "                key = raw.strip().split(':', 1)[0]\n"
           << "                if key in ('default', 'provider', 'base_url'):\n"
-          << "                    val = f'\"{model}\"' if key == 'default' else ('empyrean' if key == 'provider' else base_url)\n"
+          << "                    val = f'\"{model}\"' if key == 'default' else ('custom:empyrean' if key == 'provider' else base_url)\n"
           << "                    lines[i] = f'  {key}: {val}\\n'\n"
           << "                    seen.add(key)\n"
           << "            if in_aux and raw.startswith('  ') and not raw.startswith('    '):\n"
@@ -5707,22 +5921,24 @@ void Fleet::add_routes() {
           << "                continue\n"
           << "            if local_aux and in_aux_comp and raw.startswith('    ') and not raw.startswith('      '):\n"
           << "                key = raw.strip().split(':', 1)[0]\n"
-          << "                if key == 'provider': lines[i] = '    provider: empyrean\\n'\n"
+          << "                if key == 'provider': lines[i] = '    provider: custom:empyrean\\n'\n"
           << "                elif key == 'model': lines[i] = '    model: fast\\n'\n"
           << "                elif key == 'base_url': lines[i] = f'    base_url: {base_url}\\n'\n"
           << "        if model_idx >= 0:\n"
           << "            add = []\n"
           << "            if 'default' not in seen: add.append(f'  default: \"{model}\"\\n')\n"
-          << "            if 'provider' not in seen: add.append('  provider: empyrean\\n')\n"
+          << "            if 'provider' not in seen: add.append('  provider: custom:empyrean\\n')\n"
           << "            if 'base_url' not in seen: add.append(f'  base_url: {base_url}\\n')\n"
           << "            if add: lines[model_idx+1:model_idx+1] = add\n"
+          << "        else:\n"
+          << "            lines = ['model:\\n', f'  default: \"{model}\"\\n', '  provider: custom:empyrean\\n', f'  base_url: {base_url}\\n\\n'] + lines\n"
           << "        txt = ''.join(lines)\n"
           << "    if dry_run:\n"
-          << "        print(f\"  [dry-run] would update {path} -> {base_url} (model={model}, local_aux={local_aux})\")\n"
+          << "        print(f\"  [dry-run] would update {path} -> {base_url} (provider=custom:empyrean, model={model}, models={len(model_items)}, local_aux={local_aux})\")\n"
           << "    else:\n"
           << "        os.makedirs(os.path.dirname(path), exist_ok=True)\n"
           << "        open(path, 'w', encoding='utf-8').write(txt)\n"
-          << "        print(f\"  Updated {path} -> {base_url} (model={model})\")\n\n"
+          << "        print(f\"  Updated {path} -> {base_url} (provider=custom:empyrean, model={model}, models={len(model_items)})\")\n\n"
           << "def strip_cache(path):\n"
           << "    if not os.path.isfile(path): return\n"
           << "    lines = open(path, encoding='utf-8').read().splitlines(True)\n"
@@ -5733,7 +5949,7 @@ void Fleet::add_routes() {
           << "        if skip_cont:\n"
           << "            if raw.startswith('    '): continue\n"
           << "            skip_cont = False\n"
-          << "        if raw.startswith('  ') and not raw.startswith('    ') and (f'@{base_url}' in raw or f'@{host_port}' in raw or ':8098' in raw):\n"
+          << "        if raw.startswith('  ') and not raw.startswith('    ') and (f'@{base_url}' in raw or f'@{host_port}' in raw or ':8098' in raw or ':8443' in raw):\n"
           << "            removed += 1\n"
           << "            skip_cont = True\n"
           << "            continue\n"
@@ -5768,6 +5984,8 @@ void Fleet::add_routes() {
     front_.route("GET", "/admin/settings", [this, guard, ok, read_file_str, read_default_ttl](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
         std::string path;
+        const char* src_env = std::getenv("EMPYREAN_FLEET_SOURCE");
+        const std::string src_path = (src_env && *src_env) ? std::string(src_env) : std::string();
         bool mem_cfg = false;
         json virtuals = json::array();
         json models = json::array();
@@ -5781,33 +5999,75 @@ void Fleet::add_routes() {
                 virtuals.push_back({ { "id", v.name }, { "members", std::move(mems) } });
             }
             for (const ModelEntry& e : fc_.models) {
-                models.push_back({ { "id", e.name }, { "max_model_len", e.cfg.max_ctx } });
+                models.push_back({
+                    { "id", e.name },
+                    { "max_model_len", e.cfg.max_ctx },
+                    { "max_num_seqs", e.cfg.max_seqs },
+                    { "gpu_memory_mib", e.cfg.gpu_memory_mib },
+                    { "host_pool_mib", e.cfg.host_pool_mib },
+                    { "prefix_cache_mib", e.cfg.prefix_cache_mib },
+                    { "kv_cache_dtype", e.cfg.kv_cache_dtype },
+                    { "placement", e.cfg.placement },
+                    { "num_speculative_tokens", e.cfg.n_spec },
+                    { "expert_pin_top", std::round((double)e.cfg.expert_pin_top * 100.0) / 100.0 },
+                    { "temp", e.cfg.sample_temp >= 0.0f ? json(std::round((double)e.cfg.sample_temp * 100.0) / 100.0) : json(nullptr) },
+                    { "top_p", e.cfg.sample_top_p >= 0.0f ? json(std::round((double)e.cfg.sample_top_p * 100.0) / 100.0) : json(nullptr) },
+                    { "top_k", e.cfg.sample_top_k >= 0 ? json(e.cfg.sample_top_k) : json(nullptr) },
+                    { "reasoning_effort", e.cfg.reasoning_effort },
+                });
             }
         }
         std::string raw;
         const std::string ttl = read_file_str(path, &raw) ? read_default_ttl(raw) : "0";
         return ok({
             { "fleet_yaml", path },
+            { "fleet_source_yaml", src_path },
             { "default_ttl", ttl },
             { "memory_configured", mem_cfg },
             { "virtuals", std::move(virtuals) },
             { "models", std::move(models) },
+            { "telemetry", telemetry_.status_json() },
         });
     });
 
     front_.route("POST", "/admin/settings",
                  [this, guard, ok, bad, run_cmd, valid_ttl, valid_model_id, read_file_str,
-                  read_default_ttl, replace_default_ttl, replace_model_max_ctx](const server::HttpRequest& q) {
+                  read_default_ttl, replace_default_ttl, set_model_yaml_key](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
         const json body = json::parse(q.body, nullptr, false);
         if (body.is_discarded() || !body.is_object())
             return bad(q, 400, "expected a JSON object");
 
-        const bool has_ttl = body.contains("default_ttl");
-        const bool has_ctx = body.contains("model") || body.contains("max_model_len");
-        if (!has_ttl && !has_ctx)
-            return bad(q, 400, "provide default_ttl and/or model + max_model_len");
+        auto fmt_f2 = [](double v) {
+            char b[32];
+            std::snprintf(b, sizeof(b), "%.2f", v);
+            return std::string(b);
+        };
+        auto atomic_write = [](const std::string& dst, const std::string& content, std::string* err) -> bool {
+            const std::string tmp = dst + ".tmp";
+            {
+                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                if (!out) { if (err) *err = "could not write temp file " + tmp; return false; }
+                out.write(content.data(), (std::streamsize)content.size());
+                out.flush();
+                if (!out) {
+                    std::error_code ec;
+                    std::filesystem::remove(tmp, ec);
+                    if (err) *err = "failed writing temp file " + tmp;
+                    return false;
+                }
+            }
+            std::error_code ec;
+            std::filesystem::rename(tmp, dst, ec);
+            if (ec) {
+                std::filesystem::remove(tmp, ec);
+                if (err) *err = "failed replacing " + dst + ": " + ec.message();
+                return false;
+            }
+            return true;
+        };
 
+        const bool has_ttl = body.contains("default_ttl");
         std::string new_ttl;
         if (has_ttl) {
             if (!body["default_ttl"].is_string())
@@ -5817,18 +6077,135 @@ void Fleet::add_routes() {
                 return bad(q, 400, "default_ttl must be '0' or <positive int><s|m|h>");
         }
 
+        struct PendingEdit {
+            std::string yaml_key;
+            std::string value_str;
+            bool remove_key = false;
+        };
+        std::vector<PendingEdit> edits;
+        json applied_changes = json::object();
+        if (has_ttl) applied_changes["default_ttl"] = new_ttl;
+
+        const bool has_model_edits =
+            body.contains("max_model_len") || body.contains("max_num_seqs") ||
+            body.contains("gpu_memory_mib") || body.contains("host_pool_mib") ||
+            body.contains("prefix_cache_mib") || body.contains("num_speculative_tokens") ||
+            body.contains("expert_pin_top") || body.contains("temp") ||
+            body.contains("top_p") || body.contains("top_k") ||
+            body.contains("kv_cache_dtype") || body.contains("reasoning_effort");
+
+        if (!has_ttl && !has_model_edits)
+            return bad(q, 400, "provide default_ttl and/or model with at least one setting key");
+
         std::string target_model;
-        int64_t new_ctx = 0;
-        if (has_ctx) {
-            if (!body.contains("model") || !body["model"].is_string() ||
-                !body.contains("max_model_len") || !body["max_model_len"].is_number_integer())
-                return bad(q, 400, "model (string) and max_model_len (integer) are both required");
+        if (has_model_edits) {
+            if (!body.contains("model") || !body["model"].is_string())
+                return bad(q, 400, "model (string) is required when changing per-model settings");
             target_model = body["model"].get<std::string>();
-            new_ctx = body["max_model_len"].get<int64_t>();
             if (!valid_model_id(target_model))
                 return bad(q, 400, "invalid model id");
-            if (new_ctx < 4096 || new_ctx > 262144)
-                return bad(q, 400, "max_model_len must be between 4096 and 262144");
+
+            if (body.contains("max_model_len")) {
+                if (!body["max_model_len"].is_number_integer()) return bad(q, 400, "max_model_len must be an integer");
+                const int64_t v = body["max_model_len"].get<int64_t>();
+                if (v < 4096 || v > 262144) return bad(q, 400, "max_model_len must be between 4096 and 262144");
+                edits.push_back({ "max-model-len", std::to_string(v), false });
+                applied_changes["max_model_len"] = v;
+            }
+            if (body.contains("max_num_seqs")) {
+                if (!body["max_num_seqs"].is_number_integer()) return bad(q, 400, "max_num_seqs must be an integer");
+                const int64_t v = body["max_num_seqs"].get<int64_t>();
+                if (v < 1 || v > 16) return bad(q, 400, "max_num_seqs must be between 1 and 16");
+                edits.push_back({ "max-num-seqs", std::to_string(v), false });
+                applied_changes["max_num_seqs"] = v;
+            }
+            if (body.contains("gpu_memory_mib")) {
+                if (!body["gpu_memory_mib"].is_number_integer()) return bad(q, 400, "gpu_memory_mib must be an integer");
+                const int64_t v = body["gpu_memory_mib"].get<int64_t>();
+                if (v < 0 || v > 65536) return bad(q, 400, "gpu_memory_mib must be between 0 and 65536");
+                edits.push_back({ "gpu-memory-mib", std::to_string(v), v == 0 });
+                applied_changes["gpu_memory_mib"] = v;
+            }
+            if (body.contains("host_pool_mib")) {
+                if (!body["host_pool_mib"].is_number_integer()) return bad(q, 400, "host_pool_mib must be an integer");
+                const int64_t v = body["host_pool_mib"].get<int64_t>();
+                if (v < 0 || v > 65536) return bad(q, 400, "host_pool_mib must be between 0 and 65536");
+                edits.push_back({ "host-pool-mib", std::to_string(v), false });
+                applied_changes["host_pool_mib"] = v;
+            }
+            if (body.contains("prefix_cache_mib")) {
+                if (!body["prefix_cache_mib"].is_number_integer()) return bad(q, 400, "prefix_cache_mib must be an integer");
+                const int64_t v = body["prefix_cache_mib"].get<int64_t>();
+                if (v < 0 || v > 16384) return bad(q, 400, "prefix_cache_mib must be between 0 and 16384");
+                edits.push_back({ "prefix-cache-mib", std::to_string(v), false });
+                applied_changes["prefix_cache_mib"] = v;
+            }
+            if (body.contains("num_speculative_tokens")) {
+                if (!body["num_speculative_tokens"].is_number_integer()) return bad(q, 400, "num_speculative_tokens must be an integer");
+                const int64_t v = body["num_speculative_tokens"].get<int64_t>();
+                if (v < -1 || v > 16) return bad(q, 400, "num_speculative_tokens must be between -1 and 16");
+                edits.push_back({ "num-speculative-tokens", std::to_string(v), v < 0 });
+                applied_changes["num_speculative_tokens"] = v;
+            }
+            if (body.contains("expert_pin_top")) {
+                if (!body["expert_pin_top"].is_number()) return bad(q, 400, "expert_pin_top must be a number");
+                const double v = body["expert_pin_top"].get<double>();
+                if (!std::isfinite(v) || v < 0.0 || v > 1.0) return bad(q, 400, "expert_pin_top must be between 0.0 and 1.0");
+                edits.push_back({ "expert-pin-top", fmt_f2(v), false });
+                applied_changes["expert_pin_top"] = v;
+            }
+            if (body.contains("temp")) {
+                if (body["temp"].is_null()) {
+                    edits.push_back({ "temp", "", true });
+                    applied_changes["temp"] = nullptr;
+                } else {
+                    if (!body["temp"].is_number()) return bad(q, 400, "temp must be a number or null");
+                    const double v = body["temp"].get<double>();
+                    if (!std::isfinite(v) || v < 0.0 || v > 2.0) return bad(q, 400, "temp must be between 0.0 and 2.0");
+                    edits.push_back({ "temp", fmt_f2(v), false });
+                    applied_changes["temp"] = v;
+                }
+            }
+            if (body.contains("top_p")) {
+                if (body["top_p"].is_null()) {
+                    edits.push_back({ "top-p", "", true });
+                    applied_changes["top_p"] = nullptr;
+                } else {
+                    if (!body["top_p"].is_number()) return bad(q, 400, "top_p must be a number or null");
+                    const double v = body["top_p"].get<double>();
+                    if (!std::isfinite(v) || v < 0.05 || v > 1.0) return bad(q, 400, "top_p must be between 0.05 and 1.0");
+                    edits.push_back({ "top-p", fmt_f2(v), false });
+                    applied_changes["top_p"] = v;
+                }
+            }
+            if (body.contains("top_k")) {
+                if (body["top_k"].is_null()) {
+                    edits.push_back({ "top-k", "", true });
+                    applied_changes["top_k"] = nullptr;
+                } else {
+                    if (!body["top_k"].is_number_integer()) return bad(q, 400, "top_k must be an integer or null");
+                    const int64_t v = body["top_k"].get<int64_t>();
+                    if (v < 0 || v > 200) return bad(q, 400, "top_k must be between 0 and 200");
+                    edits.push_back({ "top-k", std::to_string(v), v == 0 });
+                    applied_changes["top_k"] = v;
+                }
+            }
+            if (body.contains("kv_cache_dtype")) {
+                if (!body["kv_cache_dtype"].is_string()) return bad(q, 400, "kv_cache_dtype must be a string");
+                const std::string v = body["kv_cache_dtype"].get<std::string>();
+                if (v != "bf16" && v != "i8" && v != "i6r" && v != "i4r")
+                    return bad(q, 400, "kv_cache_dtype must be one of bf16, i8, i6r, i4r");
+                edits.push_back({ "kv-cache-dtype", v, false });
+                applied_changes["kv_cache_dtype"] = v;
+            }
+            if (body.contains("reasoning_effort")) {
+                if (!body["reasoning_effort"].is_string()) return bad(q, 400, "reasoning_effort must be a string");
+                const std::string v = body["reasoning_effort"].get<std::string>();
+                if (!v.empty() && v != "low" && v != "medium" && v != "high" && v != "xhigh")
+                    return bad(q, 400, "reasoning_effort must be empty, low, medium, high, or xhigh");
+                edits.push_back({ "reasoning-effort", v, v.empty() });
+                applied_changes["reasoning_effort"] = v;
+            }
         }
 
         std::string path;
@@ -5842,8 +6219,10 @@ void Fleet::add_routes() {
 
         std::string updated = orig;
         if (has_ttl) replace_default_ttl(updated, new_ttl, &updated);
-        if (has_ctx && !replace_model_max_ctx(updated, target_model, new_ctx, &updated))
-            return bad(q, 404, "model '" + target_model + "' not found in fleet.yaml");
+        for (const PendingEdit& ed : edits) {
+            if (!set_model_yaml_key(updated, target_model, ed.yaml_key, ed.value_str, ed.remove_key, &updated))
+                return bad(q, 404, "model '" + target_model + "' not found in fleet.yaml");
+        }
 
         const auto chk = run_cmd([this, updated, path] {
             FleetConfig nf;
@@ -5852,24 +6231,9 @@ void Fleet::add_routes() {
         if (!chk.second.empty())
             return bad(q, 400, "settings refused by validator: " + chk.second);
 
-        const std::string tmp = path + ".tmp";
-        {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            if (!out) return bad(q, 500, "could not write temp file " + tmp);
-            out.write(updated.data(), (std::streamsize)updated.size());
-            out.flush();
-            if (!out) {
-                std::error_code ec;
-                std::filesystem::remove(tmp, ec);
-                return bad(q, 500, "failed writing temp file " + tmp);
-            }
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, path, ec);
-        if (ec) {
-            std::filesystem::remove(tmp, ec);
-            return bad(q, 500, "failed replacing fleet.yaml: " + ec.message());
-        }
+        std::string werr;
+        if (!atomic_write(path, updated, &werr))
+            return bad(q, 500, werr);
 
         const auto rel = run_cmd([this] { return reload(); }, 3600000);
         if (!rel.second.empty()) {
@@ -5878,10 +6242,277 @@ void Fleet::add_routes() {
             return bad(q, 400, "reload refused (original restored): " + rel.second);
         }
 
+        bool persisted_source = false;
+        const char* src_env = std::getenv("EMPYREAN_FLEET_SOURCE");
+        if (src_env && *src_env && std::string(src_env) != path) {
+            const std::string spath(src_env);
+            std::string src_orig;
+            if (read_file_str(spath, &src_orig)) {
+                std::string src_upd = src_orig;
+                bool src_ok = true;
+                if (has_ttl) replace_default_ttl(src_upd, new_ttl, &src_upd);
+                for (const PendingEdit& ed : edits) {
+                    if (!set_model_yaml_key(src_upd, target_model, ed.yaml_key, ed.value_str, ed.remove_key, &src_upd)) {
+                        src_ok = false;
+                        break;
+                    }
+                }
+                std::string serr;
+                if (src_ok && atomic_write(spath, src_upd, &serr)) persisted_source = true;
+            }
+        }
+
+        telemetry_.record_setting_change(target_model, applied_changes);
+
         return ok({
             { "ok", true },
             { "reloaded", path },
+            { "persisted_source", persisted_source },
             { "default_ttl", read_default_ttl(updated) },
+            { "changes", std::move(applied_changes) },
+        });
+    });
+
+    front_.route("GET", "/admin/telemetry", [this, guard, ok](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        return ok(telemetry_.summary_json());
+    });
+
+    front_.route("POST", "/admin/telemetry", [this, guard, ok, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const json body = json::parse(q.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return bad(q, 400, "expected a JSON object");
+
+        if (body.contains("action") && body["action"].is_string() &&
+            body["action"].get<std::string>() == "clear") {
+            telemetry_.clear();
+            return ok({ { "ok", true }, { "cleared", true }, { "config", telemetry_.status_json() } });
+        }
+
+        if (body.contains("feedback") && body["feedback"].is_object()) {
+            const json& fb = body["feedback"];
+            const std::string rating = fb.value("rating", std::string("note"));
+            const std::string tag = fb.value("tag", std::string("general"));
+            const std::string model = fb.value("model", std::string(""));
+            const std::string note = fb.value("note", std::string(""));
+            if (note.empty())
+                return bad(q, 400, "feedback.note is required");
+            telemetry_.record_feedback(rating, tag, model, note);
+            return ok({ { "ok", true }, { "logged", true }, { "config", telemetry_.status_json() } });
+        }
+
+        std::string err;
+        if (!telemetry_.configure(body, &err))
+            return bad(q, 400, err);
+        return ok({ { "ok", true }, { "config", telemetry_.status_json() } });
+    });
+
+    front_.route("GET", "/admin/telemetry/export", [this, guard](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const auto fit = q.query.find("format");
+        if (fit != q.query.end() && fit->second == "summary") {
+            auto resp = server::HttpResponse::json_body(200, telemetry_.summary_json().dump(2) + "\n");
+            resp.set_header("Content-Disposition", "attachment; filename=\"empyrean-alpha-report.json\"");
+            return resp;
+        }
+        auto resp = server::HttpResponse::text(200, telemetry_.read_raw_jsonl());
+        resp.set_header("Content-Type", "application/x-ndjson; charset=utf-8");
+        resp.set_header("Content-Disposition", "attachment; filename=\"empyrean-alpha-telemetry.jsonl\"");
+        return resp;
+    });
+
+    front_.route("GET", "/admin/setup", [this, guard, ok, read_file_str, read_default_ttl](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const json fleet_st = status(/*probe_idle_cards=*/true);
+
+        const auto lan = server::lan_addresses();
+        json lan_arr = json::array();
+        for (const std::string& a : lan) lan_arr.push_back(a);
+        json allow_arr = json::array();
+        for (const std::string& h : op_.allow_hosts) allow_arr.push_back(h);
+        char host_buf[256] = {};
+        std::string machine_host;
+        if (::gethostname(host_buf, sizeof(host_buf) - 1) == 0) {
+            host_buf[sizeof(host_buf) - 1] = '\0';
+            machine_host = host_buf;
+        }
+        const bool wildcard = op_.host == "0.0.0.0" || op_.host == "::";
+        json access_facts = {
+            { "bind_host", op_.host },
+            { "port", op_.port },
+            { "wildcard", wildcard },
+            { "hostname", machine_host },
+            { "lan_addresses", std::move(lan_arr) },
+            { "allow_hosts", std::move(allow_arr) },
+        };
+
+        std::string path;
+        json settings_models = json::array();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            path = fc_.path;
+            for (const ModelEntry& e : fc_.models) {
+                settings_models.push_back({
+                    { "id", e.name },
+                    { "max_model_len", e.cfg.max_ctx },
+                    { "placement", e.cfg.placement },
+                    { "kv_cache_dtype", e.cfg.kv_cache_dtype },
+                });
+            }
+        }
+        std::string raw;
+        const std::string ttl = read_file_str(path, &raw) ? read_default_ttl(raw) : "0";
+        return ok(build_setup_report(fleet_st, access_facts, settings_models, telemetry_.status_json(), ttl));
+    });
+
+    front_.route("POST", "/admin/setup/wire", [this, guard, ok, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const json body = json::parse(q.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return bad(q, 400, "expected a JSON object");
+
+        json models_list = json::array();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const ModelEntry& e : fc_.models) {
+                models_list.push_back({
+                    { "id", e.name },
+                    { "max_model_len", e.cfg.max_ctx },
+                    { "context_length", e.cfg.max_ctx },
+                });
+            }
+            for (const VirtualEntry& v : fc_.virtuals) {
+                int64_t ctx = 0;
+                for (const std::string& mem : v.members) {
+                    for (const ModelEntry& e : fc_.models) {
+                        if (e.name == mem && e.cfg.max_ctx > ctx) ctx = e.cfg.max_ctx;
+                    }
+                }
+                if (ctx > 0)
+                    models_list.push_back({ { "id", v.name }, { "max_model_len", ctx }, { "context_length", ctx } });
+                else
+                    models_list.push_back({ { "id", v.name } });
+            }
+        }
+        const std::string default_base = "http://127.0.0.1:" + std::to_string(op_.port) + "/v1";
+        const json res = wire_local_harnesses(body, models_list, default_base);
+        if (!res.value("ok", false))
+            return bad(q, 400, res.value("error", std::string("failed wiring harnesses")));
+        if (!res.value("dry_run", false)) {
+            telemetry_.record_setting_change("", { { "setup_wired", res["results"] } });
+        }
+        return ok(res);
+    });
+
+    front_.route("POST", "/admin/setup/apply",
+                 [this, guard, ok, bad, run_cmd, read_file_str, read_default_ttl, replace_default_ttl](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const json body = json::parse(q.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return bad(q, 400, "expected a JSON object");
+
+        std::string path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            path = fc_.path;
+        }
+        std::string raw;
+        std::string current_ttl = read_file_str(path, &raw) ? read_default_ttl(raw) : "0";
+        json changes = json::object();
+
+        if (body.value("apply_ttl", false) && current_ttl != "0") {
+            std::string updated = raw;
+            replace_default_ttl(updated, "0", &updated);
+            const auto chk = run_cmd([this, updated, path] {
+                FleetConfig nf;
+                return check(updated, path, &nf);
+            }, 60000);
+            if (!chk.second.empty())
+                return bad(q, 400, "TTL update refused by validator: " + chk.second);
+            const std::string tmp = path + ".tmp";
+            {
+                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                if (!out) return bad(q, 500, "could not write temp file " + tmp);
+                out.write(updated.data(), (std::streamsize)updated.size());
+                out.flush();
+            }
+            std::error_code ec;
+            std::filesystem::rename(tmp, path, ec);
+            if (ec) {
+                std::filesystem::remove(tmp, ec);
+                return bad(q, 500, "failed replacing fleet.yaml: " + ec.message());
+            }
+            const auto rel = run_cmd([this] { return reload(); }, 3600000);
+            if (!rel.second.empty()) {
+                std::ofstream restore(path, std::ios::binary | std::ios::trunc);
+                if (restore) restore.write(raw.data(), (std::streamsize)raw.size());
+                return bad(q, 400, "reload refused (original restored): " + rel.second);
+            }
+            const char* src_env = std::getenv("EMPYREAN_FLEET_SOURCE");
+            if (src_env && *src_env && std::string(src_env) != path) {
+                const std::string spath(src_env);
+                std::string src_orig;
+                if (read_file_str(spath, &src_orig)) {
+                    std::string src_upd = src_orig;
+                    replace_default_ttl(src_upd, "0", &src_upd);
+                    const std::string stmp = spath + ".tmp";
+                    {
+                        std::ofstream sout(stmp, std::ios::binary | std::ios::trunc);
+                        if (sout) {
+                            sout.write(src_upd.data(), (std::streamsize)src_upd.size());
+                            sout.flush();
+                        }
+                    }
+                    std::filesystem::rename(stmp, spath, ec);
+                }
+            }
+            current_ttl = "0";
+            changes["default_ttl"] = "0";
+        }
+
+        if (body.value("enable_telemetry", false)) {
+            std::string terr;
+            telemetry_.configure({ { "enabled", true } }, &terr);
+            changes["telemetry_enabled"] = true;
+        }
+
+        json st = load_setup_state();
+        if (body.value("apply_ttl", false) || body.value("enable_telemetry", false))
+            st["applied_defaults"] = true;
+        if (body.contains("completed") && body["completed"].is_boolean()) {
+            const bool done = body["completed"].get<bool>();
+            st["completed"] = done;
+            if (done) {
+                const std::time_t now = std::time(nullptr);
+                std::tm utc{};
+                gmtime_r(&now, &utc);
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                              utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                              utc.tm_hour, utc.tm_min, utc.tm_sec);
+                st["completed_at"] = std::string(buf);
+            }
+        } else if (body.value("mark_complete", false)) {
+            st["completed"] = true;
+            const std::time_t now = std::time(nullptr);
+            std::tm utc{};
+            gmtime_r(&now, &utc);
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                          utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                          utc.tm_hour, utc.tm_min, utc.tm_sec);
+            st["completed_at"] = std::string(buf);
+            changes["setup_completed"] = true;
+        }
+        save_setup_state(st, nullptr);
+        if (!changes.empty()) telemetry_.record_setting_change("", changes);
+
+        return ok({
+            { "ok", true },
+            { "state", std::move(st) },
+            { "default_ttl", current_ttl },
+            { "telemetry", telemetry_.status_json() },
         });
     });
 }

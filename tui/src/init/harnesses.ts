@@ -17,46 +17,99 @@ export interface FleetEndpoint {
  * provider. Mirrors exactly what the manual setup proved out — keyless resolution requires
  * the named entry, the provider plugin is a separate user-level install step. */
 export function mergeHermesConfig(existing: string | null, ep: FleetEndpoint): string {
-  const name = ep.displayName ?? "Empyrean mesh fleet"
+  const name = ep.displayName ?? "Empyrean Fleet"
+  const block = [
+    "  empyrean:",
+    `    name: ${name}`,
+    `    base_url: ${ep.baseUrl}`,
+    "    api_key: empyrean-keyless",
+    `    default_model: ${ep.model}`,
+    "    models_discovered: true",
+  ]
   if (!existing) {
     return [
       "model:",
       `  default: "${ep.model}"`,
-      '  provider: "empyrean"',
-      `  base_url: "${ep.baseUrl}"`,
+      "  provider: custom:empyrean",
+      `  base_url: ${ep.baseUrl}`,
       "",
       "providers:",
-      "  empyrean:",
-      `    api: ${ep.baseUrl}`,
-      `    name: ${name}`,
-      `    default_model: ${ep.model}`,
+      ...block,
       "",
     ].join("\n")
   }
-  let src = existing
-  const lines = src.split("\n")
-  // ensure the empyrean providers entry exists
-  if (!/^\s+empyrean:\s*$/m.test(src)) {
-    const providersIdx = lines.findIndex((l) => /^providers:\s*$/.test(l))
-    const entry = ["  empyrean:", `    api: ${ep.baseUrl}`, `    name: ${name}`, `    default_model: ${ep.model}`]
-    if (providersIdx >= 0) {
-      lines.splice(providersIdx + 1, 0, ...entry)
-    } else {
-      lines.push("", "providers:", ...entry)
+  const lines = existing.split("\n")
+  let section = ""
+  let providersIdx = -1
+  let empStart = -1
+  let empEnd = -1
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!
+    const s = raw.trim()
+    if (!s || s.startsWith("#")) continue
+    if (raw[0] !== " " && raw[0] !== "\t") {
+      const head = s.split("#", 1)[0]!.trim()
+      if (empStart >= 0 && empEnd < 0) empEnd = i
+      section = head.endsWith(":") ? head.slice(0, -1) : ""
+      if (section === "providers") providersIdx = i
+      continue
     }
-    src = lines.join("\n")
-  }
-  // repoint the top-level model: section — the two keys we own, line-anchored
-  const repoint = (key: string, value: string): void => {
-    const re = new RegExp(`^(  ${key}: ).*$`, "m")
-    if (re.test(src)) {
-      src = src.replace(re, `$1"${value}"`)
+    if (section === "providers" && raw.startsWith("  ") && !raw.startsWith("    ")) {
+      if (empStart >= 0 && empEnd < 0) empEnd = i
+      const head = s.split("#", 1)[0]!.trim()
+      if (head === "empyrean:") empStart = i
     }
   }
-  repoint("provider", "empyrean")
-  repoint("base_url", ep.baseUrl)
-  repoint("default", ep.model)
-  return src
+  if (empStart >= 0 && empEnd < 0) empEnd = lines.length
+  if (empStart >= 0) {
+    lines.splice(empStart, empEnd - empStart, ...block)
+  } else if (providersIdx >= 0) {
+    lines.splice(providersIdx + 1, 0, ...block)
+  } else {
+    lines.push("", "providers:", ...block)
+  }
+
+  let modelIdx = -1
+  let inModel = false
+  let seenDefault = false
+  let seenProvider = false
+  let seenBase = false
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!
+    const s = raw.trim()
+    if (!s || s.startsWith("#")) continue
+    if (raw[0] !== " " && raw[0] !== "\t") {
+      const head = s.split("#", 1)[0]!.trim()
+      inModel = head === "model:"
+      if (inModel) modelIdx = i
+      continue
+    }
+    if (inModel && raw.startsWith("  ") && !raw.startsWith("    ")) {
+      const colon = s.indexOf(":")
+      if (colon < 0) continue
+      const key = s.slice(0, colon).trim()
+      if (key === "default") {
+        lines[i] = `  default: "${ep.model}"`
+        seenDefault = true
+      } else if (key === "provider") {
+        lines[i] = "  provider: custom:empyrean"
+        seenProvider = true
+      } else if (key === "base_url") {
+        lines[i] = `  base_url: ${ep.baseUrl}`
+        seenBase = true
+      }
+    }
+  }
+  if (modelIdx >= 0) {
+    const add: string[] = []
+    if (!seenDefault) add.push(`  default: "${ep.model}"`)
+    if (!seenProvider) add.push("  provider: custom:empyrean")
+    if (!seenBase) add.push(`  base_url: ${ep.baseUrl}`)
+    if (add.length) lines.splice(modelIdx + 1, 0, ...add)
+  } else {
+    lines.unshift("model:", `  default: "${ep.model}"`, "  provider: custom:empyrean", `  base_url: ${ep.baseUrl}`, "")
+  }
+  return lines.join("\n")
 }
 
 /* ---------- opencode ---------- */

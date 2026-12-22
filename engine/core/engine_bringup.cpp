@@ -2647,6 +2647,14 @@ int Engine::plan() {
                     on_card[i].statics -= tower_pin_bytes(wfs[i], emb_at);
             }
             vram_budget_need(on_card, &ask.need, &ask.want);
+            if (cfg_.placement == "layer_offload" && cfg_.host_pool_mib > 0) {
+                std::vector<VramFacts> on_card_need = on_card;
+                const int64_t pool_bytes = cfg_.host_pool_mib * (int64_t)(1024 * 1024);
+                for (auto& f : on_card_need)
+                    f.statics = std::max<int64_t>(0, f.statics - pool_bytes);
+                int64_t dummy_want = 0;
+                vram_budget_need(on_card_need, &ask.need, &dummy_want);
+            }
             for (const VramFacts& f : facts) {
                 ask.kv_fixed = std::max(ask.kv_fixed, f.kv_fixed);
                 ask.kv_ceiling = std::max(ask.kv_ceiling, f.kv_ceiling);

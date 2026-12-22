@@ -601,13 +601,15 @@ cmd_start() {
   fi
 
   local api_key_set=0
+  local fleet_src_env=()
+  [[ -n "$base_yaml" ]] && fleet_src_env=("EMPYREAN_FLEET_SOURCE=$base_yaml")
   if [[ -n "$api_key" ]]; then
     api_key_set=1
     echo "Starting radiance ($target) on ${display_desc} (api-key-env: RADIANCE_API_KEY)..."
-    RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null 200>&- >"$LOG_FILE" 2>&1 &
+    RADIANCE_API_KEY="$api_key" RADIANCE_HOME="$RADIANCE_HOME" EMPYREAN_STATE_DIR="$STATE_DIR" "${fleet_src_env[@]}" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null 200>&- >"$LOG_FILE" 2>&1 &
   else
     echo "Starting empyrean ($target) on ${display_desc}..."
-    env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null 200>&- >"$LOG_FILE" 2>&1 &
+    env -u RADIANCE_API_KEY RADIANCE_HOME="$RADIANCE_HOME" EMPYREAN_STATE_DIR="$STATE_DIR" "${fleet_src_env[@]}" nohup "$RADIANCE_BIN" --config "$RUNTIME_YAML" </dev/null 200>&- >"$LOG_FILE" 2>&1 &
   fi
   local pid=$!
   echo "$pid" >"$PID_FILE"

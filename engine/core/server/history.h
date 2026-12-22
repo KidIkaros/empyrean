@@ -59,6 +59,9 @@ public:
     std::string model_body(const std::string& id, double since) const;
     std::string fleet_body(double since) const;
 
+    /* Drain newly completed request records queued for local telemetry export. */
+    std::vector<json> take_finished_requests();
+
     using Row = std::vector<std::pair<std::string, double>>;
     /* The row two consecutive /stats objects of one model yield (`prev` null for the first, `dt`
      * the seconds between them). Exposed for the tests. */
@@ -85,10 +88,11 @@ private:
         std::deque<json>            finished;
         std::string                 latest;     /* the latest /stats text; empty while not open */
     };
-    void track_requests(Model& m, const json& stats, double t);
+    void track_requests(const std::string& model_id, Model& m, const json& stats, double t);
 
     mutable std::mutex           mu_;
     std::map<std::string, Model> models_;
+    std::deque<json>             telemetry_queue_;
     Series                       fleet_;
     /* The latest fleet sample's per-card figures and each model's cards, so a model's own rows can
      * carry its cards' figures: /history?model= answers where the fleet's admin routes do not. */

@@ -103,6 +103,7 @@ Hub, conversion & tuning:
   empyrean add <repo|path>              Pre-flight physics -> install/convert -> measured tune
   empyrean add <repo|path> --plan-only  Honest fit, Dense-vs-MoE & speed advice before downloading
   empyrean tune <model>                 Real measured auto-tune (rad-tune + A/B hillclimb + smell test)
+  empyrean tune --all [--dry-run]       Audit or batch-retune all fleet models (incl. ctx-expand)
   empyrean tune <model> --fast          Instant static estimate (no GPU benchmark)
   empyrean audit <model>                Security audit (garak agent pack or built-in quick probes)
   empyrean evolve profile -m <rad>      Profile slowest libr4d HIP ops via rad-kbench
@@ -117,6 +118,8 @@ Harness & remote access:
   empyrean connect <url> [--local-aux]  Wire Hermes/OMH & clear stale context caches
   empyrean omh [opts]                   Launch Hermes against the fleet
   empyrean tunnel status|serve|connect  Optional mesh tunnel controls
+  empyrean telemetry [report|on|off|note|export|clear]  Local alpha-tester telemetry
+  empyrean setup [--json] [--wire] [--apply] [--dry-run]  Onboarding, recommendations & harness wiring
   empyrean --legacy-tui                 Open the legacy terminal UI (deprecated)
   empyrean --version                    Version`
 }
@@ -1363,6 +1366,245 @@ export async function cmdAutotune(cfg: RadTuiUserConfig, args: string[]): Promis
   })
 }
 
+async function cmdTelemetry(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
+  const sub = (args[0] || "report").toLowerCase()
+  const jsonOut = args.includes("--json")
+  const baseUrl = `http://127.0.0.1:${cfg.port || 8098}`
+  const home = process.env.HOME || ""
+  const fallbackPaths = [
+    process.env.EMPYREAN_TELEMETRY_DIR ? pathJoin(process.env.EMPYREAN_TELEMETRY_DIR, "alpha-events.jsonl") : "",
+    process.env.EMPYREAN_STATE_DIR ? pathJoin(process.env.EMPYREAN_STATE_DIR, "telemetry", "alpha-events.jsonl") : "",
+    pathJoin(home, ".cache", "empyrean", "rx9060xt", "telemetry", "alpha-events.jsonl"),
+    pathJoin(home, ".cache", "empyrean", "telemetry", "alpha-events.jsonl"),
+  ].filter(Boolean)
+
+  if (sub === "on" || sub === "off") {
+    const enabled = sub === "on"
+    try {
+      const resp = await fetch(`${baseUrl}/admin/telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      })
+      if (!resp.ok) {
+        console.error(`Failed (${resp.status}): ${await resp.text()}`)
+        return 1
+      }
+      console.log(`Alpha telemetry ${enabled ? "ENABLED" : "PAUSED"} (local-only, zero prompts/keys).`)
+      return 0
+    } catch (e) {
+      console.error(`Could not reach ${baseUrl}/admin/telemetry: ${e instanceof Error ? e.message : String(e)}`)
+      return 1
+    }
+  }
+
+  if (sub === "note") {
+    let tag = "general"
+    let model = ""
+    let rating = "note"
+    const words: string[] = []
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i]
+      if (a === "--tag" && args[i + 1]) { tag = args[++i]; continue }
+      if (a === "--model" && args[i + 1]) { model = args[++i]; continue }
+      if (a === "--rating" && args[i + 1]) { rating = args[++i]; continue }
+      words.push(a)
+    }
+    const note = words.join(" ").trim()
+    if (!note) {
+      console.error('Usage: empyrean telemetry note "<text>" [--tag <tag>] [--model <id>] [--rating up|down|note]')
+      return 1
+    }
+    try {
+      const resp = await fetch(`${baseUrl}/admin/telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feedback: { rating, tag, model, note } }),
+      })
+      if (!resp.ok) {
+        console.error(`Failed (${resp.status}): ${await resp.text()}`)
+        return 1
+      }
+      console.log(`Logged alpha feedback [${tag}]${model ? ` (${model})` : ""}: ${note}`)
+      return 0
+    } catch (e) {
+      console.error(`Could not reach ${baseUrl}/admin/telemetry: ${e instanceof Error ? e.message : String(e)}`)
+      return 1
+    }
+  }
+
+  if (sub === "export") {
+    const outPath = args[1] || pathJoin(process.cwd(), "empyrean-alpha-telemetry.jsonl")
+    try {
+      const resp = await fetch(`${baseUrl}/admin/telemetry/export`)
+      if (resp.ok) {
+        const text = await resp.text()
+        fsWrite(outPath, text, "utf-8")
+        console.log(`Exported telemetry JSONL (${text.length} bytes) -> ${outPath}`)
+        return 0
+      }
+    } catch {
+      // fall back to offline copy
+    }
+    for (const p of fallbackPaths) {
+      if (fsExists(p)) {
+        const text = readFileSync(p, "utf-8")
+        fsWrite(outPath, text, "utf-8")
+        console.log(`Exported offline telemetry JSONL from ${p} (${text.length} bytes) -> ${outPath}`)
+        return 0
+      }
+    }
+    console.error("No live server or local alpha-events.jsonl found to export.")
+    return 1
+  }
+
+  if (sub === "clear") {
+    try {
+      const resp = await fetch(`${baseUrl}/admin/telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "clear" }),
+      })
+      if (!resp.ok) {
+        console.error(`Failed (${resp.status}): ${await resp.text()}`)
+        return 1
+      }
+      console.log("Cleared local alpha telemetry logs.")
+      return 0
+    } catch (e) {
+      console.error(`Could not reach ${baseUrl}/admin/telemetry: ${e instanceof Error ? e.message : String(e)}`)
+      return 1
+    }
+  }
+
+  // report / status (online first, offline fallback)
+  try {
+    const resp = await fetch(`${baseUrl}/admin/telemetry`)
+    if (resp.ok) {
+      const data = await resp.json() as {
+        config: { enabled: boolean; tester_id: string; path: string; bytes: number; sample_interval_s: number }
+        window: { sessions: number; requests: number; total_output_tokens: number; loads: number; failures: number; setting_changes: number; feedback_count: number; total_events: number }
+        models: Array<{ id: string; requests: number; avg_decode_tps: number; p95_decode_tps: number; avg_ttft_s: number; max_ctx_tokens: number; avg_draft_accept_pct: number; loads: number; failures: number }>
+        recent_errors: Array<{ iso?: string; model?: string; error?: string }>
+        recent_feedback: Array<{ iso?: string; tag?: string; model?: string; note?: string }>
+      }
+      if (jsonOut) {
+        console.log(JSON.stringify(data, null, 2))
+        return 0
+      }
+      console.log(`Empyrean Alpha Telemetry — tester=${data.config.tester_id} (${data.config.enabled ? "ON" : "OFF"}, hb=${data.config.sample_interval_s}s)`)
+      console.log(`File:   ${data.config.path} (${data.config.bytes} bytes, ${data.window.total_events} events)`)
+      console.log(`Window: ${data.window.sessions} sessions · ${data.window.requests} reqs · ${data.window.total_output_tokens} out tok · ${data.window.loads} loads / ${data.window.failures} fails · ${data.window.setting_changes} setting edits · ${data.window.feedback_count} notes`)
+      if (data.models.length > 0) {
+        console.log("\nModels:")
+        for (const m of data.models) {
+          console.log(`  - ${m.id}: ${m.requests} reqs | avg ${m.avg_decode_tps} / p95 ${m.p95_decode_tps} tok/s | ttft ${m.avg_ttft_s}s | peak ctx ${m.max_ctx_tokens} | draft ${m.avg_draft_accept_pct}% | loads ${m.loads}/${m.failures} fails`)
+        }
+      }
+      if (data.recent_errors.length > 0) {
+        console.log("\nRecent Failures:")
+        for (const e of data.recent_errors.slice(0, 5)) console.log(`  - [${e.iso || ""}] ${e.model || "?"}: ${e.error || "failed"}`)
+      }
+      if (data.recent_feedback.length > 0) {
+        console.log("\nRecent Feedback:")
+        for (const f of data.recent_feedback.slice(0, 5)) console.log(`  - [${f.tag || "note"}]${f.model ? ` ${f.model}:` : ""} ${f.note || ""}`)
+      }
+      return 0
+    }
+  } catch {
+    // offline fallback below
+  }
+
+  for (const p of fallbackPaths) {
+    if (!fsExists(p)) continue
+    const lines = readFileSync(p, "utf-8").split("\n").filter(Boolean)
+    if (jsonOut) {
+      console.log(JSON.stringify({ offline: true, path: p, events: lines.length }, null, 2))
+    } else {
+      console.log(`Empyrean Alpha Telemetry (offline) — ${p} (${lines.length} event(s))`)
+      for (const l of lines.slice(-10)) console.log(`  ${l}`)
+    }
+    return 0
+  }
+
+  console.error("No live fleet server or local alpha-events.jsonl found.")
+  return 1
+}
+
+async function cmdSetup(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
+  const baseUrl = `http://127.0.0.1:${cfg.port || 8098}`
+  const jsonOut = args.includes("--json")
+  const doWire = args.includes("--wire")
+  const doApply = args.includes("--apply")
+  const dryRun = args.includes("--dry-run")
+
+  try {
+    if (doApply) {
+      const resp = await fetch(`${baseUrl}/admin/setup/apply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apply_ttl: true, enable_telemetry: true, mark_complete: true }),
+      })
+      if (!resp.ok) {
+        console.error(`Failed applying defaults (${resp.status}): ${await resp.text()}`)
+        return 1
+      }
+      console.log("Applied recommended defaults (TTL = Never, Alpha Telemetry = ON) and marked setup complete.")
+    }
+    if (doWire) {
+      const resp = await fetch(`${baseUrl}/admin/setup/wire`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: dryRun, model: "active" }),
+      })
+      if (!resp.ok) {
+        console.error(`Failed wiring harnesses (${resp.status}): ${await resp.text()}`)
+        return 1
+      }
+      const res = await resp.json() as { results: Array<{ id: string; ok: boolean; message?: string }> }
+      for (const r of res.results) {
+        console.log(`  [${r.ok ? "OK" : "SKIP"}] ${r.id}: ${r.message || ""}`)
+      }
+    }
+    const resp = await fetch(`${baseUrl}/admin/setup`)
+    if (!resp.ok) {
+      console.error(`Could not fetch ${baseUrl}/admin/setup (${resp.status}): ${await resp.text()}`)
+      return 1
+    }
+    const d = await resp.json() as {
+      hardware: { tier: string; gpu: { name?: string; arch?: string; vram_total_gib?: number; vram_free_gib?: number }; cpu_model: string; cpu_cores: number; ram_total_gib: number; disk_free_gib: number; has_kfd: boolean; has_rocm: boolean }
+      recommendations: { kv_cache_dtype: string; max_model_len_target: number; default_ttl: string }
+      harnesses: Array<{ id: string; name: string; detected: boolean; wired: boolean; auto_wire: boolean; current_url?: string }>
+      remote_commands: Array<{ label: string; command: string }>
+      checklist: Record<string, boolean>
+    }
+    if (jsonOut) {
+      console.log(JSON.stringify(d, null, 2))
+      return 0
+    }
+    console.log(`Empyrean Setup & Onboarding — ${d.hardware.tier}`)
+    console.log(`Studio UI: ${baseUrl}/#/setup`)
+    console.log(`GPU:       ${d.hardware.gpu.name || "AMD GPU"} (${d.hardware.gpu.arch || "amdgpu"}) · ${d.hardware.gpu.vram_free_gib ?? 0} / ${d.hardware.gpu.vram_total_gib ?? 0} GiB VRAM free`)
+    console.log(`Host:      ${d.hardware.cpu_model} (${d.hardware.cpu_cores} threads) · ${d.hardware.ram_total_gib} GiB RAM · ${d.hardware.disk_free_gib} GiB disk free`)
+    console.log(`Recs:      TTL=${d.recommendations.default_ttl} (Never) · KV=${d.recommendations.kv_cache_dtype} · target ctx=${d.recommendations.max_model_len_target}`)
+    console.log("\nLocal Harnesses:")
+    for (const h of d.harnesses) {
+      const badge = h.wired ? "WIRED" : h.detected ? "DETECTED" : "absent"
+      console.log(`  - [${badge.padEnd(8)}] ${h.name}${h.current_url ? ` -> ${h.current_url}` : ""}`)
+    }
+    if (d.remote_commands.length > 0) {
+      console.log("\nRemote Workstation 1-Liners:")
+      for (const rc of d.remote_commands) console.log(`  - ${rc.label}: ${rc.command}`)
+    }
+    const done = Object.entries(d.checklist).filter(([k, v]) => k !== "completed" && v).length
+    console.log(`\nReadiness: ${done}/6 checks passing${d.checklist.completed ? " (marked complete)" : ""}.`)
+    return 0
+  } catch (e) {
+    console.error(`Could not reach ${baseUrl}/admin/setup: ${e instanceof Error ? e.message : String(e)}`)
+    return 1
+  }
+}
+
 export async function cmdFit(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
   let fitFilter: FitFilterMode = "runnable"
   let sortMode: FitSortMode = "score"
@@ -1674,8 +1916,22 @@ export async function dispatchCliSubcommand(
       else if (a.startsWith("--max-experiments=")) maxExp = Number(a.slice("--max-experiments=".length)) || 0
       else if (!a.startsWith("-") && !targetArg) targetArg = a
     }
+    if (rest.includes("--all")) {
+      const hill = pathJoin(PATHS.radianceRoot, "scripts", "rad-hillclimb")
+      const pyArgs = [hill, "--all", "--fleet-yaml", PATHS.fleetYaml]
+      if (rest.includes("--dry-run")) pyArgs.push("--dry-run")
+      else pyArgs.push("--apply", "--unload-fleet", "--reload-fleet")
+      if (rest.includes("--skip-needle")) pyArgs.push("--skip-needle")
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i]!
+        if (a === "--max-experiments" && rest[i + 1]) pyArgs.push("--max-experiments", rest[++i]!)
+        else if (a.startsWith("--max-experiments=")) pyArgs.push(a)
+      }
+      const code = await runScriptCommand("python3", pyArgs)
+      return { handled: true, exitCode: code }
+    }
     if (!targetArg) {
-      console.error("Usage: empyrean tune <model.rad|model-id> [--fast] [--skip-needle] [--max-experiments N]")
+      console.error("Usage: empyrean tune <model.rad|model-id> [--fast] [--skip-needle] [--max-experiments N] | --all [--dry-run]")
       return { handled: true, exitCode: 1 }
     }
     let radPath = targetArg
@@ -1749,6 +2005,14 @@ export async function dispatchCliSubcommand(
   }
   if (cmd === "url") {
     const code = await cmdUrl(cfg)
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "setup") {
+    const code = await cmdSetup(cfg, args.slice(1))
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "telemetry") {
+    const code = await cmdTelemetry(cfg, args.slice(1))
     return { handled: true, exitCode: code }
   }
   if (cmd === "connect") {

@@ -1,7 +1,7 @@
 // Empyrean Studio — the single unified control surface for the fleet.
 // Zero API-key lockouts: no KeyDialog, no browser credential gate.
 import { useEffect } from "react"
-import { Compass, LayoutDashboard, MessageSquare, Moon, Network, ScrollText, Settings2, Sun } from "lucide-react"
+import { Compass, LayoutDashboard, MessageSquare, Moon, Network, ScrollText, Settings2, Sparkles, Sun } from "lucide-react"
 import { Logo } from "@/components/logo"
 import { StateDot, stateOf } from "@/components/bits"
 import { Button } from "@/components/ui/button"
@@ -13,7 +13,7 @@ import { useFetched } from "@/lib/fetched"
 import { fDur } from "@/lib/format"
 import { displayNameOf } from "@/lib/names"
 import { fleet, useScope } from "@/lib/store"
-import { RANGES, accessHref, chatHref, hrefOf, hubHref, logsHref, setRange, setTheme, settingsHref, useRange, useRoute, useTheme } from "@/lib/ui"
+import { RANGES, accessHref, chatHref, hrefOf, hubHref, logsHref, setRange, setTheme, settingsHref, setupHref, useRange, useRoute, useTheme } from "@/lib/ui"
 import { Notices } from "@/components/notices"
 import { wireNotices } from "@/lib/notices"
 import { ModelPage } from "@/pages/model"
@@ -23,6 +23,7 @@ import { Logs } from "@/pages/logs"
 import { Access } from "@/pages/access"
 import { ChatPage } from "@/pages/chat"
 import { HubPage } from "@/pages/hub"
+import { SetupPage } from "@/pages/setup"
 import { motion } from "motion/react"
 
 export default function App() {
@@ -50,32 +51,36 @@ export default function App() {
   const stale = scope.loaded && scope.error !== null
   wireNotices()
 
-  const pageTitle = route.chat
-    ? "Chat"
-    : route.hub
-      ? "Model Hub"
-      : route.settings
-        ? "Settings"
-        : route.logs
-          ? "Logs"
-          : route.access
-            ? "Network"
-            : shown ?? "Fleet"
+  const pageTitle = route.setup
+    ? "Setup"
+    : route.chat
+      ? "Chat"
+      : route.hub
+        ? "Model Hub"
+        : route.settings
+          ? "Settings"
+          : route.logs
+            ? "Logs"
+            : route.access
+              ? "Network"
+              : shown ?? "Fleet"
   useEffect(() => {
     document.title = `${pageTitle} · Empyrean Studio`
   }, [pageTitle])
 
-  const pageKey = route.chat
-    ? "chat"
-    : route.hub
-      ? "hub"
-      : route.settings
-        ? "settings"
-        : route.logs
-          ? "logs"
-          : route.access
-            ? "access"
-            : shown ?? "overview"
+  const pageKey = route.setup
+    ? "setup"
+    : route.chat
+      ? "chat"
+      : route.hub
+        ? "hub"
+        : route.settings
+          ? "settings"
+          : route.logs
+            ? "logs"
+            : route.access
+              ? "access"
+              : shown ?? "overview"
 
   return (
     <TooltipProvider delay={150}>
@@ -97,8 +102,13 @@ export default function App() {
                 <SidebarGroupContent>
                   <SidebarMenu>
                     <SidebarMenuItem>
-                      <SidebarMenuButton isActive={route.model === null && !route.chat && !route.hub && !route.settings && !route.logs && !route.access} render={<a href={hrefOf(null)} />}>
+                      <SidebarMenuButton isActive={route.model === null && !route.setup && !route.chat && !route.hub && !route.settings && !route.logs && !route.access} render={<a href={hrefOf(null)} />}>
                         <LayoutDashboard />Fleet
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                    <SidebarMenuItem>
+                      <SidebarMenuButton isActive={route.setup} render={<a href={setupHref} />}>
+                        <Sparkles />Setup
                       </SidebarMenuButton>
                     </SidebarMenuItem>
                     <SidebarMenuItem>
@@ -164,7 +174,7 @@ export default function App() {
             <SidebarTrigger className="-ml-1" />
             <h1 className="truncate text-sm font-medium">{pageTitle}</h1>
             <div className="ml-auto flex items-center gap-1.5">
-              {!route.chat && !route.hub && (
+              {!route.chat && !route.hub && !route.setup && (
                 <ToggleGroup value={[String(range)]} onValueChange={(v) => { if (v.length) setRange(Number(v[v.length - 1])) }} variant="outline" size="sm" aria-label="Time range">
                   {RANGES.map(([s, label]) => <ToggleGroupItem key={s} value={String(s)} className="num px-2.5 text-xs">{label}</ToggleGroupItem>)}
                 </ToggleGroup>
@@ -179,7 +189,8 @@ export default function App() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.2, ease: "easeOut" }}
             >
-              {route.chat ? <ChatPage initialModel={route.chatModel} />
+              {route.setup ? <SetupPage />
+                : route.chat ? <ChatPage initialModel={route.chatModel} />
                 : route.hub ? <HubPage />
                 : route.settings ? <Settings />
                 : route.logs ? <Logs />

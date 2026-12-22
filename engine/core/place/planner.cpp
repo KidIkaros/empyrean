@@ -654,17 +654,46 @@ int Planner::assign_layer_offload(Plan* p) {
     std::vector<int32_t> layers;
     std::map<int32_t, int64_t> bytes_of;
     std::map<int32_t, int32_t> first_of;
+    std::map<int32_t, int32_t> last_of;
     for (const MoveUnit& mu : p->units) {
-        if (mu.layer < 0) continue;
-        if (!bytes_of.count(mu.layer)) { layers.push_back(mu.layer); first_of[mu.layer] = -1; }
+        if (mu.layer < 0 || mu.preplaced()) continue;
+        if (!bytes_of.count(mu.layer)) {
+            layers.push_back(mu.layer);
+            first_of[mu.layer] = -1;
+            last_of[mu.layer] = -1;
+        }
         bytes_of[mu.layer] += mu.slot_bytes;
         int32_t& first = first_of[mu.layer];
         if (mu.first_use_op >= 0 && (first < 0 || mu.first_use_op < first)) first = mu.first_use_op;
+        int32_t& last = last_of[mu.layer];
+        if (mu.last_use_op >= 0 && mu.last_use_op > last) last = mu.last_use_op;
     }
     std::stable_sort(layers.begin(), layers.end(), [&](int32_t a, int32_t b) {
         if (first_of[a] != first_of[b]) return first_of[a] < first_of[b];
         return a < b;
     });
+    std::map<int32_t, bool> interleaved;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const int32_t a = layers[i];
+        if (first_of[a] < 0 || last_of[a] < 0) continue;
+        for (size_t j = i + 1; j < layers.size(); ++j) {
+            const int32_t b = layers[j];
+            if (first_of[b] < 0 || last_of[b] < 0) continue;
+            if (first_of[b] <= last_of[a]) {
+                interleaved[a] = true;
+                interleaved[b] = true;
+            } else {
+                break;
+            }
+        }
+    }
+    if (!interleaved.empty()) {
+        layers.erase(std::remove_if(layers.begin(), layers.end(),
+                                    [&](int32_t L) { return interleaved.count(L) != 0; }),
+                     layers.end());
+    }
+    std::map<int32_t, bool> spillable;
+    for (int32_t L : layers) spillable[L] = true;
 
     /* Reserve the staging ring before choosing the cut: a spilled layer without a host kernel is
      * staged and needs ring slots. Whether any layer lacks a host kernel is asked before the cut,
@@ -676,7 +705,7 @@ int Planner::assign_layer_offload(Plan* p) {
     bool any_stage = ssd_;
     std::map<int32_t, int64_t> stride_of;
     for (const MoveUnit& mu : p->units) {
-        if (mu.layer < 0 || mu.slab_class < 0) continue;
+        if (mu.layer < 0 || mu.slab_class < 0 || mu.preplaced() || !spillable.count(mu.layer)) continue;
         stride_of[mu.slab_class] = p->classes[(size_t)mu.slab_class].stride;
         if (!host_kernel(mu)) any_stage = true;
     }

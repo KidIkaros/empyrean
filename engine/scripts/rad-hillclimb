@@ -476,6 +476,7 @@ class BenchResult:
     gate_logprobs: list = field(default_factory=list)    # chosen-token logprobs for those tokens
     gate_logprob_status: str = "off"
     decode_texts: list = field(default_factory=list)  # sample bodies for coherence checks
+    kv_tokens_total: int = 0
     error: str = ""
 
     def summary(self):
@@ -905,6 +906,31 @@ def _ctx_vram_tradeoff_mutations(facts, cfg):
              {"max-model-len": 65536, "expert-pin-top": nxt_pin})]
 
 
+CTX_LADDER = (32768, 65536, 131072, 196608, 262144)
+
+
+def _ctx_expand_mutations(facts, cfg):
+    """Propose up to 2 upward context steps <= min(262144, n_ctx_train or 131072)."""
+    try:
+        cur = int(cfg.get("max-model-len", 0) or 0)
+    except (TypeError, ValueError):
+        cur = 0
+    cap = min(262144, int(facts.n_ctx_train or 131072))
+    steps = [s for s in CTX_LADDER if s > cur and s <= cap][:2]
+    out = []
+    for nxt in steps:
+        mut = {"max-model-len": nxt}
+        try:
+            cur_pc = int(cfg.get("prefix-cache-mib", 0) or 0)
+        except (TypeError, ValueError):
+            cur_pc = 0
+        if nxt >= 131072 and 0 < cur_pc < 1536:
+            mut["prefix-cache-mib"] = 1536
+        label = ",".join(f"{k}={v}" for k, v in mut.items())
+        out.append((label, mut))
+    return out
+
+
 def _prefix_cache_mutations(facts, cfg):
     mib = 512 if facts.n_expert > 1 else 2048
     return [(f"prefix-cache-mib={mib}", {"prefix-cache-mib": mib})]
@@ -920,6 +946,10 @@ LEVER_LADDER = [
           and int(c.get("max-model-len", 0) or 0) >= 131072,
           _ctx_vram_tradeoff_mutations,
           "lxe/kv-cache+moe: trade 128K->64K KV headroom to pin more hot experts in VRAM (doubled Qwen4-35B decode in production)"),
+    Lever("ctx-expand", "context", "lossless",
+          lambda f, c: bool(_ctx_expand_mutations(f, c)),
+          _ctx_expand_mutations,
+          "expand max-model-len toward n_ctx_train when VRAM headroom lets full-session KV fit with <3% decode regression"),
     Lever("expert-pin-top-sweep", "decode", "lossless",
           lambda f, c: f.n_expert > 1 and str(c.get("placement", "")) == "expert_tiered",
           _expert_pin_top_sweep,
@@ -1038,9 +1068,32 @@ def diagnose_smell_test(facts: ContainerFacts, cfg: dict, bench: BenchResult,
 # --------------------------------------------------------------------------- verdicts
 
 def verdict(ctl_before: BenchResult, cand: BenchResult, ctl_after: BenchResult,
-            target="decode"):
+            target="decode", target_ctx=0):
     """The acceptance rule, verbatim from the methodology: candidate must beat BOTH
-    neighbouring controls by >3% on its target metric and regress nothing else by >3%."""
+    neighbouring controls by >3% on its target metric and regress nothing else by >3%.
+    For target='context', accepts when the expanded context backs target_ctx (if KV
+    count is reported) with <=3% decode regression."""
+    if target == "context":
+        cb, ca, cd = ctl_before.decode_tps, ctl_after.decode_tps, cand.decode_tps
+        if not cb or not ca or not cd:
+            return False, "missing measurements", {}
+        kv_ok = True
+        if target_ctx and cand.kv_tokens_total > 0:
+            kv_ok = cand.kv_tokens_total >= int(target_ctx * 0.99)
+        ctl_best = max(cb, ca)
+        regression = 1.0 - cd / ctl_best
+        accept = kv_ok and regression <= 0.03
+        detail = {
+            "target_metric": "context", "ctl_before": cb, "ctl_after": ca, "candidate": cd,
+            "kv_tokens_total": cand.kv_tokens_total, "target_ctx": target_ctx,
+            "gain_pct": round((cd / ctl_best - 1.0) * 100, 1),
+            "other_regression_pct": round(regression * 100, 1),
+        }
+        if accept:
+            return True, f"ctx={target_ctx} backed, decode delta {detail['gain_pct']}% (<=3% regression)", detail
+        if not kv_ok:
+            return False, f"KV backing {cand.kv_tokens_total} < target {target_ctx}", detail
+        return False, f"decode regression {detail['other_regression_pct']}% (>3%)", detail
     metric = {"decode": "decode_tps", "prefill": "prefill_tps"}.get(target, "decode_tps")
     cb, ca = getattr(ctl_before, metric), getattr(ctl_after, metric)
     cd = getattr(cand, metric)
@@ -1694,6 +1747,34 @@ def selftest():
     check("expert-pin-top-sweep applies to tiered MoE", "expert-pin-top-sweep" in moe_app, str(moe_app))
     check("ctx-vram-tradeoff applies to 128K tiered MoE", "ctx-vram-tradeoff" in moe_app, str(moe_app))
 
+    # ctx-expand lever: steps upward within n_ctx_train and bumps prefix-cache-mib at >=131072
+    expand_facts = ContainerFacts(path="/x", size_bytes=8 * 10 ** 9, arch="gemma4",
+                                  full_attn_layers=20, n_ctx_train=262144, has_draft=False)
+    exp_muts = _ctx_expand_mutations(expand_facts, {"max-model-len": 65536, "prefix-cache-mib": 512})
+    check("ctx-expand proposes 131072 and 196608",
+          [m["max-model-len"] for _, m in exp_muts] == [131072, 196608], str(exp_muts))
+    check("ctx-expand raises small prefix-cache-mib at >=128K",
+          exp_muts[0][1].get("prefix-cache-mib") == 1536, str(exp_muts))
+    exp_cap = _ctx_expand_mutations(
+        ContainerFacts(path="/x", size_bytes=4 * 10 ** 9, arch="tiny", n_ctx_train=65536),
+        {"max-model-len": 65536},
+    )
+    check("ctx-expand stops at n_ctx_train", exp_cap == [], str(exp_cap))
+    ok_ctx, _, _ = verdict(
+        BenchResult(decode_tps=100.0),
+        BenchResult(decode_tps=98.0, kv_tokens_total=131152),
+        BenchResult(decode_tps=99.0),
+        target="context", target_ctx=131072,
+    )
+    check("ctx-expand verdict accepts full KV with <=3% regression", ok_ctx)
+    bad_ctx, _, _ = verdict(
+        BenchResult(decode_tps=100.0),
+        BenchResult(decode_tps=98.0, kv_tokens_total=109000),
+        BenchResult(decode_tps=99.0),
+        target="context", target_ctx=131072,
+    )
+    check("ctx-expand verdict rejects under-backed KV", not bad_ctx)
+
     # sybil smell test: catch 30B dense 11 tok/s PCIe spill and pass healthy run
     muse_dense = ContainerFacts(path="/x", size_bytes=16 * 10 ** 9, arch="muse",
                                 full_attn_layers=13, has_vision=True, has_draft=False)
@@ -1881,6 +1962,100 @@ def selftest():
 
 # ----------------------------------------------------------------------------- main
 
+def list_fleet_models(fleet_path):
+    """Return list of (name, model_path, cfg_dict) for real (non-virtual) entries in fleet.yaml."""
+    if not os.path.exists(fleet_path):
+        return []
+    with open(fleet_path) as f:
+        lines = f.read().splitlines()
+    in_models = False
+    cur_name = None
+    cur_lines = []
+    sections = []
+    for line in lines:
+        if line and line[0] not in (" ", "\t", "#"):
+            if cur_name:
+                sections.append((cur_name, cur_lines))
+                cur_name = None
+                cur_lines = []
+            in_models = line.split("#", 1)[0].strip() == "models:"
+            continue
+        if not in_models:
+            continue
+        m_head = re.match(r"^  ([a-zA-Z0-9._-]+):\s*(?:#.*)?$", line)
+        if m_head:
+            if cur_name:
+                sections.append((cur_name, cur_lines))
+            cur_name = m_head.group(1)
+            cur_lines = []
+        elif cur_name is not None:
+            cur_lines.append(line)
+    if cur_name:
+        sections.append((cur_name, cur_lines))
+    out = []
+    for name, body in sections:
+        model_path = ""
+        is_pool = False
+        for l in body:
+            m_p = re.match(r"^    model:\s*(\S.*?)\s*(?:#.*)?$", l)
+            if m_p:
+                model_path = interpolate_vars(m_p.group(1).strip().strip('"').strip("'"))
+            if re.match(r"^    pool:", l):
+                is_pool = True
+        if is_pool or not model_path:
+            continue
+        out.append((name, model_path, read_fleet_entry(fleet_path, name)))
+    return out
+
+
+def run_all_audit(args):
+    entries = list_fleet_models(args.fleet_yaml)
+    if not entries:
+        print(f"No real model entries found in {args.fleet_yaml}")
+        return 1
+    print(f"rad-hillclimb --all ({'dry-run audit' if args.dry_run else 'batch retune'}): {args.fleet_yaml}\n")
+    print(f"{'MODEL':36s} {'CUR_CTX':>8s} {'TRAINED':>8s} {'DRAFT':>5s}  PENDING LEVERS")
+    print("-" * 105)
+    todo = []
+    for name, path, cfg in entries:
+        if not os.path.exists(path):
+            print(f"{name:36s} {str(cfg.get('max-model-len', 0)):>8s} {'(miss)':>8s} {'-':>5s}  file missing: {path}")
+            continue
+        try:
+            facts = read_container(path)
+        except Exception as e:
+            print(f"{name:36s} {str(cfg.get('max-model-len', 0)):>8s} {'(err)':>8s} {'-':>5s}  {e}")
+            continue
+        cur_ctx = int(cfg.get("max-model-len", 0) or 0)
+        pending = [lv.name for lv in LEVER_LADDER if lv.applies(facts, cfg)]
+        draft_s = "yes" if facts.has_draft else "no"
+        print(f"{name:36s} {cur_ctx:>8d} {facts.n_ctx_train:>8d} {draft_s:>5s}  {', '.join(pending) or '(none)'}")
+        if pending:
+            todo.append((name, path, pending))
+    print(f"\n{len(todo)}/{len(entries)} model(s) have pending optimization levers.")
+    if args.dry_run or not todo:
+        return 0
+    rc_any = 0
+    for name, path, _ in todo:
+        print(f"\n=== Batch retuning {name} ===")
+        cmd = [sys.executable, __file__, "--model", path, "--model-name", name,
+               "--fleet-yaml", args.fleet_yaml]
+        if args.max_experiments:
+            cmd += ["--max-experiments", str(args.max_experiments)]
+        if args.skip_needle:
+            cmd += ["--skip-needle"]
+        if args.apply:
+            cmd += ["--apply"]
+        if args.unload_fleet:
+            cmd += ["--unload-fleet"]
+        if args.reload_fleet:
+            cmd += ["--reload-fleet"]
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            rc_any = r.returncode
+    return rc_any
+
+
 def main():
     ap = argparse.ArgumentParser(description="hill-climb a radiance model config on this machine")
     ap.add_argument("--model", help="path to the .rad container")
@@ -1914,14 +2089,18 @@ def main():
     ap.add_argument("--run-rad-tune", action="store_true", help="run rad-tune --cold-vram before baseline measurement")
     ap.add_argument("--reload-fleet", action="store_true", help="POST /admin/reload on :8098 after applying to fleet.yaml")
     ap.add_argument("--apply", action="store_true", help="patch the winner into fleet.yaml")
+    ap.add_argument("--all", action="store_true", help="audit (or batch-retune) all real models in --fleet-yaml")
+    ap.add_argument("--dry-run", action="store_true", help="with --all, print the audit table without running GPU benchmarks")
     ap.add_argument("--fleet-yaml", default=os.path.join(DEPLOY_DIR, "fleet.yaml"))
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
     if args.selftest:
         sys.exit(selftest())
+    if args.all:
+        sys.exit(run_all_audit(args))
     if not args.model:
-        ap.error("--model is required")
+        ap.error("--model is required (or pass --all)")
     try:
         sys.stdout.reconfigure(line_buffering=True)
     except (AttributeError, io.UnsupportedOperation):
@@ -2263,7 +2442,8 @@ def main():
                     exp_memory.append("verdict", exp_memory.verdict_record(
                         lever, mutation, False, detail, best_cfg, cand_cfg))
                     continue
-                ok, why, detail = verdict(ctl_b, cand, ctl_a, lever.target)
+                ok, why, detail = verdict(ctl_b, cand, ctl_a, lever.target,
+                                          target_ctx=int(cand_cfg.get("max-model-len", 0) or 0))
                 print(f"  verdict: {'ACCEPTED' if ok else 'rejected'} — {why}")
                 fidelity_step = compare_gate_fidelity(ctl_b, cand)
                 if fidelity_step.get("logprob_status") == "ok":
