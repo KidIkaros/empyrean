@@ -5508,6 +5508,31 @@ void Fleet::add_routes() {
         if (!r.second.empty()) return bad(q, 400, "reload refused: " + r.second);
         return ok(*out);
     });
+    /* ---- Empyrean Studio: server-side Hugging Face search proxy (keeps CSP connect-src 'self') ---- */
+    front_.route("GET", "/admin/hf/search", [this, guard, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        std::string query = "radiance";
+        if (auto it = q.query.find("q"); it != q.query.end() && !it->second.empty()) {
+            query = it->second;
+        }
+        if (query.size() > 128) query.resize(128);
+        for (char c : query) {
+            if ((unsigned char)c < 0x20 || c == 0x7f)
+                return bad(q, 400, "query contains disallowed control characters");
+        }
+        const std::string scripts = empyrean_scripts_dir();
+        if (scripts.empty())
+            return bad(q, 500, "could not locate engine scripts directory");
+        std::string out;
+        int rc = -1;
+        if (!run_exec_capture({ "python3", scripts + "/rad-hf-search", query, "24" }, 15000, &out, &rc))
+            return bad(q, 504, "Hugging Face search timed out");
+        const json parsed = json::parse(out, nullptr, false);
+        if (rc != 0 || parsed.is_discarded() || !parsed.is_array())
+            return bad(q, 502, "Hugging Face search failed (exit " + std::to_string(rc) + "): " + out.substr(0, 240));
+        return server::HttpResponse::json_body(200, parsed.dump());
+    });
+
     /* ---- Empyrean Studio: onboard / convert / measured auto-tune routes ---- */
     front_.route("POST", "/admin/onboard/plan", [this, guard, bad](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;

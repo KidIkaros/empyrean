@@ -128,32 +128,7 @@ export const HUB_PRESETS: HubPreset[] = [
 
 export async function searchHuggingFace(query: string, signal?: AbortSignal): Promise<HfRepoSummary[]> {
   const q = query.trim() || "radiance"
-  const url = `https://huggingface.co/api/models?search=${encodeURIComponent(q)}&sort=downloads&direction=-1&limit=24`
-  const r = await fetch(url, { signal })
-  if (!r.ok) throw new Error(`Hugging Face API returned ${r.status}`)
-  const data = (await r.json()) as Array<{
-    id?: string
-    downloads?: number
-    likes?: number
-    lastModified?: string
-    tags?: string[]
-  }>
-  return data
-    .filter((d) => typeof d.id === "string" && d.id.length > 0)
-    .map((d) => {
-      const id = d.id!
-      const tags = Array.isArray(d.tags) ? d.tags : []
-      const lower = id.toLowerCase()
-      return {
-        id,
-        downloads: typeof d.downloads === "number" ? d.downloads : 0,
-        likes: typeof d.likes === "number" ? d.likes : 0,
-        lastModified: d.lastModified,
-        tags,
-        isRad: lower.includes("rad") || lower.includes("iq8r") || lower.includes("iqr-v4") || lower.includes("iq4r") || lower.includes("exl3") || tags.includes("radiance"),
-        isGguf: lower.includes("gguf") || tags.includes("gguf"),
-      }
-    })
+  return api<HfRepoSummary[]>(`admin/hf/search?q=${encodeURIComponent(q)}`, { signal })
 }
 
 export function pullCommandFor(repoId: string): string {

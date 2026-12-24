@@ -505,7 +505,7 @@ export function HubPage() {
 
           {hfError ? (
             <div className="rounded-lg border border-warn/40 bg-warn/10 p-3 text-xs text-muted-foreground">
-              Could not reach Hugging Face from this browser ({hfError}). Installed fleet controls above still work offline.
+              Could not reach Hugging Face via Empyrean server ({hfError}). Installed fleet controls above still work offline.
             </div>
           ) : loading ? (
             <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">

@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest"
-import { convertCommandFor, estimateFit, pullCommandFor, storageTierOf } from "../hub"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { convertCommandFor, estimateFit, pullCommandFor, searchHuggingFace, storageTierOf } from "../hub"
 
 describe("storageTierOf", () => {
   it("prefers explicit metadata.storage", () => {
@@ -50,5 +50,28 @@ describe("CLI command builders", () => {
   it("builds add and convert commands", () => {
     expect(pullCommandFor("org/my-model")).toBe("empyrean add org/my-model")
     expect(convertCommandFor("org/My-Model")).toContain("rad-convert")
+  })
+})
+
+describe("searchHuggingFace", () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it("queries the server-side admin/hf/search proxy instead of huggingface.co directly", async () => {
+    vi.stubGlobal("location", { origin: "http://127.0.0.1:8098", href: "http://127.0.0.1:8098/" })
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([{ id: "StillDeadcode/qwen3.8-27b-iqr-v4", downloads: 120, likes: 5, tags: ["radiance"], isRad: true, isGguf: false }]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+    const rows = await searchHuggingFace("qwen 4")
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const calledUrl = String(fetchMock.mock.calls[0][0])
+    expect(calledUrl).toContain("admin/hf/search?q=qwen%204")
+    expect(calledUrl).not.toContain("huggingface.co")
+    expect(rows[0].id).toBe("StillDeadcode/qwen3.8-27b-iqr-v4")
   })
 })
