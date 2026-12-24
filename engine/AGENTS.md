@@ -454,6 +454,13 @@ which is how the box's own LAN address passes). Production carries `192.168.1.0/
   in rx9060xt-serve.sh is_alive and radtui isPidAlive, regression-tested in radtui.
 - qwen38 probes: reasoning tokens consume max_tokens — a 30-token probe with reasoning on
   returns EMPTY content. For short programmatic probes always pass reasoning_effort: none.
+- project scoping exists (2026-12-23, commit 5b7c2976): entries archived under a harness
+  system-prompt working-directory declaration are scoped to that repo (git-toplevel key),
+  cross-project bleed is filtered at retrieval, radiance_memory.global_tier:true restores
+  unscoped recall, pre-existing rows stay global. Detection reads ONLY explicit cwd
+  declarations in system messages — a path in conversation text is never a scope. If the
+  sidecar is ever re-enabled this is the isolation primitive; OMH remains the production
+  memory path.
 - the memory store is a sqlite file — verification/test pollution is cleaned with
   `rad-memory forget <namespace> --yes`; check `SELECT namespace, content FROM entries`
   before assuming any entry is real user data.
@@ -745,6 +752,11 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
 - unsupported is reserved for genuinely-unsupported containers (dtype/kernel/schema);
   it was previously misapplied to memory verdicts, which also misread as permanent
   in the retry logic.
+- CARD RENDERING (2026-12-23): pinned_conflict/insufficient_memory render the model
+  COLD, never failed, on /v1/models and /admin/fleet — the model is healthy, red means
+  breakage again. The rendering is display-only (shown_state in front.cpp, the same
+  shaping in Fleet::status); the retry window and the waiters' refusal still read the
+  front's raw state, and the card keeps the refusal detail in its error fields.
 
 ## Fleet supervision — empyrean-fleet.service (2026-12-20)
 
@@ -765,6 +777,29 @@ and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
   also repointed — it still referenced the scratch tree.
 - empyrean-memory.service now also runs from the monorepo WorkingDirectory
   (/home/mo/projects/empyrean/engine); the scratch tree must not be load-bearing.
+
+## Serving-surface truths (2026-12-23, commits 6e156acd / 37398d9c)
+
+- Cold-load heartbeats carry progress: a streaming request waiting through a load gets
+  ': loading model X (reading weights 9.01 GiB of 19.23 GiB)' at keepalive cadence —
+  Front::set_progress_hook fed by Fleet::load_progress_text off the engine's
+  load-progress atomics; virtual ids resolve to the member mid-load. Non-streaming
+  requests are unchanged (they cannot emit mid-response anyway).
+- context_length_exceeded is pre-flight and structured: HTTP 400 in milliseconds with
+  n_prompt_tokens AND n_ctx — the scheduler's true per-sequence bound (pool_tokens_ when
+  the KV cache sizes below the configured context, else the ceiling), exposed through
+  IScheduler::sequence_capacity. Clients auto-compact against n_ctx; never compact to
+  the configured max-model-len blindly, the pool can be the tighter bound.
+
+## intel_iommu=pt — prepared, awaiting an operator reboot (2026-12-23)
+
+The fleet's own startup report measures IOMMU translation (DMA-FQ, 4 KiB pages) at
+10-21% of prefill cost on host-pooled MoE models — qwen4 streams 8.99 GiB of pooled
+experts across PCIe every step. `~/intel-iommu-pt-setup.sh` (sudo, idempotent, tested
+logic) adds intel_iommu=pt to GRUB_CMDLINE_LINUX_DEFAULT and update-grubs; it does NOT
+reboot — the operator picks the moment. The box's amd_iommu=off is a no-op on the Intel
+i5-14400F and stays. Verify post-reboot: /proc/cmdline carries the param and the
+startup report's 'iommu-translated' note is gone.
 
 ## Mitigation package APPLIED (2026-12-20 — supersedes "unapplied" notes above)
 
