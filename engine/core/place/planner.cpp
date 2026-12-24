@@ -672,17 +672,23 @@ int Planner::assign_layer_offload(Plan* p) {
         if (first_of[a] != first_of[b]) return first_of[a] < first_of[b];
         return a < b;
     });
+    /* A layer whose own uses straddle another layer's -- needed before AND after work that
+     * stays on the device, the DFlash2 drafter layers interleaved through the trunk being the
+     * case that motivated this -- cannot join a contiguous spill suffix: its copy would be read
+     * in both regions. Only the straddler is pinned to VRAM, never the layer it straddles: a
+     * layer whose own uses are contiguous spills as part of the suffix even when a shared op
+     * (a plugin's cross-layer read) reaches back into it, and the op-site agreement repair
+     * below decides what that disagreement costs. */
     std::map<int32_t, bool> interleaved;
     for (size_t i = 0; i < layers.size(); ++i) {
         const int32_t a = layers[i];
-        if (first_of[a] < 0 || last_of[a] < 0) continue;
-        for (size_t j = i + 1; j < layers.size(); ++j) {
+        if (first_of[a] < 0 || last_of[a] < 0 || first_of[a] == last_of[a]) continue;
+        for (size_t j = 0; j < layers.size(); ++j) {
+            if (j == i) continue;
             const int32_t b = layers[j];
-            if (first_of[b] < 0 || last_of[b] < 0) continue;
-            if (first_of[b] <= last_of[a]) {
+            if (first_of[b] < 0) continue;
+            if (first_of[b] > first_of[a] && first_of[b] < last_of[a]) {
                 interleaved[a] = true;
-                interleaved[b] = true;
-            } else {
                 break;
             }
         }
