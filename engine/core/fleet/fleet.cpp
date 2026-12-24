@@ -5589,6 +5589,44 @@ void Fleet::add_routes() {
         return server::HttpResponse::json_body(200, parsed.dump());
     });
 
+    /* checkpoint-health scan: dead neurons, quant-breaking outliers, MoE router skew,
+     * quant corruption — the "is this checkpoint WORTH installing" signal, streamed
+     * over HTTP Range by the vendored weight-xray snapshot (scripts/rad-xray-scan,
+     * tens of MB, never the shards). Advisory by design: the hub degrades to a quiet
+     * note when this errors, and the script caches successful scans per repo. */
+    front_.route("GET", "/admin/xray/scan", [this, guard, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        auto it = q.query.find("repo");
+        if (it == q.query.end() || it->second.empty())
+            return bad(q, 400, "missing repo=<org/name>");
+        std::string id = it->second;
+        if (id.size() > 200) return bad(q, 400, "repo too long");
+        int slashes = 0;
+        for (char c : id) {
+            if (c == '/') slashes++;
+            else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                       c == '.' || c == '_' || c == '-'))
+                return bad(q, 400, "repo charset must be [A-Za-z0-9._-/]");
+        }
+        if (slashes != 1) return bad(q, 400, "repo must be exactly <org>/<name>");
+        const std::string scripts = empyrean_scripts_dir();
+        if (scripts.empty())
+            return bad(q, 500, "could not locate engine scripts directory");
+        std::vector<std::string> argv = { "python3", scripts + "/rad-xray-scan", id };
+        if (q.query.count("refresh") && q.query.at("refresh") == "1")
+            argv.push_back("--refresh");
+        std::string out;
+        int rc = -1;
+        if (!run_exec_capture(argv, 60000, &out, &rc))
+            return bad(q, 504, "checkpoint health scan timed out");
+        const json parsed = json::parse(out, nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_object())
+            return bad(q, 502, "checkpoint health scan failed (exit " + std::to_string(rc) + "): " + out.substr(0, 240));
+        /* a well-formed error document (gated/missing/unavailable) is a 200 too —
+         * the drill-down renders the degraded note from the same shape either way */
+        return server::HttpResponse::json_body(200, parsed.dump());
+    });
+
     /* local library scan: unregistered .rad containers and convertible checkpoints
      * the fleet does not know about. read-only filesystem walk, time-capped. */
     front_.route("GET", "/admin/local/scan", [this, guard, bad](const server::HttpRequest& q) {

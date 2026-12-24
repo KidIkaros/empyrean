@@ -229,6 +229,48 @@ export async function fetchRepoDetail(repoId: string, signal?: AbortSignal): Pro
   return api<HfRepoDetail>(`admin/hf/repo?id=${encodeURIComponent(repoId)}`, { signal })
 }
 
+/* ---- checkpoint health scan (weight-xray) ---- */
+
+export interface XrayWorstLayer {
+  layer: number | null
+  dead_pct: number | null
+}
+
+export interface XrayScanResult {
+  ok: boolean
+  target: string
+  cached?: boolean
+  /* fail: collapsed checkpoint / forensic hard-fail — warn: heuristic dead band or
+   * scan warnings — clean: nothing measurable wrong — unmeasurable: the format
+   * cannot answer the dead-neuron question — unavailable: scan never ran. */
+  verdict: "fail" | "warn" | "clean" | "unmeasurable" | "unavailable"
+  verdict_reasons?: string[]
+  format?: string | null
+  dead?: {
+    measurable: boolean
+    exact_dead_pct: number | null
+    effective_dead_pct: number | null
+    near_zero_pct: number | null
+    layers_scanned: number | null
+    layers_total: number | null
+    coverage?: string | null
+    worst_layers: XrayWorstLayer[]
+  } | null
+  health?: {
+    overall_status: string | null
+    checks: Record<string, { status: string | null; reason: string }> | null
+  } | null
+  network_mb?: number
+  scanned_at?: string
+  elapsed_sec?: number
+  partial?: boolean
+  error?: { kind: string; message: string } | null
+}
+
+export async function fetchXrayScan(repoId: string, signal?: AbortSignal): Promise<XrayScanResult> {
+  return api<XrayScanResult>(`admin/xray/scan?repo=${encodeURIComponent(repoId)}`, { signal })
+}
+
 /* ---- local library scan ---- */
 
 export interface LocalRadFile {

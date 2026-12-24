@@ -46,6 +46,7 @@ import {
   fetchOnboardPlan,
   fetchOnboardStatus,
   fetchRepoDetail,
+  fetchXrayScan,
   installedMatchFor,
   pullCommandFor,
   scanLocalLibrary,
@@ -59,6 +60,7 @@ import {
   type LocalScanResult,
   type OnboardJob,
   type OnboardPlan,
+  type XrayScanResult,
 } from "@/lib/hub"
 import { displayNameOf, hasOwnName } from "@/lib/names"
 import { fleet as fleetScope, useScope } from "@/lib/store"
@@ -115,6 +117,80 @@ function fitTone(verdict: string): string {
   if (verdict === "gpu") return "border-ok/40 bg-ok/10 text-ok"
   if (verdict === "three_tier") return "border-sky-500/40 bg-sky-500/10 text-sky-400"
   return "border-warn/40 bg-warn/10 text-warn"
+}
+
+/** checkpoint-health banner — the "is it WORTH installing" counterpart to the
+ * conversion-fit physics. Proportional by design: FAIL/collapse screams, WARN is
+ * compact amber (mainstream models WARN on norm-gammas as a family trait — crying
+ * wolf would train operators to ignore it), clean is one green line, and every
+ * failure degrades to a quiet unavailable note. */
+function XrayHealthBanner({ scan }: { scan: XrayScanResult }) {
+  if (!scan.ok) {
+    return (
+      <div className="rounded-md border border-dashed px-2.5 py-1.5 text-[11px] text-muted-foreground">
+        checkpoint health scan unavailable{scan.error?.kind === "gated" ? " — repo is gated (needs an HF token)" : scan.error?.kind === "not_found" ? " — repo not found" : ""}; fit and conversion math above are unaffected.
+      </div>
+    )
+  }
+  const dead = scan.dead
+  const deadPct = dead?.exact_dead_pct
+  const worst = dead?.worst_layers?.[0]
+  if (scan.verdict === "fail") {
+    return (
+      <div className="flex flex-col gap-1 rounded-md border border-bad/40 bg-bad/10 px-2.5 py-2 text-xs text-bad">
+        <div className="flex items-center gap-1.5 font-medium">
+          <AlertTriangle className="size-3.5 shrink-0" />
+          <span>
+            Checkpoint health: FAIL
+            {deadPct != null && ` — ${deadPct.toFixed(2)}% dead neurons`}
+            {worst?.dead_pct != null && worst.layer != null && ` (worst layer L${worst.layer}: ${worst.dead_pct.toFixed(1)}%)`}
+          </span>
+        </div>
+        {(scan.verdict_reasons ?? []).slice(0, 3).map((r, i) => (
+          <div key={i} className="ml-5 text-[11px] opacity-90">{r}</div>
+        ))}
+        <div className="ml-5 text-[11px] opacity-80">conversion will faithfully preserve the damage — consider a different checkpoint or quant.</div>
+      </div>
+    )
+  }
+  if (scan.verdict === "warn") {
+    const warns = Object.entries(scan.health?.checks ?? {}).filter(([, c]) => c.status === "WARN" || c.status === "FAIL")
+    return (
+      <div className="flex flex-col gap-1 rounded-md border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-xs">
+        <div className="flex items-center gap-1.5 font-medium text-warn">
+          <AlertTriangle className="size-3.5 shrink-0" />
+          <span>
+            Checkpoint health: notes
+            {deadPct != null && deadPct > 0 && ` — ${deadPct.toFixed(2)}% dead neurons`}
+            {worst?.dead_pct != null && worst.layer != null && worst.dead_pct >= 1 && ` (peak L${worst.layer}: ${worst.dead_pct.toFixed(1)}%)`}
+          </span>
+        </div>
+        <div className="ml-5 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+          {warns.map(([name]) => (
+            <span key={name} className="rounded bg-warn/10 px-1.5 py-0.5" title={(scan.health?.checks?.[name]?.reason) ?? ""}>{name}</span>
+          ))}
+          {scan.cached && <span className="opacity-70">· cached scan</span>}
+        </div>
+      </div>
+    )
+  }
+  if (scan.verdict === "unmeasurable") {
+    return (
+      <div className="rounded-md border border-dashed px-2.5 py-1.5 text-[11px] text-muted-foreground">
+        checkpoint health: dead neurons not measurable in this format{scan.format ? ` (${scan.format})` : ""} — other scans {scan.health?.overall_status === "PASS" ? "pass" : "above"}.
+      </div>
+    )
+  }
+  return (
+    <div className="flex items-center gap-1.5 rounded-md border border-ok/35 bg-ok/10 px-2.5 py-1.5 text-[11px] text-ok">
+      <ShieldCheck className="size-3.5 shrink-0" />
+      <span>
+        Checkpoint healthy — {dead?.measurable ? `${(deadPct ?? 0).toFixed(2)}% dead neurons, ` : ""}all forensic scans pass
+        {dead?.layers_scanned != null && dead.layers_total != null && ` (${dead.layers_scanned}/${dead.layers_total} layers sampled)`}
+        {scan.cached && " · cached scan"}
+      </span>
+    </div>
+  )
 }
 
 /** the drill-down: everything fetched lazily for one repo — real sizes, format
@@ -385,6 +461,7 @@ export function HubPage() {
   const [hfError, setHfError] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [details, setDetails] = useState<Record<string, HfRepoDetail | "loading" | "error">>({})
+  const [xrayScans, setXrayScans] = useState<Record<string, XrayScanResult | "loading" | "error">>({})
   const [showAdvanced, setShowAdvanced] = useState(false)
 
   // local library state
@@ -502,6 +579,12 @@ export function HubPage() {
       fetchRepoDetail(repoId)
         .then((detail) => setDetails((d) => ({ ...d, [repoId]: detail })))
         .catch(() => setDetails((d) => ({ ...d, [repoId]: "error" })))
+    }
+    if (!xrayScans[repoId]) {
+      setXrayScans((s) => ({ ...s, [repoId]: "loading" }))
+      fetchXrayScan(repoId)
+        .then((scan) => setXrayScans((s) => ({ ...s, [repoId]: scan })))
+        .catch(() => setXrayScans((s) => ({ ...s, [repoId]: "error" })))
     }
   }
 
@@ -723,6 +806,19 @@ export function HubPage() {
                         )}
                       </div>
 
+                      {isOpen && (
+                        <>
+                          {(xrayScans[r.id] === "loading" || xrayScans[r.id] == null) && xrayScans[r.id] !== "error" && (
+                            <div className="flex items-center gap-2 rounded-md border bg-card/60 px-2.5 py-2 text-[11px] text-muted-foreground">
+                              <Loader2 className="size-3 animate-spin text-primary" />
+                              Checkpoint health scan streaming (~100 MB forensic sample, typically 10–20 s)…
+                            </div>
+                          )}
+                          {xrayScans[r.id] != null && xrayScans[r.id] !== "loading" && xrayScans[r.id] !== "error" && (
+                            <XrayHealthBanner scan={xrayScans[r.id] as XrayScanResult} />
+                          )}
+                        </>
+                      )}
                       {isOpen && (
                         detail === "loading" || detail == null ? (
                           <div className="flex items-center gap-2 rounded-md border bg-card/60 p-3 text-xs text-muted-foreground">

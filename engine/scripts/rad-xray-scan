@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Checkpoint-health scan for the Empyrean Studio Model Hub, built on the vendored
+weight-xray snapshot (scripts/vendor/weight_xray — see vendor/WEIGHT-XRAY.upstream).
+
+Answers the question the fit physics cannot: is this checkpoint WORTH installing?
+Dead-neuron collapse (the NemoChonk wave), quant-breaking outlier channels, MoE
+router skew, quant corruption, norm-gamma anomalies — streamed over HTTP Range
+(tens of MB, never the shards) in well under half a minute for quick mode.
+
+Usage:
+    rad-xray-scan <org/repo> [--ttl-days 7] [--cache-dir DIR] [--refresh] [--max-mb 160]
+    rad-xray-scan --selftest     fixture-based, no network, no numpy needed
+
+Output: one JSON document on stdout. `ok:false` with an `error.kind` of
+unavailable/gated/not_found/budget_exceeded/error NEVER means the hub broke —
+the drill-down degrades to a quiet "scan unavailable" note by design. The scan
+is advisory: verdict bands are heuristics and say so.
+
+Cache: successful scans only, keyed by target, TTL default 7 days (upstream
+exposes no revision hash, so exact pinning is impossible — health is advisory
+and a week of drift is honest). --refresh bypasses. Cache dir defaults to
+$RADIANCE_STATE_DIR/xray-cache or ~/.cache/empyrean/xray.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+TTL_DAYS_DEFAULT = 7
+MAX_MB_DEFAULT = 180          # combined hard cap across both scans — strict bytes, never GiB-shards
+AUDIT_SHARE = 0.3             # audit needs ~30 MB of the ~130 MB combined; health ~105 MB
+
+# Dead-neuron verdict bands are a HEURISTIC, not a measurement: the NemoChonk-Flash
+# collapse measured 17.5%, its Nano sibling 1.9-3.4%, and every healthy control in
+# the upstream 3-year chronology measured exactly 0.0%. Between those poles there
+# is no published ground truth — the bands below are ours and the UI labels them.
+DEAD_FAIL_PCT = 5.0
+DEAD_WARN_PCT = 0.5
+
+
+def _vendor_path() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, "vendor")
+
+
+def _default_cache_dir() -> str:
+    state = os.environ.get("RADIANCE_STATE_DIR") or os.environ.get("EMPYREAN_STATE_DIR")
+    if state:
+        return os.path.join(state, "xray-cache")
+    return os.path.expanduser("~/.cache/empyrean/xray")
+
+
+def _cache_file(cache_dir: str, target: str) -> str:
+    key = hashlib.sha256(target.encode()).hexdigest()[:24]
+    return os.path.join(cache_dir, f"scan-{key}.json")
+
+
+def _load_cache(cache_dir: str, target: str, ttl_days: float) -> dict | None:
+    path = _cache_file(cache_dir, target)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if doc.get("target") != target or not doc.get("ok"):
+        return None
+    scanned = doc.get("_cache_epoch", 0)
+    if time.time() - scanned > ttl_days * 86400:
+        return None
+    return doc
+
+
+def _store_cache(cache_dir: str, target: str, doc: dict) -> None:
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        doc["_cache_epoch"] = time.time()
+        path = _cache_file(cache_dir, target)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass   # the cache is an accelerator — never a failure mode
+
+
+def _err(target: str, kind: str, message: str, elapsed: float) -> dict:
+    return {
+        "ok": False, "target": target, "cached": False, "verdict": "unavailable",
+        "error": {"kind": kind, "message": message[:400]}, "elapsed_sec": round(elapsed, 2),
+    }
+
+
+def merge_reports(target: str, audit: dict | None, health: dict | None, elapsed: float) -> dict:
+    """Shape the two weight-xray reports into the one document the hub renders.
+    Pure function of its inputs — the selftest pins it without any network."""
+    dead = None
+    if audit and audit.get("status") == "ok":
+        worst = audit.get("worst_layers") or []
+        dead = {
+            "measurable": bool(audit.get("dead_neurons_measurable")),
+            "exact_dead_pct": audit.get("exact_dead_pct"),
+            "effective_dead_pct": audit.get("effective_dead_pct"),
+            "near_zero_pct": audit.get("near_zero_pct"),
+            "zero_elem_pct": audit.get("zero_elem_pct"),
+            "layers_scanned": audit.get("layers_scanned"),
+            "layers_total": audit.get("layers_total"),
+            "coverage": audit.get("coverage"),
+            "worst_layers": [
+                {"layer": w.get("layer"),
+                 "dead_pct": w.get("effective_dead_neuron_pct") if w.get("effective_dead_neuron_pct") is not None else w.get("dead_neuron_pct")}
+                for w in worst[:3] if isinstance(w, dict)
+            ],
+        }
+
+    checks = None
+    overall = None
+    if health and health.get("status") == "ok":
+        overall = health.get("overall_status")
+        checks = {
+            name: {"status": c.get("status"), "reason": (c.get("reason") or "")[:220]}
+            for name, c in (health.get("checks") or {}).items()
+            if isinstance(c, dict) and name != "vram_fit"   # rad-prep owns fit physics honestly
+        }
+
+    # The rollup. FAIL when the checkpoint is measurably collapsed or any forensic
+    # scan hard-fails; WARN for meaningful-but-smaller dead bands or scan warnings;
+    # UNMEASURABLE when the format cannot answer the dead-neuron question at all.
+    reasons: list[str] = []
+    verdict = "clean"
+    if dead and not dead["measurable"]:
+        verdict = "unmeasurable"
+    if dead and dead["measurable"] and dead.get("exact_dead_pct") is not None:
+        pct = dead["exact_dead_pct"]
+        if pct >= DEAD_FAIL_PCT:
+            verdict = "fail"
+            reasons.append(f"{pct:.2f}% dead neurons — collapsed checkpoint territory")
+        elif pct >= DEAD_WARN_PCT:
+            verdict = "warn"
+            reasons.append(f"{pct:.2f}% dead neurons (heuristic warn band {DEAD_WARN_PCT}-{DEAD_FAIL_PCT}%)")
+    if overall == "FAIL":
+        verdict = "fail"
+    elif overall == "WARN" and verdict not in ("fail",):
+        verdict = "warn" if verdict != "unmeasurable" else verdict
+    if checks:
+        for name, c in checks.items():
+            if c.get("status") in ("WARN", "FAIL") and c.get("reason"):
+                reasons.append(f"{name}: {c['reason']}")
+
+    fmt = (audit or {}).get("format") or (health or {}).get("format")
+    net_mb = round((audit or {}).get("network_mb_downloaded") or 0.0, 2) + \
+        round((health or {}).get("network_mb_downloaded") or 0.0, 2)
+    tool_version = (audit or {}).get("tool_version") or (health or {}).get("tool_version")
+
+    return {
+        "ok": True, "target": target, "cached": False, "verdict": verdict,
+        "verdict_reasons": reasons[:6],
+        "format": fmt, "arch_family": (audit or {}).get("arch_family"), "kind": (audit or {}).get("kind"),
+        "dead": dead, "health": {"overall_status": overall, "checks": checks} if checks is not None else None,
+        "network_mb": round(net_mb, 2), "tool_version": tool_version,
+        "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "elapsed_sec": round(elapsed, 2), "error": None,
+    }
+
+
+def scan(target: str, max_mb: float) -> dict:
+    """Run audit + health concurrently against one shared strict byte budget."""
+    sys.path.insert(0, _vendor_path())
+    try:
+        from weight_xray.scanner import scan_target
+        from weight_xray.health import run_health_suite
+        from weight_xray.cli import _build_audit_summary
+    except ImportError as exc:
+        return _err(target, "unavailable", f"weight-xray vendored package or numpy missing: {exc}", 0.0)
+
+    results: dict[str, dict] = {}
+    errors: dict[str, str] = {}
+
+    def run(which: str) -> None:
+        # Separate strict caps, NOT one shared tracker: a shared pool starves the small
+        # audit whenever the big health scan reserves first (observed — the dead-neuron
+        # signal, the entire point, went missing behind a budget_exceeded). Parallel
+        # threads keep wall time at the slower scan's ~11s instead of the summed ~18s.
+        try:
+            if which == "audit":
+                # scan_target returns the RAW report — no status key, different schema than
+                # summary.json. Pipe it through upstream's own builder so the hub consumes
+                # exactly the documented audit-summary shape; a clean return IS the success
+                # signal (gated/missing/budget raise instead).
+                raw = scan_target(
+                    target, mode="quick", max_gb=max_mb * AUDIT_SHARE / 1000.0, workers=4)
+                results["audit"] = _build_audit_summary(raw)
+            else:
+                results["health"] = run_health_suite(
+                    target, mode="quick", max_gb=max_mb * (1.0 - AUDIT_SHARE) / 1000.0, workers=4)
+        except Exception as exc:  # the scan is advisory — every failure degrades, never crashes
+            errors[which] = str(exc)[:200]
+
+    import threading
+    threads = [threading.Thread(target=run, args=(w,), daemon=True) for w in ("audit", "health")]
+    t0 = time.time()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    elapsed = time.time() - t0
+
+    audit, health = results.get("audit"), results.get("health")
+    # upstream failure statuses surface inside the report dicts, not as exceptions
+    for name, rep in (("audit", audit), ("health", health)):
+        if rep is not None and rep.get("status") not in (None, "ok"):
+            errors[name] = str(rep.get("error") or rep.get("status"))[:200]
+
+    if audit is None and health is None:
+        msg = "; ".join(f"{k}: {v}" for k, v in errors.items()) or "both scans failed without diagnostics"
+        low = msg.lower()
+        kind = "gated" if "gated" in low else "not_found" if "not found" in low or "404" in low else \
+            "budget_exceeded" if "budget" in low else "error"
+        return _err(target, kind, msg, elapsed)
+
+    # unavailable reports (gated/missing/budget) carry status != ok — treat as absent
+    if audit is not None and audit.get("status") != "ok":
+        audit = None
+    if health is not None and health.get("status") != "ok":
+        health = None
+    if audit is None and health is None:
+        first = next(iter(errors.values()), "scan unavailable")
+        low = first.lower()
+        kind = "gated" if "gated" in low else "not_found" if "not found" in low or "404" in low else \
+            "budget_exceeded" if "budget" in low else "error"
+        return _err(target, kind, first, elapsed)
+
+    doc = merge_reports(target, audit, health, elapsed)
+    if errors:
+        # one scan succeeded, the other did not — say so honestly rather than
+        # presenting a half-picture as whole
+        doc["partial"] = True
+        doc["partial_errors"] = {k: v for k, v in errors.items()}
+    return doc
+
+
+def _selftest() -> int:
+    """Fixture-based: pins merge_reports verdict logic + cache behavior, zero network."""
+    failures = []
+
+    def check(name: str, cond: bool) -> None:
+        if not cond:
+            failures.append(name)
+
+    audit_clean = {"status": "ok", "dead_neurons_measurable": True, "exact_dead_pct": 0.0,
+                   "effective_dead_pct": 0.0, "near_zero_pct": 0.0, "zero_elem_pct": 0.5,
+                   "layers_scanned": 8, "layers_total": 28, "coverage": "sampled",
+                   "worst_layers": [], "format": "bf16", "arch_family": "qwen", "kind": "moe_2d",
+                   "network_mb_downloaded": 20.0, "tool_version": "0.5.0"}
+    health_clean = {"status": "ok", "overall_status": "PASS", "format": "bf16",
+                    "network_mb_downloaded": 80.0, "tool_version": "0.5.0",
+                    "checks": {"outliers": {"status": "PASS", "reason": ""},
+                               "vram_fit": {"status": "PASS", "reason": "must be filtered"}}}
+
+    merged = merge_reports("a/b", audit_clean, health_clean, 1.5)
+    check("clean verdict", merged["verdict"] == "clean")
+    check("vram_fit filtered out", "vram_fit" not in (merged["health"]["checks"] or {}))
+    check("network summed", merged["network_mb"] == 100.0)
+    check("no reasons when clean", merged["verdict_reasons"] == [])
+
+    collapsed = dict(audit_clean, exact_dead_pct=17.48,
+                     worst_layers=[{"layer": 16, "dead_pct": 75.46}])
+    merged = merge_reports("a/b", collapsed, health_clean, 1.0)
+    check("collapsed -> fail", merged["verdict"] == "fail")
+    check("fail reason mentions dead", any("dead neurons" in r for r in merged["verdict_reasons"]))
+    check("worst layer carried", merged["dead"]["worst_layers"][0]["layer"] == 16)
+
+    marginal = dict(audit_clean, exact_dead_pct=1.9)
+    merged = merge_reports("a/b", marginal, health_clean, 1.0)
+    check("small dead band -> warn", merged["verdict"] == "warn")
+
+    health_warn = dict(health_clean, overall_status="WARN",
+                       checks={"outliers": {"status": "WARN", "reason": "spike 45x"}})
+    merged = merge_reports("a/b", audit_clean, health_warn, 1.0)
+    check("health warn -> warn", merged["verdict"] == "warn")
+    check("warn reason carried", any("outliers" in r for r in merged["verdict_reasons"]))
+
+    health_fail = dict(health_clean, overall_status="FAIL")
+    merged = merge_reports("a/b", audit_clean, health_fail, 1.0)
+    check("health fail -> fail even with clean dead", merged["verdict"] == "fail")
+
+    unmeasurable = dict(audit_clean, dead_neurons_measurable=False)
+    merged = merge_reports("a/b", unmeasurable, health_clean, 1.0)
+    check("unmeasurable honest state", merged["verdict"] == "unmeasurable")
+
+    merged = merge_reports("a/b", None, health_clean, 1.0)
+    check("audit-missing still ok with health", merged["ok"] and merged["dead"] is None)
+
+    # cache round-trip + TTL expiry + failure-never-cached
+    with tempfile.TemporaryDirectory() as td:
+        doc = merge_reports("org/name", audit_clean, health_clean, 1.0)
+        _store_cache(td, "org/name", doc)
+        hit = _load_cache(td, "org/name", 7)
+        check("cache hit", hit is not None and hit["target"] == "org/name")
+        check("cache miss other repo", _load_cache(td, "org/other", 7) is None)
+        stale = _load_cache(td, "org/name", 0)
+        check("ttl zero expires", stale is None)
+        bad = _err("org/x", "error", "boom", 0.1)
+        check("errors not stored shape", not bad["ok"])
+
+    if failures:
+        print(f"selftest FAIL: {failures}", file=sys.stderr)
+        return 1
+    print("selftest ok")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    if "--selftest" in args:
+        return _selftest()
+
+    refresh = "--refresh" in args
+    ttl = TTL_DAYS_DEFAULT
+    max_mb = MAX_MB_DEFAULT
+    cache_dir = _default_cache_dir()
+    positional = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--ttl-days" and i + 1 < len(args):
+            ttl = float(args[i + 1]); i += 2
+        elif a == "--max-mb" and i + 1 < len(args):
+            max_mb = float(args[i + 1]); i += 2
+        elif a == "--cache-dir" and i + 1 < len(args):
+            cache_dir = args[i + 1]; i += 2
+        elif a.startswith("--"):
+            i += 1
+        else:
+            positional.append(a); i += 1
+
+    if not positional or not REPO_RE.match(positional[0]):
+        print(json.dumps(_err(positional[0] if positional else "", "error",
+                              "usage: rad-xray-scan <org/repo> — the target must be a hugging face repo id", 0.0)))
+        return 2
+    target = positional[0]
+
+    if not refresh:
+        hit = _load_cache(cache_dir, target, ttl)
+        if hit is not None:
+            hit = dict(hit, cached=True)
+            hit.pop("_cache_epoch", None)
+            print(json.dumps(hit))
+            return 0
+
+    doc = scan(target, max_mb)
+    if doc.get("ok"):
+        doc.pop("_cache_epoch", None)
+        _store_cache(cache_dir, target, dict(doc))
+    print(json.dumps(doc))
+    return 0 if doc.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

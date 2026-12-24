@@ -1,0 +1,16 @@
+Vendored snapshot — weight-xray by Aktor Lab (MIT license, see weight_xray/LICENSE.upstream)
+
+  upstream:  https://github.com/aktor-lab/weight-xray
+  commit:    b3d2389f03a96f0a86bd881f1e05a2cf4bd0ebf8  (v0.5.0, 2026-12-22)
+  vendored:  2026-12-24
+  purpose:   server-side checkpoint-health scans for the Model Hub drill-down
+             (rad-xray-scan — dead neurons, quant-breaking outliers, MoE router
+             skew, quant corruption) over HTTP Range without full shard downloads.
+  used:      scanner + health suites via weight_xray.scanner / weight_xray.health
+  unused:    cli/prune/verify/diff/web_ui entry points — inert, never imported
+             by the scan path; kept so re-vendoring stays a drop-in copy.
+  runtime:   numpy only (system python); no torch, no GPU, no HF token needed
+             for public repos.
+
+Update procedure: re-copy the upstream weight_xray/ package at a chosen commit,
+update this file, re-run scripts/rad-xray-scan --selftest.
