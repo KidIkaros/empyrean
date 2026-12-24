@@ -16,11 +16,12 @@ const EP = { baseUrl: "http://127.0.0.1:8098/v1", model: "qwen3.8-27b-iq3r-s-v4"
 
 test("hermes merge on absent config produces a valid keyless shape", () => {
   const out = mergeHermesConfig(null, EP)
-  assert.match(out, /provider: "empyrean"/)
-  assert.match(out, /base_url: "http:\/\/127\.0\.0\.1:8098\/v1"/)
+  assert.match(out, /^  provider: custom:empyrean$/m)
+  assert.match(out, /^  base_url: http:\/\/127\.0\.0\.1:8098\/v1$/m)
   assert.match(out, /^providers:$/m)
   assert.match(out, /^  empyrean:$/m)
-  assert.match(out, /api: http:\/\/127\.0\.0\.1:8098\/v1/)
+  assert.match(out, /^    base_url: http:\/\/127\.0\.0\.1:8098\/v1$/m)
+  assert.match(out, /^    api_key: empyrean-keyless$/m)
 })
 
 test("hermes merge preserves comments and unrelated keys — surgery, never round-trip", () => {
@@ -44,8 +45,8 @@ test("hermes merge preserves comments and unrelated keys — surgery, never roun
   assert.ok(out.includes("context_length: 65536"), "unrelated key preserved")
   assert.ok(out.includes("otherentry:"), "existing provider entries preserved")
   assert.ok(out.includes("empyrean:"), "empyrean entry added")
-  assert.match(out, /^  provider: "empyrean"$/m, "provider repointed")
-  assert.match(out, /^  base_url: "http:\/\/127\.0\.0\.1:8098\/v1"$/m, "base url repointed")
+  assert.match(out, /^  provider: custom:empyrean$/m, "provider repointed")
+  assert.match(out, /^  base_url: http:\/\/127\.0\.0\.1:8098\/v1$/m, "base url repointed")
 })
 
 test("hermes merge is idempotent — a second run adds no duplicate entry", () => {

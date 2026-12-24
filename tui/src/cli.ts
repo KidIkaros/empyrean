@@ -60,6 +60,12 @@ import {
   testRadianceApi,
 } from "./system.ts"
 import { tokens, fg } from "./theme.ts"
+import {
+  buildLiveSnapshotBlock,
+  formatPromptList,
+  loadDriverPrompts,
+  resolveDriverPrompt,
+} from "./prompts.ts"
 
 const C = {
   reset: "\x1b[0m",
@@ -92,12 +98,14 @@ Everyday lifecycle — systemd-owned, keyless on trusted networks:
   empyrean status [--json]              Running state, residents, VRAM, live stats, URLs
   empyrean doctor [--json]              Diagnose engine, drives, ports, mesh, memory posture
   empyrean logs [-f]                    View empyrean-fleet service logs
+  empyrean watch [--once] [--lines N]   Live fleet watch: residents, VRAM, stats, log tail
 
 Dynamic models (no forced pinning):
   empyrean models                       Scan drives for .rad containers and convertible weights
   empyrean load <model-id>              Load a model dynamically (unpinned — swaps cleanly)
   empyrean unload <model-id>            Unload a model and free its VRAM
   empyrean fleet status|reload          Inspect fleet state or hot-reload fleet.yaml
+  empyrean fleet choose <model-id>      Atomic switch: pin your choice, retire the rest gracefully
 
 Hub, conversion & tuning:
   empyrean add <repo|path>              Pre-flight physics -> install/convert -> measured tune
@@ -105,15 +113,17 @@ Hub, conversion & tuning:
   empyrean tune <model>                 Real measured auto-tune (rad-tune + A/B hillclimb + smell test)
   empyrean tune --all [--dry-run]       Audit or batch-retune all fleet models (incl. ctx-expand)
   empyrean tune <model> --fast          Instant static estimate (no GPU benchmark)
+  empyrean autotune <model.rad>         rad-autotune into fleet.yaml (static, no GPU cycles)
   empyrean audit <model>                Security audit (garak agent pack or built-in quick probes)
   empyrean evolve profile -m <rad>      Profile slowest libr4d HIP ops via rad-kbench
   empyrean evolve run -m <rad> ...      Evolve one gfx1200 HIP kernel in an isolated worktree
   empyrean search <query>               Search Hugging Face ([RAD] vs [AUTO-CONVERT])
   empyrean pull <org/repo>              Download and convert to .rad
-  empyrean convert ...                  Conversion pipeline access
+  empyrean convert [--list-recipes|...] Convert checkpoints to .rad via rad-convert
   empyrean fit [--json] [--raw]         Hardware-fit scoring for HF repos and local drives
 
-Harness & remote access:
+Harness, AI driver & remote access:
+  empyrean prompt [topic] [--live]      Print AI driver prompts (setup/install/convert/tune/operate)
   empyrean url                          OpenAI /v1, Anthropic, Tailscale & Studio URLs
   empyrean connect <url> [--local-aux]  Wire Hermes/OMH & clear stale context caches
   empyrean omh [opts]                   Launch Hermes against the fleet
@@ -137,6 +147,7 @@ export function formatGuideText(): string {
 
 2. Your models — role aliases & dynamic loading
    empyrean models                       Scan drives for .rad containers and convertible weights
+   empyrean fleet choose <model-id>      THE model switch: pin your choice, retire the rest
    empyrean load <model-id>              Load a model dynamically (swaps cleanly, no forced pin)
    empyrean unload <model-id>            Unload a model and free its VRAM
    Role aliases (virtual pools):
@@ -149,9 +160,13 @@ export function formatGuideText(): string {
    • qwen4-35b-a3b-disciplined-i4r is backed for full 128K context (131072) with prefix caching.
    • Cross-project server-side memory augmentation is off so OMH manages project memory cleanly.
 
-4. Making models
-   empyrean add <repo|path> | tune <model> | audit <model>
+4. Making models & driving Empyrean with AI
+   empyrean add <repo|path> | tune <model> | audit <model> | autotune <model.rad>
                                   Find, pull, convert, tune, and audit — or use Hub in Studio
+   empyrean convert --list-recipes | <rad-convert args>
+                                  Inspect stock recipes or convert checkpoints to .rad
+   empyrean prompt [driver|setup|install|convert|tune|operate] [--live]
+                                  Ready-to-paste prompts so any AI can drive Empyrean safely
 
 5. Harness & remote machines (one-command pairing)
    empyrean url                        Endpoint wiring info
@@ -197,6 +212,110 @@ function captureCommand(cmd: string, args: string[]): Promise<{ code: number; ou
     child.on("close", (code) => resolve({ code: code ?? 1, out }))
     child.on("error", () => resolve({ code: 1, out }))
   })
+}
+
+/* `empyrean prompt` — the AI driver prompt pack printed on demand. The canonical text lives
+ * once in docs/AI-PROMPTS.md (the web/copy-paste document); this command parses those exact
+ * fenced prompt blocks so the CLI can never drift away from the document. `--live` attaches a
+ * read-only hardware/fleet snapshot — never keys, tokens, or prompt contents. */
+async function cmdPrompt(cfg: RadTuiUserConfig, args: string[]): Promise<number> {
+  const asJson = args.includes("--json")
+  const withLive = args.includes("--live")
+  const topicArg = args.find((a) => !a.startsWith("-")) ?? ""
+
+  const prompts = loadDriverPrompts()
+  if (prompts.length === 0) {
+    console.error(`Could not read the AI driver prompt pack at ${PATHS.appRoot}/../docs/AI-PROMPTS.md`)
+    return 1
+  }
+
+  const liveBlock = withLive ? await buildLiveSnapshotBlock(cfg) : ""
+  const attachLive = (text: string) => (liveBlock ? `${text}\n${liveBlock}` : text)
+
+  if (!topicArg && !asJson) {
+    console.log(formatPromptList(prompts))
+    return 0
+  }
+
+  if (asJson) {
+    const payload = {
+      source: "docs/AI-PROMPTS.md",
+      topics: prompts.map((p) => ({
+        id: p.id,
+        title: p.title,
+        summary: p.summary,
+        aliases: p.aliases,
+        prompt: attachLive(p.prompt),
+      })),
+    }
+    console.log(JSON.stringify(payload, null, 2))
+    return 0
+  }
+
+  if (topicArg.toLowerCase() === "all") {
+    console.log(
+      prompts
+        .map((p) => `# ${p.title} (\`${p.id}\`)\n\n${attachLive(p.prompt)}`)
+        .join("\n\n---\n\n"),
+    )
+    return 0
+  }
+
+  const resolved = resolveDriverPrompt(prompts, topicArg)
+  if (!resolved) {
+    console.error(`Unknown prompt topic: '${topicArg}'.`)
+    console.log(formatPromptList(prompts))
+    return 1
+  }
+  console.log(attachLive(resolved.prompt))
+  return 0
+}
+
+/* `empyrean convert` — conversion pipeline access: forwards straight to the real rad-convert
+ * binary so users and AI agents get the engine's own exact flags, plus `--list-recipes` to
+ * inspect the stock recipes in engine/data/recipes without guessing names. */
+async function cmdConvert(args: string[]): Promise<number> {
+  if (args.includes("--list-recipes") || args.includes("list-recipes")) {
+    const recipes = discoverRecipes()
+    if (recipes.length === 0) {
+      console.error(`No .recipe files found under ${PATHS.recipesDir}`)
+      return 1
+    }
+    console.log(`Stock conversion recipes (${recipes.length}) — read headers before converting:`)
+    for (const recipe of recipes) {
+      const summary = recipe.summary ? ` — ${recipe.summary}` : ""
+      const flags: string[] = []
+      if (recipe.requiresCalib) flags.push("calibrated")
+      if (recipe.requiresImatrix) flags.push("imatrix")
+      const tag = flags.length > 0 ? ` [${flags.join(", ")}]` : ""
+      console.log(`  ${recipe.name}${tag}${summary}`)
+    }
+    console.log("")
+    console.log(`Use with: empyrean convert <input> -o <model.rad> --recipe ${PATHS.recipesDir}/<name>.recipe`)
+    console.log("Tip: `./engine/build/bin/rad-info --plugins` lists plugin archs & options.")
+    return 0
+  }
+
+  if (!existsSync(PATHS.radConvertBin)) {
+    console.error(`rad-convert binary not found at ${PATHS.radConvertBin} — build the engine first (./install.sh).`)
+    return 1
+  }
+  if (args.length === 0) {
+    console.log("Empyrean conversion pipeline (`rad-convert` — HF/GGUF/safetensors -> .rad)")
+    console.log("")
+    console.log("Usage:")
+    console.log("  empyrean convert --list-recipes       List stock recipes in engine/data/recipes")
+    console.log("  empyrean convert --list-quantizers    List all loaded quantisers & their options")
+    console.log("  empyrean convert <input> -o <out.rad> [--recipe FILE] [rad-convert flags]")
+    console.log("  empyrean convert --help               Full rad-convert flag reference")
+    console.log("")
+    console.log("For an end-to-end guided path (fit check, acquire, convert, tune, register), prefer:")
+    console.log("  empyrean add <hf-repo|local-path> --plan-only")
+    console.log("")
+    console.log("Driving with an AI? Try: empyrean prompt convert --live")
+    return 0
+  }
+  return runScriptCommand(PATHS.radConvertBin, args)
 }
 
 async function fleetUnitState(): Promise<string> {
@@ -1975,6 +2094,14 @@ export async function dispatchCliSubcommand(
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
     console.log(`empyrean ${readPkgVersion()}`)
     return { handled: true, exitCode: 0 }
+  }
+  if (cmd === "prompt" || cmd === "prompts") {
+    const code = await cmdPrompt(cfg, args.slice(1))
+    return { handled: true, exitCode: code }
+  }
+  if (cmd === "convert") {
+    const code = await cmdConvert(args.slice(1))
+    return { handled: true, exitCode: code }
   }
   if (cmd === "guide") {
     console.log(formatGuideText())

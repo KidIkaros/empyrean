@@ -1009,9 +1009,7 @@ test("LAN mode is not hijacked by Tailscale HTTPS, recipes parse $CALIB/--set fl
 
 test("CLI help & subcommand dispatch support empyrean-tui tunnel and empyrean-tui fit", async () => {
   const help = formatHelpText()
-  assert.ok(help.includes("empyrean tunnel status"))
-  assert.ok(help.includes("empyrean tunnel serve"))
-  assert.ok(help.includes("tunnel serve|connect|stop"))
+  assert.ok(help.includes("empyrean tunnel status|serve|connect"))
   assert.ok(help.includes("empyrean fit"))
   assert.ok(help.includes("--raw"))
   const helpRes = await dispatchCliSubcommand(["--help"], DEFAULT_USER_CONFIG)

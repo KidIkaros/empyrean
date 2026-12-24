@@ -109,6 +109,21 @@ empyrean tune <model-id>                   # measured hillclimb + smell test
 empyrean audit <model-id>                  # supply-chain shield + garak vulnerability probes
 ```
 
+### let your AI drive it
+
+Empyrean ships a ready-to-paste prompt pack that teaches any coding/terminal AI agent
+(Claude Code, Codex, Devin, Hermes, OpenCode, or a chat assistant) how to set up the rig,
+onboard models, convert checkpoints to `.rad`, tune against measured hardware truth, and
+operate the fleet without tripping over hardware physics or config footguns:
+
+```sh
+empyrean prompt                        # list the AI driver prompts
+empyrean prompt install --live         # print one with a live hardware/fleet snapshot attached
+```
+
+The full pack also lives at **[`docs/AI-PROMPTS.md`](docs/AI-PROMPTS.md)** for copy-paste
+into any tool, and agent-native skills ship in `.devin/skills/`.
+
 By default `defaults.ttl: 0` keeps your active model warm until you explicitly unload it or
 another model swaps in via `groups.gpu0-exclusive`. You can adjust Idle TTL and per-model
 context windows live from **Empyrean Studio → Settings & Diagnostics**.

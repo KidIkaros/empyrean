@@ -120,6 +120,21 @@ empyrean tune <model-id>                  # single-model hillclimb + smell test
 empyrean tune --all --dry-run             # audit every fleet model (incl. ctx-expand ladder)
 empyrean tune --all                       # batch-retune all fleet models
 empyrean audit <model-id>                 # safety & supply-chain probe pack
+empyrean convert --list-recipes           # browse stock quantization recipes
+empyrean convert <input> -o <out.rad>     # direct rad-convert access for manual conversions
+```
+
+### Driving Empyrean with an AI agent
+
+Paste-ready prompts for Claude Code / Codex / Devin / Hermes / OpenCode / Cursor live in
+**[`docs/AI-PROMPTS.md`](AI-PROMPTS.md)** — setup & rig readiness, model onboarding,
+`.rad` conversion (recipes, calibration, drafters), tuning & hill-climb, and fleet
+operations. From a terminal, print any of them (optionally with a live hardware/fleet
+snapshot attached, never any secrets):
+
+```bash
+empyrean prompt                         # list topics: driver setup install convert tune operate
+empyrean prompt convert --live          # print the conversion prompt + live machine context
 ```
 
 ### Placement modes & hardware physics
