@@ -312,6 +312,18 @@ TEST(a_model_loads_where_it_displaces_least) {
     cards = { { 0, 30 * G } };
     CHECK(fleet::plan_room(cards, res, 1, 10 * G, 0, { 1 }, {}, nullptr, &p, &why));
     CHECK(p.victims == std::vector<size_t>({ 1 }));
+    res[1].pin = true;
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 10, { 1 }, {}, nullptr, &p, &why));
+    CHECK(why.find("staying: #1") != std::string::npos);
+    res[1].pin = false;
+    res[1].keep = true;
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 10, { 1 }, {}, nullptr, &p, &why));
+    CHECK(why.find("staying: #1") != std::string::npos);
+    res[1].keep = false;
+    res[1].priority = 10;
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 5, { 1 }, {}, nullptr, &p, &why));
+    CHECK(why.find("staying: #1") != std::string::npos);
+    res[1].priority = 0;
     /* With room everywhere, the card no model is on. */
     cards = { { 0, 30 * G }, { 1, 30 * G } };
     res = { { 0, { 0 }, 2 * G, 0, false, false, false, 10, 5 } };

@@ -73,6 +73,16 @@ bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& 
         return r.members.empty() ? named(r.id)
                                  : std::any_of(r.members.begin(), r.members.end(), named);
     };
+    {
+        std::string blocked;
+        for (const Resident& r : residents)
+            if (is_forced(r) && (r.pin || r.keep || r.priority > priority))
+                blocked += (blocked.empty() ? "" : ", ") + std::to_string(r.id);
+        if (!blocked.empty()) {
+            *why = "an exclusive partner may not leave; staying: #" + blocked;
+            return false;
+        }
+    }
 
     std::vector<std::vector<int>> sets;
     if (fixed) {

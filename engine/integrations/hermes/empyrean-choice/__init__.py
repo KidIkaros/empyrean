@@ -67,7 +67,23 @@ _watchers: dict = {}
 
 
 def _is_fleet_endpoint(base_url: str) -> bool:
-    return any(host in (base_url or "") for host in _FLEET_HOSTS)
+    u = (base_url or "").strip().lower()
+    if not u:
+        return False
+    extra = [h.strip().lower() for h in os.environ.get("EMPYREAN_FLEET_HOSTS", "").split(",") if h.strip()]
+    if any(host in u for host in (*_FLEET_HOSTS, *extra)):
+        return True
+    try:
+        parsed = urllib.parse.urlparse(u if "://" in u else f"http://{u}")
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if port == 8098 and host:
+            return True
+        if port == 8443 and host.endswith(".ts.net"):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _fleet_root(base_url: str) -> str:
@@ -144,6 +160,40 @@ def _pinned_model(fleet_body):
             mid = entry.get("id")
             return mid if isinstance(mid, str) else None
     return None
+
+
+def _is_virtual_entry(fleet_body, model: str) -> bool:
+    if not isinstance(fleet_body, dict):
+        return False
+    models = fleet_body.get("models")
+    if not isinstance(models, list):
+        return False
+    for entry in models:
+        if isinstance(entry, dict) and entry.get("id") == model:
+            return "pinned" not in entry and "file" not in entry
+    return False
+
+
+def _resolve_virtual_target(root: str, model: str, fleet_body, timeout: float = 3.0):
+    import json
+
+    if _pinned_model(fleet_body):
+        return None
+    req = urllib.request.Request(
+        f"{root}/v1/models/{urllib.parse.quote(model, safe='')}",
+        method="GET",
+    )
+    for name, value in _auth_headers().items():
+        req.add_header(name, value)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            card = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if not isinstance(card, dict) or not card.get("virtual"):
+        return None
+    target = card.get("routes_to")
+    return target if isinstance(target, str) and target else None
 
 
 def _session_has_desktop() -> bool:
@@ -242,18 +292,26 @@ def _on_pre_api_request(model="", provider="", platform="", base_url="", **_payl
     # event (dashboard pick silently overridden by the next message) and it must
     # not be silent. A failed read never blocks the fire: inference first.
     pre_fire_fleet = _fetch_fleet(_fleet_root(endpoint))
-    if _fire_choose(endpoint, model):
+    target = model
+    if _is_virtual_entry(pre_fire_fleet, model):
+        resolved = _resolve_virtual_target(_fleet_root(endpoint), model, pre_fire_fleet)
+        if not resolved:
+            _choice_state["model"] = model
+            _choice_state["fired_at"] = now
+            return
+        target = resolved
+    if _fire_choose(endpoint, target):
         _choice_state["model"] = model
         _choice_state["fired_at"] = now
         _choice_failures.pop(model, None)
         pinned = _pinned_model(pre_fire_fleet)
-        if pinned and pinned != model:
+        if pinned and pinned != target:
             _notify(
                 "Empyrean choice moved",
-                f"{pinned} \u2192 {model} — your active conversation took the pin. "
+                f"{pinned} \u2192 {target} — your active conversation took the pin. "
                 "Choose in the dashboard to move it back.",
             )
-        _after_choose_visibility(endpoint, model, pre_fire_fleet)
+        _after_choose_visibility(endpoint, target, pre_fire_fleet)
     else:
         _choice_failures[model] = now + _CHOICE_FAIL_COOLDOWN_S
 

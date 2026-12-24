@@ -1793,10 +1793,15 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
         if (!plan_room(rooms(), res, (int)cards.size(), worst, m.entry.priority, forced, {}, &cards,
                        &plan, &w, &need)) {
             std::string staying;
-            for (const Resident& r : res)
-                if (touches(r.cards, need) &&
+            for (const Resident& r : res) {
+                const auto ids = unit_ids(r);
+                const bool is_forced = std::any_of(ids.begin(), ids.end(), [&](size_t id) {
+                    return std::find(forced.begin(), forced.end(), id) != forced.end();
+                });
+                if ((touches(r.cards, need) || is_forced) &&
                     (r.pin || r.keep || r.priority > m.entry.priority))
                     staying += (staying.empty() ? "" : ", ") + models_[r.id]->entry.name;
+            }
             *why = "it needs " + std::to_string((worst + kMiB - 1) / kMiB) + " MiB on card(s) " +
                    cards_str(cards) + " and that much cannot be made free there" +
                    (staying.empty() ? std::string() : "; staying: " + staying);
@@ -3359,6 +3364,27 @@ void Fleet::load_op(Model& m) {
                 fail(m, w, by_pin ? "pinned_conflict" : "insufficient_memory");
                 return;
             }
+            {
+                std::string pinned_excl;
+                for (size_t v : exclusive_victims(m)) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    const Model& o = *models_[v];
+                    if (o.op.load() == kIdle && o.pinned.load(std::memory_order_acquire)) {
+                        pinned_excl = o.entry.name;
+                        break;
+                    }
+                }
+                if (!pinned_excl.empty()) {
+                    room.unlock();
+                    fail(m, "'" + pinned_excl +
+                            "' is the chosen resident (pinned) in an exclusive group with '" +
+                            m.entry.name + "' — to run '" + m.entry.name +
+                            "', choose it deliberately and the pinned model retires gracefully"
+                            " (POST /admin/models/" + m.entry.name + "/choose, or activate it in the TUI)",
+                         "pinned_conflict");
+                    return;
+                }
+            }
             int64_t free_host = 0;
             bool excl_blocked = false;
             const bool warm = m.warm.load();
@@ -3454,7 +3480,36 @@ void Fleet::load_op(Model& m) {
              * release our host reservation and retry once the partner clears. */
             if (grc < 0 && (exclusive_partner_yields(m) || !exclusive_victims(m).empty())) {
                 drop_reservation();
+                std::string pinned_keeper, priority_keeper;
+                for (size_t v : exclusive_victims(m)) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    const Model& o = *models_[v];
+                    if (o.op.load() == kIdle && o.pinned.load(std::memory_order_acquire) &&
+                        pinned_keeper.empty())
+                        pinned_keeper = o.entry.name;
+                    else if (o.op.load() == kIdle && o.entry.priority > m.entry.priority &&
+                             priority_keeper.empty())
+                        priority_keeper = o.entry.name;
+                }
+                const bool yielding = exclusive_partner_yields(m);
                 room.unlock();
+                if (!pinned_keeper.empty()) {
+                    fail(m, "'" + pinned_keeper +
+                            "' is the chosen resident (pinned) in an exclusive group with '" +
+                            m.entry.name + "' — to run '" + m.entry.name +
+                            "', choose it deliberately and the pinned model retires gracefully"
+                            " (POST /admin/models/" + m.entry.name + "/choose, or activate it in the TUI)",
+                         "pinned_conflict");
+                    return;
+                }
+                if (!priority_keeper.empty() && !yielding) {
+                    fail(m, "higher-priority '" + priority_keeper +
+                            "' is resident in an exclusive group with '" + m.entry.name +
+                            "' — choose '" + m.entry.name + "' deliberately to switch"
+                            " (POST /admin/models/" + m.entry.name + "/choose, or activate it in the TUI)",
+                         "insufficient_memory");
+                    return;
+                }
                 if (m.room_retries < 20) {
                     ++m.room_retries;
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));

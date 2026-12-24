@@ -50,6 +50,7 @@ server:
 memory:
   gpu-headroom-mib: 96
   host-headroom-mib: 6144
+  host-floor-mib: 6144   # 2026-12-23: default 8 GiB floor refused Qwen4 (needs 11.8 GiB pinned, only 10.95 GiB freeable); 20 GiB is available so 6 GiB floor is safe
 
 scheduler:
   load-timeout: 300s
@@ -69,8 +70,8 @@ defaults:
 models:
   qwen3.8-27b-iq3r-s-v4:
     model: /home/mo/.local/share/empyrean/fast/qwen3.8-27b-iq3r-s-v4.rad
-    max-model-len: 131072
-    max-num-seqs: 2
+    max-model-len: 65536
+    max-num-seqs: 1
     kv-cache-dtype: i4r
     vision-tower-placement: ram
     checkpoint-slots: 16
@@ -89,7 +90,7 @@ models:
       storage: nvme
       autotuned: true
       arch: qwen35
-      autotune-kv-tokens: 131072
+      autotune-kv-tokens: 65536
       autotune-kv-mib: 2212
     # nvme-resident copy (sha256-verified against the usb original, which stays as backup):
     # cold load reads at 4.9 GB/s instead of the usb bridge's 266 MB/s — the difference
@@ -255,6 +256,11 @@ models:
     prefix-cache-save: ${RADIANCE_STATE_DIR}/disciplined-prefix.cache
     checkpoint-dtype: bf16
     override-chat-template: ${RADIANCE_DEPLOY_DIR}/../chat-templates/qwen4.jinja
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    reasoning-effort-map:
+      medium: high
     metadata:
       display_name: Qwen 4 35B Disciplined (MTP-drafted)
       role: moe
@@ -385,7 +391,7 @@ models:
   # Stable role aliases (virtual pools): harnesses pointed at `active` stay on the
   # already-resident GPU model without triggering an accidental cold swap.
   active:
-    pool: [qwen4-35b-a3b-disciplined-i4r, qwen3.8-27b-iq3r-s-v4, gemma4-e4b-uncensored-w4a8, lfm3-coder-iq8r, muse-glimmer-1.5-30b-uncensored-iq4r]
+    pool: [qwen4-35b-a3b-disciplined-i4r, qwen3.8-27b-iq3r-s-v4, muse-glimmer-1.5-30b-uncensored-iq4r, gemma4-e4b-uncensored-w4a8, lfm3-coder-iq8r, gemma4-e4b-w4a8, nanbeige-3b-iq8r, minicpm5-2b-uncensored-iq8r, lfm3-1.7b-uncensored-iq8r, inkling-2-mini-iq4r-v4, ling-3.0-tiny-iq8r, inkling-2-mini-abliterated-iq4r-v4, nanbeige-3b-iq8r-df2, spark-x2.6-4b-radiance-bf16-dspark]
     metadata:
       display_name: Active Resident (no-swap alias)
       role: alias
