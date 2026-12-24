@@ -70,7 +70,7 @@ defaults:
 models:
   qwen3.8-27b-iq3r-s-v4:
     model: /home/mo/.local/share/empyrean/fast/qwen3.8-27b-iq3r-s-v4.rad
-    max-model-len: 65536
+    max-model-len: 98304
     max-num-seqs: 1
     kv-cache-dtype: i4r
     vision-tower-placement: ram
@@ -90,7 +90,7 @@ models:
       storage: nvme
       autotuned: true
       arch: qwen35
-      autotune-kv-tokens: 65536
+      autotune-kv-tokens: 98304
       autotune-kv-mib: 2212
     # nvme-resident copy (sha256-verified against the usb original, which stays as backup):
     # cold load reads at 4.9 GB/s instead of the usb bridge's 266 MB/s — the difference
