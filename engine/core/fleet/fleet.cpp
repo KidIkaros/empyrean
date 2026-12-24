@@ -943,6 +943,7 @@ private:
     json   status(bool probe_idle_cards = true);
     void   history_loop();
     json   placement(const std::string& name);
+    std::string load_progress_text(const std::string& name);
     std::string describe(const std::string& name);
     /* Adapters a resident model serves from memory: the names /v1/models lists as its cards. */
     std::vector<std::string> adapters_of(const std::string& name);
@@ -4260,6 +4261,29 @@ std::string Fleet::reload() {
     return "";
 }
 
+/* The load-wait heartbeat's progress note for `name`: its engine's phase and, once the read's
+ * total is known, how much of it is done. A virtual id resolves through the front's member list
+ * to the member mid-load. Empty when nothing about the name is loading. */
+std::string Fleet::load_progress_text(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    static const char* const kPhases[] = { "preparing", "reading weights", "starting" };
+    std::vector<const Model*> cand;
+    if (const Model* m = find(name)) cand.push_back(m);
+    if (cand.empty())
+        for (const std::string& member : front_.virtual_members(name))
+            if (const Model* m = find(member)) cand.push_back(m);
+    for (const Model* m : cand) {
+        if (!m->engine || m->resident || m->parked) continue;
+        const LoadProgress& p = m->engine->load_progress();
+        const int phase = p.phase.load();
+        std::string s = kPhases[phase >= 0 && phase <= 2 ? phase : 0];
+        if (const int64_t total = p.total.load(); total > 0)
+            s += " " + humanb(p.read.load()) + " of " + humanb(total);
+        return s;
+    }
+    return {};
+}
+
 std::string Fleet::describe(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& mp : models_) {
@@ -4738,6 +4762,14 @@ json Fleet::status(bool probe_idle_cards) {
         const server::Front::Activity a = front_.activity(n);
         j["id"] = n;
         j["state"] = server::Front::state_name(a.state);
+        /* A load refused by policy rather than breakage — the exclusive group's chosen resident
+         * holds the pin, or the host is short right now — leaves a healthy model cold, not
+         * failed. The card still carries the refusal in its error fields; the retry window and
+         * the waiters' refusal read the front's raw state, which this only renders. */
+        if (a.state == server::Front::State::Failed) {
+            const std::string ec = j.value("error_code", "");
+            if (ec == "pinned_conflict" || ec == "insufficient_memory") j["state"] = "cold";
+        }
         j["in_flight"] = a.leases;
         j["waiting"] = a.waiting;
         j.update(placement(n));
@@ -6802,6 +6834,7 @@ int Fleet::run() {
      * operator_ok predicate add_routes' guard reads, keyed deployments always. */
     front_.set_operator_rule([this](const server::HttpRequest& q) { return operator_ok(q); });
     front_.set_describe([this](const std::string& n) { return describe(n); });
+    front_.set_progress_hook([this](const std::string& n) { return load_progress_text(n); });
     front_.set_metrics([this] { return metrics(); });
     add_routes();
     const std::vector<int> qcards = startup_queue_cards();

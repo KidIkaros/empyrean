@@ -1290,6 +1290,75 @@ TEST(a_request_waits_out_a_memory_failure_within_its_wait) {
     CHECK_EQ(code(r), std::string("load_failed"));
 }
 
+/* A load refused by policy rather than breakage — the exclusive group's chosen resident holds
+ * the pin, or the host is short right now — renders cold on the model cards, not failed: the
+ * model itself is healthy, and the refusal's detail still reaches the caller. A broken load
+ * keeps rendering failed. */
+TEST(a_policy_refusal_renders_cold_not_failed_on_the_cards) {
+    LoopbackFront lf(loopback_opts("k"));
+    Front& front = lf.front;
+    front.add("unchosen", {}, 300, false);
+    front.add("cramped", {}, 300, false);
+    front.add("broken", {}, 300, false);
+    front.fail("unchosen", "'other' is the chosen resident (pinned) in an exclusive group",
+               "pinned_conflict", 60000);
+    front.fail("cramped", "it pins 11 GiB and only 9 GiB can be made free", "insufficient_memory",
+               60000);
+    front.fail("broken", "startup failed", "load_failed", 60000);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const httplib::Headers key{ { "Authorization", "Bearer k" } };
+    auto r = client.Get("/v1/models", key);
+    REQUIRE(r != nullptr);
+    const json data = json::parse(r->body)["data"];
+    const json* unchosen = find_card(data, "unchosen");
+    const json* cramped = find_card(data, "cramped");
+    const json* broken = find_card(data, "broken");
+    REQUIRE(unchosen != nullptr);
+    REQUIRE(cramped != nullptr);
+    REQUIRE(broken != nullptr);
+    CHECK_EQ(unchosen->value("state", ""), "cold");
+    CHECK_EQ(cramped->value("state", ""), "cold");
+    CHECK_EQ(broken->value("state", ""), "failed");
+    /* The refusal itself still reaches a requester as before: the rendering is the cards', the
+     * mechanics are unchanged. */
+    auto a = client.Post("/v1/chat/completions", key,
+                         R"({"model":"unchosen","messages":[{"role":"user","content":"hi"}]})",
+                         "application/json");
+    REQUIRE(a != nullptr);
+    CHECK_EQ(a->status, 503);
+    CHECK_EQ(json::parse(a->body)["error"].value("code", ""), std::string("pinned_conflict"));
+}
+
+/* A streaming request waiting through a cold load heartbeats with what the load is doing when
+ * the fleet feeds the progress hook — reading weights with a byte count, then starting — not
+ * only that it waits. */
+TEST(the_load_wait_heartbeat_carries_the_progress_note) {
+    Front front(TransportOptions{}, 5);
+    front.add("slow", {}, 30000, false);
+    DemandLog demanded;
+    demanded.wire(front);
+    front.set_progress_hook([](const std::string& name) {
+        return name == "slow" ? std::string("reading weights, 1.0 GiB of 4.0 GiB") : std::string();
+    });
+    HttpRequest q;
+    q.method = "POST";
+    q.path = "/v1/completions";
+    q.headers["Content-Type"] = "application/json";
+    q.body = R"({"model":"slow","prompt":"hello","max_tokens":2,"stream":true})";
+    HttpResponse r = front.forward(std::move(q));
+    REQUIRE(r.streaming());
+    std::string chunk;
+    REQUIRE(r.next(chunk));
+    CHECK(chunk.find(": loading model slow") != std::string::npos);
+    CHECK(chunk.find("reading weights, 1.0 GiB of 4.0 GiB") != std::string::npos);
+    /* Without the hook the beat names the model alone, exactly as before. */
+    front.set_progress_hook(nullptr);
+    REQUIRE(r.next(chunk));
+    CHECK(chunk.find(": loading model slow") != std::string::npos);
+    CHECK(chunk.find("reading weights") == std::string::npos);
+}
+
 /* When a client disconnects while Server::handoff_prefill is waiting on the prefill model, the
  * prefill-only request is cancelled on the prefill end and submit_all returns RAD_E_CANCELLED
  * without ever submitting the abandoned prompt to the decode end (blocking and streaming alike). */

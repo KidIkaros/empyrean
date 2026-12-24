@@ -155,6 +155,11 @@ public:
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
     void set_demand(std::function<void(const std::string&)> f) { demand_ = std::move(f); }
+    /* Optional hook returning a short progress note for a model mid-load ("reading weights,
+     * 4.2/19.8 GiB"), folded into the load-wait heartbeat so a long cold load shows what it is
+     * doing rather than only that it is. Called outside the Front's lock; unset, the heartbeat
+     * names the model alone. */
+    void set_progress_hook(std::function<std::string(const std::string&)> f) { progress_hook_ = std::move(f); }
     /* Extra JSON members for a model's /v1/models card (state detail, cards), and extra metrics
      * text; both from the fleet. */
     void set_describe(std::function<std::string(const std::string&)> f) { describe_ = std::move(f); }
@@ -395,6 +400,7 @@ private:
     std::function<void(const std::string&, const std::string&)> caps_learnt_;
     std::function<bool(const HttpRequest&)>        operator_rule_;
     std::function<std::string(const std::string&)> describe_;
+    std::function<std::string(const std::string&)> progress_hook_;
     std::function<std::string()>                   fleet_metrics_;
 
     mutable std::mutex      mu_;

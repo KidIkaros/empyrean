@@ -101,6 +101,17 @@ void hold_until_close(HttpResponse& r, std::shared_ptr<void> lease) {
     r.on_close = [prev, lease](bool ok) { if (prev) prev(ok); };
 }
 
+/* What a card shows for a failed model whose load was refused by policy rather than by
+ * breakage: the exclusive group's chosen resident holds the pin, or the host is short right
+ * now. Both leave a healthy model -- cold is the truth, and the card still carries the refusal
+ * in its error fields. The waiters' refusal and the retry window read the raw state; only the
+ * rendering is shaped here. */
+Front::State shown_state(Front::State st, const std::string& code) {
+    if (st == Front::State::Failed && (code == "pinned_conflict" || code == "insufficient_memory"))
+        return Front::State::Cold;
+    return st;
+}
+
 }  // namespace
 
 /* ------------------------------------------------------------------ reading the model */
@@ -1474,7 +1485,11 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model,
                             caller_is_operator(w->q), &via_virtual, w->q.closed,
                             w->ask ? &*w->ask : nullptr);
         if (g == Got::Waiting) {
-            chunk = ": loading model " + log_sanitize(w->model) + "\n\n";
+            chunk = ": loading model " + log_sanitize(w->model);
+            if (progress_hook_)
+                if (const std::string note = progress_hook_(w->model); !note.empty())
+                    chunk += " (" + note + ")";
+            chunk += "\n\n";
             return true;
         }
         if (g == Got::Refused) {
@@ -1617,7 +1632,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         return resp;
     }
     struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
-                 State st; bool virt = false; std::string routes, caps, metadata; int64_t ctx = 0; };
+                 State st; bool virt = false; std::string routes, caps, metadata, code; int64_t ctx = 0; };
     std::vector<Row> rows;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1626,6 +1641,7 @@ HttpResponse Front::models(const HttpRequest& q) {
             Row r{p.get(), nullptr, p->name, p->aliases, p->state};
             r.ctx = p->max_model_len;
             r.metadata = p->metadata;
+            r.code = p->code;
             if (!p->members.empty()) {
                 /* A virtual name's card describes the member it currently routes to, with its
                  * capability limits widened across all known pool members. */
@@ -1633,6 +1649,7 @@ HttpResponse Front::models(const HttpRequest& q) {
                 r.ctx = 0;
                 if (Entry* t = routed_locked(p.get())) {
                     r.st = t->state;
+                    r.code = t->code;
                     r.routes = t->name;
                     r.caps = pool_caps_locked(p.get(), t);
                     r.ctx = t->max_model_len;
@@ -1673,7 +1690,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         for (json& card : cards) {
             const bool own = card.value("id", "") == row.name;
             if (own) {
-                card["state"] = state_name(row.st);
+                card["state"] = state_name(shown_state(row.st, row.code));
                 if (!row.caps.empty()) card["capabilities"] = json::parse(row.caps);
                 /* The open engine's own card says what it serves; without one, the configured
                  * context stands in, so a client can size a session without loading the model. */
