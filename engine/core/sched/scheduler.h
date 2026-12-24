@@ -150,6 +150,14 @@ struct SchedReq {
      * fit would inflate the prompt and hit totals. */
     int32_t  hit_attn = 0;
     bool     hit_owed = false;
+    /* The hit's divergence-shape facts (CacheHit), kept whole for prefix-stability telemetry:
+     * the linear checkpoint depth, the resume position's chained-hash identity, the prompt's own
+     * chain-end identity, and whether the cache continued past the prompt's departure point (the
+     * rewrite/foreign-share signal). Position- and hash-only; no content is ever exposed. */
+    int32_t  hit_linear = 0;
+    uint64_t hit_tip_hash = 0;
+    uint64_t hit_end_hash = 0;
+    uint8_t  hit_cont_children = 0;
     /* Why that hit was cut, for the counters (SchedMetrics::hit_cut_*): to nothing, or to a
      * snapshot more than an interval below it. */
     enum class HitCut : uint8_t { None, NoSnapshot, Window, Adopt, ResumedBelow };
@@ -392,6 +400,15 @@ public:
         /* The runtime LoRA slot this row runs with, -1 for the base. The name is the caller's:
          * rad::Engine::lora_names() indexes by slot. */
         int32_t  lora_slot = -1;
+        /* The admission hit's divergence-shape facts (SchedReq; CacheHit), frozen here so a
+         * finished request still reports where its prompt diverged from the cache: linear
+         * checkpoint depth, resume-position and prompt-end chained-hash identities, and the
+         * departure point's continuation count (0 = pure append; 1+ = rewrite or foreign head). */
+        int32_t  hit_linear = 0;
+        int32_t  hit_attn = 0;
+        uint64_t hit_tip_hash = 0;
+        uint64_t hit_end_hash = 0;
+        uint8_t  hit_cont_children = 0;
         double   age_s = 0;
         double   ttft_s = -1;          /* negative until the first token */
         double   prefill_s = -1;       /* first token minus admission; negative until both */

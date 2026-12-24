@@ -379,6 +379,14 @@ void History::track_requests(const std::string& model_id, Model& m, const json& 
             if (std::isfinite(ttft)) tq["ttft"] = ttft;
             if (pf > 0 && fresh > 0) tq["pf"] = round4(fresh / pf);
             if (tps > 0) tq["tps"] = round4(tps);
+            /* Divergence-shape facts (prefix-stability telemetry): linear checkpoint depth,
+             * chained-hash identities of the resume position and the prompt end, and the
+             * departure point's abandoned-continuation count. */
+            if (num0(r, "hit_linear") > 0) tq["hit_linear"] = num0(r, "hit_linear");
+            if (num0(r, "hit_attn") > 0) tq["hit_attn"] = num0(r, "hit_attn");
+            if (!text(r, "hit_tip").empty()) tq["hit_tip"] = text(r, "hit_tip");
+            if (!text(r, "hit_end").empty()) tq["hit_end"] = text(r, "hit_end");
+            if (num0(r, "hit_cont") > 0) tq["hit_cont"] = num0(r, "hit_cont");
             telemetry_queue_.push_back(std::move(tq));
             if (telemetry_queue_.size() > 2000) telemetry_queue_.pop_front();
         }

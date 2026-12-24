@@ -144,6 +144,16 @@ struct RequestStat {
     int64_t     kv_tokens = 0;
     int32_t     n_draft = 0;
     int32_t     slot = -1;
+    /* Divergence-shape facts of the admission prefix hit, for prefix-stability telemetry:
+     * the linear checkpoint depth, chained-hash identities of the resume position and the
+     * prompt's own chain end, and how many cached continuations the departure point abandoned
+     * (0 = pure append; 1+ = rewrite or foreign shared head). Hashes name positions, never
+     * content. */
+    int32_t     hit_linear = 0;
+    int32_t     hit_attn = 0;
+    uint64_t    hit_tip_hash = 0;
+    uint64_t    hit_end_hash = 0;
+    uint8_t     hit_cont_children = 0;
     /* The runtime LoRA this row runs under; "" for the base. */
     std::string lora;
     /* The request's session label (OpenAI session_id or Anthropic metadata.user_id); "" when unset. */

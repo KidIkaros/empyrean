@@ -4671,6 +4671,14 @@ void Fleet::history_loop() {
                 if (rq.contains("ttft") && rq["ttft"].is_number()) ev["ttft_s"] = rq["ttft"].get<double>();
                 if (rq.contains("pf") && rq["pf"].is_number()) ev["prefill_tps"] = rq["pf"].get<double>();
                 if (rq.contains("tps") && rq["tps"].is_number()) ev["decode_tps"] = rq["tps"].get<double>();
+                /* Prefix-stability divergence facts: with these, offline analysis can separate
+                 * healthy appends from rewrites (hit_cont > 0), locate divergence depth, and
+                 * link conversation turns by chained-hash identity without any content. */
+                if (rq.contains("hit_linear") && rq["hit_linear"].is_number()) ev["hit_linear"] = rq["hit_linear"];
+                if (rq.contains("hit_attn") && rq["hit_attn"].is_number()) ev["hit_attn"] = rq["hit_attn"];
+                if (rq.contains("hit_tip") && rq["hit_tip"].is_string()) ev["hit_tip"] = rq["hit_tip"];
+                if (rq.contains("hit_end") && rq["hit_end"].is_string()) ev["hit_end"] = rq["hit_end"];
+                if (rq.contains("hit_cont") && rq["hit_cont"].is_number()) ev["hit_cont"] = rq["hit_cont"];
                 if (last_accept.count(mid)) ev["draft_accept_rate"] = std::round(last_accept[mid] * 10000.0) / 10000.0;
                 if (last_tok_step.count(mid)) ev["tok_per_step"] = std::round(last_tok_step[mid] * 100.0) / 100.0;
                 if (last_exp_hit.count(mid)) ev["exp_hit_rate"] = std::round(last_exp_hit[mid] * 10000.0) / 10000.0;

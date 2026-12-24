@@ -100,6 +100,19 @@ struct CacheHit {
      * enough: the next could be the same conversation going on. A snapshot there serves every
      * request that starts with that head (Scheduler::admit_one). Uncapped by a HitCap. */
     int32_t branch_at       = 0;
+    /* Divergence-shape facts for prefix-stability telemetry (position- and hash-only, never
+     * content). `tip_hash` is the truncated chained hash of the deepest matched entry -- the
+     * exact cache position the request resumes from; two turns of one conversation link when a
+     * later turn's tip_hash matches an earlier turn's end_hash depth-wise. `end_hash` is the
+     * truncated chained hash of the prompt's own last full block -- the chain tip this request
+     * extends. Both are 0 when there is nothing to name. `cont_children` counts cached
+     * continuations past the point where the prompt's content departed: 0 there means a pure
+     * append past everything cached, while 1+ means the prompt abandoned continuation(s) the
+     * cache already held -- the rewrite (or foreign shared-head) signal. Captured at the walk's
+     * natural stop, before any HitCap give-back. */
+    uint64_t tip_hash       = 0;
+    uint64_t end_hash       = 0;
+    uint8_t  cont_children  = 0;
 };
 
 /* Ends a hit early on purpose: at or below `tokens`, on a block and (with recurrent state) on the

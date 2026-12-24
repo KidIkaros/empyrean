@@ -389,6 +389,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
 
     const int64_t n_full = (int64_t)tokens.size() / block_size_;
     std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    if (n_full > 0) hit.end_hash = hs[(size_t)n_full - 1].hi ^ hs[(size_t)n_full - 1].lo;
 
     int64_t matched = 0;
     bool departed = false;              /* the prompt goes on where nothing is cached */
@@ -409,6 +410,11 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
 
     if (departed && matched > 0 && matched_entries[(size_t)matched - 1]->n_children >= 2)
         hit.branch_at = (int32_t)(matched * block_size_);
+    /* The rewrite/foreign-share fact, taken where the walk stopped on its own: a departure point
+     * the cache already continues past. Deliberately before the give-back/backoff adjustments
+     * below -- a shortened hit still diverged where it diverged. */
+    if (departed && matched > 0)
+        hit.cont_children = matched_entries[(size_t)matched - 1]->n_children;
 
     /* Back a full hit off by one entry so one token remains to compute a logit from. */
     if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
@@ -448,6 +454,9 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
      * promoted for this lookup, would look idle since its publish. */
     if (tiers_ && matched > 0) tiers_->note_hits(hs.data(), matched, now);
     hit.n_attn_tokens = (int32_t)(matched * block_size_);
+    /* The resume position's identity, after every adjustment above settled `matched`: the entry
+     * is keyed by exactly this chained hash, so no cache access is needed to name it. */
+    if (matched > 0) hit.tip_hash = hs[(size_t)matched - 1].hi ^ hs[(size_t)matched - 1].lo;
     stats_.block_hits += matched;
     stats_.block_misses += n_full - matched;
 
@@ -481,6 +490,7 @@ CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
 
     const int64_t n_full = (int64_t)tokens.size() / block_size_;
     const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    if (n_full > 0) hit.end_hash = hs[(size_t)n_full - 1].hi ^ hs[(size_t)n_full - 1].lo;
 
     int64_t matched = 0;
     bool departed = false;
@@ -495,6 +505,7 @@ CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
 
     if (departed && matched > 0 && last_entry && last_entry->n_children >= 2)
         hit.branch_at = (int32_t)(matched * block_size_);
+    if (departed && matched > 0 && last_entry) hit.cont_children = last_entry->n_children;
 
     if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
 
@@ -516,6 +527,7 @@ CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
     }
 
     hit.n_attn_tokens = (int32_t)(matched * block_size_);
+    if (matched > 0) hit.tip_hash = hs[(size_t)matched - 1].hi ^ hs[(size_t)matched - 1].lo;
     if (!has_linear_) {
         hit.n_linear_tokens = hit.n_attn_tokens;
         return hit;

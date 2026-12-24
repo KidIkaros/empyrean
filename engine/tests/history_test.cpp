@@ -345,6 +345,35 @@ TEST(a_request_is_recorded_once_when_it_finishes) {
     CHECK_EQ((int)h.model_since("m", 11.5)["requests"].size(), 0);
 }
 
+/* A finished request's divergence-shape facts (hit_linear/hit_tip/hit_end/hit_cont) ride the
+ * telemetry queue, so the fleet's alpha events can separate healthy appends from rewrites
+ * offline. Absent or zero facts stay absent. */
+TEST(a_finished_request_s_divergence_facts_ride_the_telemetry_queue) {
+    History h;
+    json s = stats(7, 100, 2.2e9, 10);
+    s["requests"] = json::parse(R"([{"id": "r1", "state": "done", "prompt": 400, "cached": 256, "output": 90, "ctx": 490,
+                                     "ttft_s": 0.25, "prefill_s": 0.5, "tps": 55,
+                                     "hit_linear": 256, "hit_attn": 384, "hit_tip": "0123456789ab", "hit_end": "fedcba987654", "hit_cont": 1},
+                                    {"id": "r2", "state": "done", "prompt": 100, "cached": 0, "output": 5, "ctx": 105, "tps": 40}])");
+    h.model_sample("m", s, 11.0);
+
+    const std::vector<json> q = h.take_finished_requests();
+    REQUIRE_EQ((int)q.size(), 2);
+    CHECK_EQ((int)q[0]["hit_linear"].get<double>(), 256);
+    CHECK_EQ((int)q[0]["hit_attn"].get<double>(), 384);
+    CHECK_EQ(q[0]["hit_tip"].get<std::string>(), "0123456789ab");
+    CHECK_EQ(q[0]["hit_end"].get<std::string>(), "fedcba987654");
+    CHECK_EQ((int)q[0]["hit_cont"].get<double>(), 1);
+    /* r2 carries nothing: the keys stay out of the export entirely. */
+    CHECK(!q[1].contains("hit_linear"));
+    CHECK(!q[1].contains("hit_attn"));
+    CHECK(!q[1].contains("hit_tip"));
+    CHECK(!q[1].contains("hit_end"));
+    CHECK(!q[1].contains("hit_cont"));
+    /* The drain is a drain. */
+    CHECK_EQ((int)h.take_finished_requests().size(), 0);
+}
+
 /* When a finished request stays visible with state "done" carrying its final counters and then
  * ages out on a later sample, History records the final counters once (issue #793). */
 TEST(done_request_records_final_counters_once_and_ignores_subsequent_aging) {

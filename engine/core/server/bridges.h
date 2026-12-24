@@ -292,6 +292,11 @@ public:
             o.kv_tokens       = r.kv_tokens;
             o.n_draft         = r.n_draft;
             o.slot            = r.slot;
+            o.hit_linear         = r.hit_linear;
+            o.hit_attn           = r.hit_attn;
+            o.hit_tip_hash       = r.hit_tip_hash;
+            o.hit_end_hash       = r.hit_end_hash;
+            o.hit_cont_children  = r.hit_cont_children;
             o.lora = r.lora_slot >= 0 && r.lora_slot < (int)lnames.size() ? lnames[(size_t)r.lora_slot]
                                                                            : std::string();
             o.age_s           = r.age_s;

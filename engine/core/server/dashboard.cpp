@@ -20,6 +20,7 @@
 #include "util/json.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <functional>
 #include <vector>
@@ -676,6 +677,21 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             j["kv_blocks"] = q.kv_blocks;
             j["draft"]     = q.n_draft;
             j["slot"]      = q.slot;
+            /* Divergence-shape facts, hex-encoded: json numbers are doubles and would round
+             * the 64-bit identities. 48 bits is collision-proof at conversation-log scale. */
+            if (q.hit_linear > 0) j["hit_linear"] = q.hit_linear;
+            if (q.hit_attn > 0) j["hit_attn"] = q.hit_attn;
+            if (q.hit_tip_hash) {
+                char hex[13];
+                snprintf(hex, sizeof(hex), "%012llx", (unsigned long long)(q.hit_tip_hash & 0xffffffffffffULL));
+                j["hit_tip"] = hex;
+            }
+            if (q.hit_end_hash) {
+                char hex[13];
+                snprintf(hex, sizeof(hex), "%012llx", (unsigned long long)(q.hit_end_hash & 0xffffffffffffULL));
+                j["hit_end"] = hex;
+            }
+            if (q.hit_cont_children) j["hit_cont"] = q.hit_cont_children;
             if (!q.lora.empty()) j["lora"] = q.lora;
             if (!q.session_id.empty()) j["session_id"] = q.session_id;
             j["age_s"]     = q.age_s;

@@ -763,6 +763,10 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.reap_pending = false;
     s.ckpt_src = -1;
     s.hit_attn = 0;
+    s.hit_linear = 0;
+    s.hit_tip_hash = 0;
+    s.hit_end_hash = 0;
+    s.hit_cont_children = 0;
     s.hit_owed = false;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
      * release and its restore would be cut. */
@@ -1168,6 +1172,11 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
         ds.stat.ctx_tokens      = s.seq_len();
         ds.stat.slot            = s.slot;
         ds.stat.lora_slot       = r.lora_slot;
+        ds.stat.hit_linear         = s.hit_linear;
+        ds.stat.hit_attn           = s.hit_attn;
+        ds.stat.hit_tip_hash       = s.hit_tip_hash;
+        ds.stat.hit_end_hash       = s.hit_end_hash;
+        ds.stat.hit_cont_children  = s.hit_cont_children;
         ds.stat.age_s           = (double)(now - s.arrived_us) / 1e6;
         ds.stat.ttft_s          = s.first_tok_us ? (double)(s.first_tok_us - s.arrived_us) / 1e6 : -1.0;
         ds.stat.prefill_s       = (s.first_tok_us && s.admitted_us)
@@ -1549,6 +1558,11 @@ int Scheduler::requests_locked(ReqStat* out, int max) const {
         o.n_draft         = s.n_draft;
         o.slot            = s.slot;
         o.lora_slot       = r.lora_slot;
+        o.hit_linear         = s.hit_linear;
+        o.hit_attn           = s.hit_attn;
+        o.hit_tip_hash       = s.hit_tip_hash;
+        o.hit_end_hash       = s.hit_end_hash;
+        o.hit_cont_children  = s.hit_cont_children;
         o.age_s           = (double)(now - s.arrived_us) / 1e6;
         o.ttft_s          = s.first_tok_us ? (double)(s.first_tok_us - s.arrived_us) / 1e6 : -1.0;
         o.prefill_s       = (s.first_tok_us && s.admitted_us)
@@ -2178,6 +2192,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         s.hit_attn = 0;
         s.hit_owed = true;
         s.hit_cut = SchedReq::HitCut::None;
+        s.hit_linear = 0;
+        s.hit_tip_hash = 0;
+        s.hit_end_hash = 0;
+        s.hit_cont_children = 0;
     }
 
     /* Check what no hit can change first (a free card index, a budget that fits a chunk): a
@@ -2366,6 +2384,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         s.ckpt_src = (reuse > 0 && reuse == h.n_linear_tokens &&
                       (has_linear_state_ || win_hit)) ? h.checkpoint_slot : -1;
         s.hit_attn = h.n_attn_tokens;
+        s.hit_linear = h.n_linear_tokens;
+        s.hit_tip_hash = h.tip_hash;
+        s.hit_end_hash = h.end_hash;
+        s.hit_cont_children = h.cont_children;
     }
 
     /* A fresh prefill is admitted only when its WHOLE prompt plus one decode position fits
@@ -2519,6 +2541,10 @@ void Scheduler::undo_hit(SchedReq& s) {
     r.n_cached = 0;
     s.ckpt_src = -1;
     s.hit_attn = 0;
+    s.hit_linear = 0;
+    s.hit_tip_hash = 0;
+    s.hit_end_hash = 0;
+    s.hit_cont_children = 0;
 }
 
 /* The cap a drafter refill puts on a prefix hit (draft_refill_): the hit ends one window before the

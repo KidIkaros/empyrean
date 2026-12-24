@@ -2565,6 +2565,106 @@ TEST(a_hit_reports_the_head_two_cached_prompts_left_differently) {
     CHECK_EQ(f.pc.lookup(d, {}).branch_at, 0);
 }
 
+/* Divergence-shape telemetry (CacheHit::tip_hash/end_hash/cont_children): the positions and
+ * chained-hash identities offline analysis links conversation turns and separates healthy
+ * appends from rewrites with, never any content. */
+TEST(a_lookup_names_an_append_with_zero_continuations_and_links_it_forward) {
+    Fixture f(/*with_linear=*/false);
+
+    /* Turn one: 512 tokens, 32 blocks. Its own lookup backs the full hit off one entry, so the
+     * tip names block 30 while the end names the chain tip at block 31. */
+    const auto t1 = tok_run(1000, 512);
+    publish(f, 1, t1, 512);
+    const auto hs1 = chain_of(t1);
+    const CacheHit h1 = f.pc.lookup(t1, {});
+    CHECK_EQ(h1.n_attn_tokens, 496);
+    CHECK_EQ(h1.end_hash, hs1[31].hi ^ hs1[31].lo);
+    CHECK_EQ(h1.tip_hash, hs1[30].hi ^ hs1[30].lo);
+    CHECK_EQ(h1.cont_children, 0);
+
+    /* Turn two, a pure append: all 32 cached blocks hit, the prompt departs where nothing is
+     * cached, and nothing cached continues past the departure -- cont_children 0. The tip the
+     * append resumes from is exactly turn one's chain end: the forward link. */
+    auto t2 = t1;
+    for (int i = 0; i < 64; ++i) t2.push_back(5000 + i);
+    const CacheHit h2 = f.pc.lookup(t2, {});
+    CHECK_EQ(h2.n_attn_tokens, 512);
+    CHECK_EQ(h2.tip_hash, h1.end_hash);
+    CHECK_EQ(h2.cont_children, 0);
+    /* Its own end is its own last full block, not anything turn one named. */
+    const auto hs2 = chain_of(t2);
+    CHECK_EQ(h2.end_hash, hs2.back().hi ^ hs2.back().lo);
+    CHECK(h2.end_hash != h2.tip_hash);
+}
+
+TEST(a_rewrite_departure_reports_the_cached_continuations_it_abandoned) {
+    Fixture f(/*with_linear=*/false);
+
+    const auto t1 = tok_run(1000, 512);
+    publish(f, 1, t1, 512);
+
+    /* The harness rewrote everything past token 256 (block 16): the hit stops at block 15, and
+     * the departure entry has exactly one cached continuation -- the original conversation's --
+     * so the rewrite signal is cont_children 1. */
+    auto t2 = t1;
+    for (size_t i = 256; i < t2.size(); ++i) t2[i] += 10000;
+    const CacheHit h = f.pc.lookup(t2, {});
+    CHECK_EQ(h.n_attn_tokens, 256);
+    CHECK_EQ(h.cont_children, 1);
+    /* The resume position names block 15, which no turn's chain end names: a rewrite links
+     * backward to an older, shorter state, never to the turn it rewrites. */
+    const auto hs1 = chain_of(t1);
+    CHECK_EQ(h.tip_hash, hs1[15].hi ^ hs1[15].lo);
+    const CacheHit h1 = f.pc.lookup(t1, {});
+    CHECK(h.tip_hash != h1.end_hash);
+}
+
+TEST(a_foreign_shared_head_reads_as_continuations_too_and_a_cold_prompt_names_nothing) {
+    Fixture f(/*with_linear=*/false);
+
+    /* Two conversations open with the same 64-token head and part ways: a third prompt on that
+     * head departs where both are cached past, so cont_children is 2 -- the foreign-share shape,
+     * separable from a rewrite only by linkage (its tip names no turn of its own family). */
+    const auto head = tok_run(10, 64);
+    auto with_tail = [&](int32_t base) {
+        auto p = head;
+        for (int i = 0; i < 48; ++i) p.push_back(base + i);
+        return p;
+    };
+    publish(f, 1, with_tail(1000), 112);
+    publish(f, 2, with_tail(2000), 112);
+    const CacheHit h = f.pc.lookup(with_tail(3000), {});
+    CHECK_EQ(h.n_attn_tokens, 64);
+    CHECK_EQ(h.cont_children, 2);
+
+    /* A fully novel prompt hits nothing: no tip, no continuations -- but its own chain end still
+     * gets a name, so the turn a later continuation links back to exists in the telemetry. */
+    const auto novel = tok_run(9000, 128);
+    const CacheHit hc = f.pc.lookup(novel, {});
+    CHECK_EQ(hc.n_attn_tokens, 0);
+    CHECK_EQ(hc.tip_hash, 0ULL);
+    CHECK_EQ(hc.cont_children, 0);
+    const auto hsn = chain_of(novel);
+    CHECK_EQ(hc.end_hash, hsn.back().hi ^ hsn.back().lo);
+}
+
+TEST(probe_hit_reports_the_same_divergence_shape_as_lookup) {
+    Fixture f(/*with_linear=*/false);
+
+    const auto t1 = tok_run(1000, 256);
+    publish(f, 1, t1, 256);
+    auto t2 = t1;
+    for (size_t i = 128; i < t2.size(); ++i) t2[i] += 10000;
+
+    const CacheHit h = f.pc.lookup(t2, {});
+    const CacheHit p = f.pc.probe_hit(t2, {});
+    CHECK_EQ(p.n_attn_tokens, h.n_attn_tokens);
+    CHECK_EQ(p.tip_hash, h.tip_hash);
+    CHECK_EQ(p.end_hash, h.end_hash);
+    CHECK_EQ(p.cont_children, h.cont_children);
+    CHECK_EQ(p.cont_children, 1);
+}
+
 TEST(prefix_cache_lru_eviction_order) {
     Fixture f(/*with_linear=*/false);
 

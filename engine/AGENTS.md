@@ -700,6 +700,19 @@ and does nothing, and `start` refuses on VRAM. Verify with pgrep -fa bin/empyrea
 and check /proc/<pid>/exe before terminating by hand; graceful SIGTERM takes
 30-60s (prefix-cache persistence flushes on exit).
 
+Divergence-shape telemetry (added 2026-12-24, adjudicated against this posture):
+the per-request stats carry hit_tip/hit_end as 48-bit-truncated chained hashes
+in hex plus hit_cont/hit_linear — position identities only, never content. The
+exposure analysis: a chained hash is non-reversible, and confirming a guessed
+prefix requires already knowing the exact full token chain up to that point, so
+the oracle yields nothing the guesser did not bring. Correlation of requests
+sharing a chain was already possible through prompt sizes, timing, and client-
+set session_id; the hashes add precision to linkage, not a new category. No
+paths, usernames, topology, or machine names. The pipeline is prefix.cpp ->
+scheduler admission capture -> stats json -> history.cpp telemetry queue ->
+fleet alpha-events.jsonl; mem_test/history_test pin the semantics. Do not widen
+the truncation or add raw content — the linkage math does not need more bits.
+
 ## Priority IS eviction rank — production incident 2026-12-19 (do not re-derive)
 
 - fleet.cpp room-planning admits eviction of resident `r` only when
