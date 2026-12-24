@@ -708,14 +708,48 @@ std::string HttpRequest::host_authority() const {
     return h;
 }
 
-bool HttpRequest::host_is_loopback() const {
-    const std::string h = host_authority();
-    if (h.empty()) return peer.empty();   /* no Host: an in-process dispatch, never a socket */
+/* The loopback names a URL authority can carry: the localhost names, a 127.0.0.1/8 literal,
+ * or [::1]. Shared by the Host leg and the Origin leg — a page minted at any of them was
+ * loaded from this machine, which no remote page can imitate. */
+static bool authority_is_loopback(const std::string& h) {
     if (h == "localhost" || h == "ip6-localhost" || h == "ip6-loopback") return true;
     in_addr v4{};
     if (inet_pton(AF_INET, h.c_str(), &v4) == 1) return (ntohl(v4.s_addr) >> 24) == 127;
     in6_addr v6{};
     return inet_pton(AF_INET6, h.c_str(), &v6) == 1 && IN6_IS_ADDR_LOOPBACK(&v6);
+}
+
+bool HttpRequest::host_is_loopback() const {
+    const std::string h = host_authority();
+    if (h.empty()) return peer.empty();   /* no Host: an in-process dispatch, never a socket */
+    return authority_is_loopback(h);
+}
+
+bool HttpRequest::origin_is_loopback() const {
+    /* The Origin is a scheme://authority[/path] the browser derives from the page's own URL —
+     * never writable by script, so a loopback authority in it is proof the page itself was
+     * served from a loopback address: a local proxy or dev server the operator runs, exactly
+     * the client the loopback admit exists for. A remote page cannot mint one (its own URL is
+     * never loopback; under DNS rebinding the authority is the attacker's name, not a literal),
+     * and "null" — the sandboxed/opaque origin — is no loopback either. */
+    std::string origin = ascii_lower(header("Origin"));
+    const size_t at = origin.find("://");
+    if (at == std::string::npos) return false;
+    std::string auth = origin.substr(at + 3);
+    const size_t slash = auth.find('/');
+    if (slash != std::string::npos) auth.erase(slash);
+    if (auth.empty()) return false;
+    if (auth.front() == '[') {
+        const size_t close = auth.find(']');
+        if (close == std::string::npos) return false;
+        auth = auth.substr(1, close - 1);
+    } else {
+        const size_t colon = auth.rfind(':');
+        if (colon != std::string::npos && auth.find(':') == colon &&
+            auth.find_first_not_of("0123456789", colon + 1) == std::string::npos)
+            auth.erase(colon);
+    }
+    return authority_is_loopback(auth);
 }
 
 /* The identity the keyless "loopback only" guards accept: the socket is loopback, the request
@@ -731,11 +765,19 @@ bool HttpRequest::host_is_loopback() const {
  * still require loopback or an API key, and the foreign-Origin refusal is kept on every route.
  * With `keyless_subnets` the socket leg also passes a peer inside one of the listed networks and
  * the Host leg also passes a numeric literal inside one — a client on the trusted subnet is the
- * operator exactly as a loopback one is, under the same foreign-Origin refusal. */
+ * operator exactly as a loopback one is, under the same foreign-Origin refusal. The one Origin
+ * refinement, added for Host-rewriting loopback proxies (the operator's own preview/dev tooling):
+ * a page whose Origin authority is itself loopback was served from this machine — unforgeable
+ * by any remote or rebinding page — so it is not foreign. */
 bool local_operator(const HttpRequest& req, const std::string& bind_host,
                     const std::vector<std::string>& local_hosts, bool keyless_remote_access,
                     const std::vector<std::string>& keyless_subnets) {
-    if (req.is_cross_origin()) return false;
+    /* A cross-origin page is a foreign deputy and never rides the keyless admit — unless its
+     * own Origin is loopback: that origin is unforgeable proof the page was served from a
+     * loopback address (a local proxy/dev server — the operator's own tooling, a local user
+     * either way). Without the refinement a Host-rewriting loopback proxy makes every browser
+     * cross-origin and the operator's own dashboard dies behind his own proxy. */
+    if (req.is_cross_origin() && !req.origin_is_loopback()) return false;
     if (keyless_remote_access && (req.method == "GET" || req.method == "HEAD")) return true;
     if (!req.peer_is_loopback() && !req.peer_in_cidrs(keyless_subnets)) return false;
     if (req.host_is_loopback()) return true;

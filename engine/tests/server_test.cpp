@@ -3309,6 +3309,41 @@ TEST(local_operator_with_keyless_subnets_admits_the_trusted_network) {
     CHECK(ask("127.0.0.1:50122", "localhost:8098", nullptr, subnets));
 }
 
+/* A loopback Origin is unforgeable proof the page was served from this machine: the browser
+ * derives it from the page's own URL, a remote page's URL is never loopback, and a rebinding
+ * page's authority is the attacker's name, not a literal. The Host-rewriting loopback proxy —
+ * the operator's preview/dev tooling — is therefore admitted through the Origin refinement
+ * while every foreign origin stays refused, and the socket and Host legs still gate the rest. */
+TEST(local_operator_admits_a_loopback_origin_through_a_rewriting_proxy) {
+    auto ask = [&](const char* peer, const char* host, const char* origin) {
+        HttpRequest q;
+        q.peer = q.raw_peer = peer;
+        if (host) q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        return local_operator(q, "0.0.0.0", {}, false);
+    };
+    /* The preview-proxy shape that motivated the rule: the page origin is a loopback one at
+     * some other port, the proxy rewrote Host to the upstream — the POST a browser always
+     * annotates is the operator's own tooling, not a foreign deputy. */
+    CHECK(ask("127.0.0.1:50122", "127.0.0.1:8098", "http://localhost:9999"));
+    CHECK(ask("127.0.0.1:50122", "127.0.0.1:8098", "http://127.0.0.1:9999"));
+    CHECK(ask("127.0.0.1:50122", "127.0.0.1:8098", "http://[::1]:9999"));
+    /* Every loopback authority form counts: no port at all, the localhost synonyms. */
+    CHECK(ask("127.0.0.1:50122", "127.0.0.1:8098", "http://localhost"));
+    /* A foreign Origin is foreign whatever else is true — the rebinding page and the hostile
+     * one are exactly as refused as before the refinement existed. */
+    CHECK(!ask("127.0.0.1:50122", "127.0.0.1:8098", "http://evil.test:9999"));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8098", "http://evil.test"));
+    CHECK(!ask("127.0.0.1:50122", "127.0.0.1:8098", "http://10.0.0.5:9999"));
+    /* "null" — the opaque origin of a sandboxed frame — is no loopback either. */
+    CHECK(!ask("127.0.0.1:50122", "127.0.0.1:8098", "null"));
+    /* The refinement is never a pass by itself: a remote socket with a loopback origin still
+     * dies on the socket leg, and a loopback socket whose Host names nothing local dies on
+     * the Host leg — the three legs layer exactly as they did. */
+    CHECK(!ask("192.168.1.20:50122", "127.0.0.1:8098", "http://localhost:9999"));
+    CHECK(!ask("127.0.0.1:50122", "evil.test:8098", "http://localhost:9999"));
+}
+
 /* Families must agree in both legs: an IPv6 subnet does not admit IPv4 peers whose bytes it
  * happens to embed, and a v6 literal Host matches a v6 subnet only. */
 TEST(keyless_subnet_matching_is_family_exact) {

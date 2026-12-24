@@ -83,9 +83,13 @@ struct HttpRequest {
     bool        peer_in_cidrs(const std::vector<std::string>& cidrs) const;
     /* True when the request comes from a browser on another origin: an `Origin` header whose
      * authority differs from `Host`. Scripts send no Origin, so this never fires for curl or an
-     * SDK. Through a proxy that rewrites Host, every browser reads as cross-origin -- which is
-     * exactly the case the "loopback-only" guards must not wave through. */
+     * SDK. Through a proxy that rewrites Host, every browser reads as cross-origin — the guards
+     * still refuse the foreign ones, and wave through only what origin_is_loopback proves local. */
     bool        is_cross_origin() const;
+    /* True when the Origin header's authority is itself loopback (localhost, 127.0.0.1/8,
+     * [::1]) — proof the asking page was served from a loopback address, which no remote or
+     * rebinding page can mint. False when there is no Origin, and for "null". */
+    bool        origin_is_loopback() const;
     /* The Host header's authority, lowercased with the port stripped; "" when there is no Host.
      * The name a browser believes it is talking to — under DNS rebinding the attacker's own, and
      * through a proxy the public one, neither of which the peer's address shows. */
