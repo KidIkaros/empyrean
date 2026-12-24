@@ -34,6 +34,7 @@ import re
 import shutil
 import sqlite3
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -187,6 +188,67 @@ def valid_namespace(value):
     if not value or len(value) > 80 or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
         return ""
     return value
+
+
+# Project scoping (2026-12-23): entries archived while the client works in one repository must
+# not bleed into a conversation about another. The project key is the git toplevel when the
+# detected working directory sits inside one, else the directory itself; "" means no project
+# was detected and the entry is global evidence, visible everywhere.
+CWD_PATTERNS = [
+    re.compile(r"""(?im)^\s*(?:current\s+)?(?:working\s+(?:directory|dir)|cwd|workspace(?:\s+root)?|project(?:\s+root)?|repository|repo(?:\s+root)?)\s*[:=]\s*["'`]?(/[^\s"'`<>\]})]+)"""),
+    re.compile(r"""<(?:cwd|working_directory|workspace|project_root)>(/[^<]+)</(?:cwd|working_directory|workspace|project_root)>"""),
+]
+_project_cache = {}
+
+
+def project_key(path):
+    """The stable key one working directory shares with every other path inside the same
+    repository: the git toplevel when there is one, the directory itself otherwise. Results
+    never change for a path, so they are cached for the process's life."""
+    path = os.path.normpath(str(path or "").strip())
+    if not path.startswith("/") or path == "/":
+        return ""
+    if path in _project_cache:
+        return _project_cache[path]
+    key = path
+    probe = path
+    if not os.path.isdir(probe):
+        probe = os.path.dirname(probe)
+    try:
+        out = subprocess.run(
+            ["git", "-C", probe, "rev-parse", "--show-toplevel"],
+            capture_output=True, timeout=3, text=True,
+        )
+        top = out.stdout.strip()
+        if out.returncode == 0 and top.startswith("/"):
+            key = os.path.normpath(top)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    _project_cache[path] = key
+    return key
+
+
+def detect_project(messages):
+    """The working directory the client's harness declares in its system prompt, as a project
+    key. Only explicit declarations count -- a path that merely appears in conversation text is
+    evidence, never a scope. "" when nothing declares one: the entry stays global evidence."""
+    scanned = 0
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "system":
+            if scanned:
+                break
+            continue
+        scanned += 1
+        if scanned > 3:
+            break
+        text = message_text(msg)[:20000]
+        for pat in CWD_PATTERNS:
+            m = pat.search(text)
+            if m:
+                key = project_key(m.group(1))
+                if key:
+                    return key
+    return ""
 
 
 def default_memory_dir():
@@ -366,13 +428,19 @@ class MemoryStore:
             END;
             """
         )
+        # Project scoping migration: entries written before the column existed stay global
+        # evidence (project ''), visible in every scope exactly as they were before.
+        cols = {str(r[1]) for r in self.db.execute("PRAGMA table_info(entries)").fetchall()}
+        if "project" not in cols:
+            self.db.execute("ALTER TABLE entries ADD COLUMN project TEXT NOT NULL DEFAULT ''")
+        self.db.execute("CREATE INDEX IF NOT EXISTS entries_project ON entries(namespace, project, id)")
         self.db.commit()
 
     def close(self):
         with self.lock:
             self.db.close()
 
-    def add_entry(self, namespace, kind, conversation, role, content, *, created_at=None, model="", compacted=False):
+    def add_entry(self, namespace, kind, conversation, role, content, *, created_at=None, model="", compacted=False, project=""):
         namespace = valid_namespace(namespace) or "default"
         conversation = str(conversation or "conversation")[:160]
         role = str(role or kind)[:32]
@@ -387,15 +455,16 @@ class MemoryStore:
         with self.lock:
             cur = self.db.execute(
                 """INSERT OR IGNORE INTO entries
-                   (namespace,kind,conversation,role,content,created_at,date,tokens,hash,compacted,model)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                   (namespace,kind,conversation,role,content,created_at,date,tokens,hash,compacted,model,project)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (namespace, kind, conversation, role, content, created, utc_date(created),
-                 estimate_tokens(content), digest, 1 if compacted else 0, model[:120]),
+                 estimate_tokens(content), digest, 1 if compacted else 0, model[:120],
+                 str(project or "")[:300]),
             )
             self.db.commit()
             return int(cur.lastrowid) if cur.rowcount else None
 
-    def archive_messages(self, namespace, conversation, messages, roles=("user", "assistant")):
+    def archive_messages(self, namespace, conversation, messages, roles=("user", "assistant"), project=""):
         count = 0
         for msg in messages:
             if not isinstance(msg, dict):
@@ -404,7 +473,7 @@ class MemoryStore:
             if role not in roles:
                 continue
             text = message_text(msg)
-            if self.add_entry(namespace, "message", conversation, role, text) is not None:
+            if self.add_entry(namespace, "message", conversation, role, text, project=project) is not None:
                 count += 1
         return count
 
@@ -420,7 +489,8 @@ class MemoryStore:
     RANK_FLOOR = -4.0
     COVERAGE_MIN = 0.5
 
-    def retrieve(self, namespace, query, *, max_hits=6, max_tokens=1200, include_compacted=True):
+    def retrieve(self, namespace, query, *, max_hits=6, max_tokens=1200, include_compacted=True,
+                 project="", global_tier=False):
         namespace = valid_namespace(namespace) or "default"
         terms = query_terms(query)
         if not terms:
@@ -432,6 +502,13 @@ class MemoryStore:
           FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid
           WHERE entries_fts MATCH ? AND e.namespace = ?
         """
+        params = [fts_query, namespace]
+        # Project scoping: evidence archived inside another repository never enters this one's
+        # context. Untagged (global) entries always may. The opt-in global tier restores the
+        # unscoped recall for callers that ask for it.
+        if project and not global_tier:
+            sql += " AND (e.project = ? OR e.project = '')\n"
+            params.append(project)
         if not include_compacted:
             # Serving memory is layered: summaries plus still-uncompacted raw evidence first.
             # The caller can fall back to include_compacted=True when this finds nothing.
@@ -442,7 +519,7 @@ class MemoryStore:
         """
         with self.lock:
             try:
-                rows = self.db.execute(sql, (fts_query, namespace)).fetchall()
+                rows = self.db.execute(sql, tuple(params)).fetchall()
             except sqlite3.Error:
                 return []
         hits = []
@@ -480,7 +557,7 @@ class MemoryStore:
     def uncompacted_batch(self, namespace, conversation, *, threshold_tokens, max_tokens):
         with self.lock:
             rows = self.db.execute(
-                """SELECT id,role,date,content,tokens FROM entries
+                """SELECT id,role,date,content,tokens,project FROM entries
                    WHERE namespace=? AND conversation=? AND kind='message' AND compacted=0
                    ORDER BY id""",
                 (namespace, conversation),
@@ -579,7 +656,11 @@ def memory_control(body, headers):
     user = body.get("user") if isinstance(body.get("user"), str) else ""
     ns = ns or valid_namespace(user) or "default"
     conv = str(headers.get("x-radiance-memory-conversation") or control.get("conversation") or "").strip()[:160]
-    return enabled, ns, conv, control
+    # Explicit project key or working-directory path (a path is normalized to its repo root);
+    # when neither names one the system prompt's own declaration is used instead.
+    project = str(headers.get("x-radiance-memory-project") or control.get("project") or "").strip()
+    global_tier = valid_control_bool(control.get("global_tier", False))
+    return enabled, ns, conv, control, project, global_tier
 
 
 def conversation_key(body, messages, explicit=""):
@@ -640,9 +721,14 @@ def prepare_chat_body(body, headers, store, *, max_memory_tokens=1200, context_t
     if not messages:
         return out, info
     out["messages"] = messages
-    enabled, namespace, explicit_conv, control = memory_control(out, headers)
+    enabled, namespace, explicit_conv, control, project, global_tier = memory_control(out, headers)
+    if project and project.startswith("/"):
+        project = project_key(project)
+    if not project:
+        project = detect_project(messages)
     conv = conversation_key(out, messages, explicit_conv)
-    info.update({"enabled": enabled, "namespace": namespace, "conversation": conv})
+    info.update({"enabled": enabled, "namespace": namespace, "conversation": conv,
+                 "project": project, "global_tier": global_tier})
     out.pop("radiance_memory", None)
     out.pop("session_id", None)  # memory routing control; Radiance itself is stateless
     if not enabled:
@@ -652,11 +738,11 @@ def prepare_chat_body(body, headers, store, *, max_memory_tokens=1200, context_t
     # Retrieval happens before archiving precisely so the current message does not recall itself.
     max_hits = int(control.get("max_hits", 6) or 6)
     hits = store.retrieve(namespace, query, max_hits=max_hits, max_tokens=max_memory_tokens,
-                          include_compacted=False)
+                          include_compacted=False, project=project, global_tier=global_tier)
     if not hits:
         hits = store.retrieve(namespace, query, max_hits=max_hits, max_tokens=max_memory_tokens,
-                              include_compacted=True)
-    info["archived"] = store.archive_messages(namespace, conv, messages)
+                              include_compacted=True, project=project, global_tier=global_tier)
+    info["archived"] = store.archive_messages(namespace, conv, messages, project=project)
 
     estimates = [estimate_message_tokens(m) for m in messages]
     info["estimated_before"] = sum(estimates)
@@ -919,9 +1005,13 @@ class Compactor:
                 content = ""
             ids = [int(r["id"]) for r in rows]
             if content.strip() and content.strip().upper() != "NONE":
+                # The summary inherits the batch's project scope: evidence compacted inside one
+                # repository stays scoped to it, or other projects would recall the summary of
+                # turns they were never part of.
+                project = next((str(r["project"]) for r in rows if r["project"]), "")
                 self.store.add_entry(
                     namespace, "summary", conversation, "memory", content.strip(),
-                    model=model, compacted=True,
+                    model=model, compacted=True, project=project,
                 )
             self.store.mark_compacted(ids)
         except Exception as e:  # memory maintenance must never break serving
@@ -1642,6 +1732,53 @@ def selftest():
 
         st = store.status()
         assert st["entries"] > 0 and st["bytes"] > 0
+
+        # Project scoping: evidence archived inside one repository is invisible to another,
+        # global entries stay visible in both, and the opt-in global tier restores unscoped recall.
+        proj_a = project_key(os.path.join(tmp, "repo-a"))
+        proj_b = project_key(os.path.join(tmp, "repo-b"))
+        os.makedirs(os.path.join(tmp, "repo-a"), exist_ok=True)
+        os.makedirs(os.path.join(tmp, "repo-b"), exist_ok=True)
+        pa = project_key(os.path.join(tmp, "repo-a"))
+        pb = project_key(os.path.join(tmp, "repo-b"))
+        assert pa != pb and pa and pb
+        assert store.add_entry("default", "message", "conva", "user",
+                               "In project alpha the fluxgate daemon listens on socket 51971.",
+                               project=pa) is not None
+        assert store.add_entry("default", "message", "convb", "user",
+                               "In project beta the fluxgate daemon listens on socket 51972.",
+                               project=pb) is not None
+        assert store.add_entry("default", "message", "convg", "user",
+                               "Everywhere note: the fluxgate daemon is a systemd user unit socket.") is not None
+        hits_a = store.retrieve("default", "where does the fluxgate daemon listen?", project=pa)
+        assert hits_a and "51971" in hits_a[0].content, hits_a
+        assert all("51972" not in h.content for h in hits_a), "beta evidence bled into alpha"
+        assert any("Everywhere note" in h.content for h in hits_a), "global evidence lost in project scope"
+        hits_b = store.retrieve("default", "where does the fluxgate daemon listen?", project=pb)
+        assert hits_b and all("51971" not in h.content for h in hits_b), "alpha evidence bled into beta"
+        hits_g = store.retrieve("default", "where does the fluxgate daemon listen?", project=pa, global_tier=True)
+        assert any("51972" in h.content for h in hits_g), "global tier hid the other project"
+        # Detection: a harness system prompt declaring its working directory scopes the request;
+        # one declaring nothing leaves the conversation global. A path inside a git repository
+        # scopes to the repository root, not the subdirectory.
+        subprocess.run(["git", "init", "-q", os.path.join(tmp, "repo-a")], capture_output=True)
+        nested = os.path.join(tmp, "repo-a", "sub", "dir")
+        os.makedirs(nested, exist_ok=True)
+        assert project_key(nested) == project_key(os.path.join(tmp, "repo-a")), (project_key(nested), pa)
+        sysmsg = [{"role": "system", "content": "You are a harness.\nworking directory: " + nested + "\nbe careful."},
+                  {"role": "user", "content": "where does the fluxgate daemon listen?"}]
+        assert detect_project(sysmsg) == project_key(os.path.join(tmp, "repo-a")), detect_project(sysmsg)
+        assert detect_project([{"role": "system", "content": "be careful"},
+                               {"role": "user", "content": "hello"}]) == ""
+        # End to end through prepare_chat_body: the request is archived under the detected
+        # project and retrieves only that project's evidence.
+        rewritten, info = prepare_chat_body(
+            {"messages": sysmsg, "model": "mock", "max_tokens": 300}, {}, store,
+            max_memory_tokens=1000, context_tokens=7000)
+        assert info["project"] == project_key(os.path.join(tmp, "repo-a")), info
+        rendered = json.dumps(rewritten["messages"])
+        assert "51971" in rendered and "51972" not in rendered, rendered[:600]
+
         store.close()
         print("empyrean-memory selftest: all pass")
         return 0
