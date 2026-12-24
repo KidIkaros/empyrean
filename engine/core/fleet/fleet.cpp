@@ -5508,10 +5508,12 @@ void Fleet::add_routes() {
         if (!r.second.empty()) return bad(q, 400, "reload refused: " + r.second);
         return ok(*out);
     });
-    /* ---- Empyrean Studio: server-side Hugging Face search proxy (keeps CSP connect-src 'self') ---- */
+    /* ---- Empyrean Studio: server-side Hugging Face search proxy (keeps CSP connect-src 'self') ----
+     * exploration-first: query, author/org, task lane, tag filter, sort and limit all pass
+     * through to the hub API. the script charset-pins every parameter; argv is shell-free. */
     front_.route("GET", "/admin/hf/search", [this, guard, bad](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
-        std::string query = "radiance";
+        std::string query = "*";
         if (auto it = q.query.find("q"); it != q.query.end() && !it->second.empty()) {
             query = it->second;
         }
@@ -5523,13 +5525,84 @@ void Fleet::add_routes() {
         const std::string scripts = empyrean_scripts_dir();
         if (scripts.empty())
             return bad(q, 500, "could not locate engine scripts directory");
+
+        std::vector<std::string> argv = { "python3", scripts + "/rad-hf-search", "search", query };
+        std::string limit = "24";
+        if (auto it = q.query.find("limit"); it != q.query.end() && !it->second.empty()) {
+            limit = it->second.size() > 3 ? it->second.substr(0, 3) : it->second;
+        }
+        argv.push_back(limit);
+        auto passthrough = [&](const char* key, const char* flag, size_t maxlen) {
+            auto it = q.query.find(key);
+            if (it == q.query.end() || it->second.empty()) return;
+            std::string val = it->second;
+            if (val.size() > maxlen) val.resize(maxlen);
+            for (char c : val) {
+                if ((unsigned char)c < 0x20 || c == 0x7f) return;
+            }
+            argv.push_back(flag);
+            argv.push_back(val);
+        };
+        passthrough("author", "--author", 96);
+        passthrough("sort", "--sort", 24);
+        passthrough("direction", "--direction", 4);
+        passthrough("pipeline_tag", "--pipeline-tag", 64);
+        passthrough("filter", "--filter", 64);
+
         std::string out;
         int rc = -1;
-        if (!run_exec_capture({ "python3", scripts + "/rad-hf-search", query, "24" }, 15000, &out, &rc))
+        if (!run_exec_capture(argv, 15000, &out, &rc))
             return bad(q, 504, "Hugging Face search timed out");
         const json parsed = json::parse(out, nullptr, false);
         if (rc != 0 || parsed.is_discarded() || !parsed.is_array())
             return bad(q, 502, "Hugging Face search failed (exit " + std::to_string(rc) + "): " + out.substr(0, 240));
+        return server::HttpResponse::json_body(200, parsed.dump());
+    });
+
+    /* per-repo drill-down: real file sizes, format variants, arch detection, recipe
+     * coverage, card excerpt — everything the lazy expand needs in one round trip. */
+    front_.route("GET", "/admin/hf/repo", [this, guard, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        auto it = q.query.find("id");
+        if (it == q.query.end() || it->second.empty())
+            return bad(q, 400, "missing id=<org/name>");
+        std::string id = it->second;
+        if (id.size() > 200) return bad(q, 400, "id too long");
+        int slashes = 0;
+        for (char c : id) {
+            if (c == '/') slashes++;
+            else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                       c == '.' || c == '_' || c == '-'))
+                return bad(q, 400, "id charset must be [A-Za-z0-9._-/]");
+        }
+        if (slashes != 1) return bad(q, 400, "id must be exactly <org>/<name>");
+        const std::string scripts = empyrean_scripts_dir();
+        if (scripts.empty())
+            return bad(q, 500, "could not locate engine scripts directory");
+        std::string out;
+        int rc = -1;
+        if (!run_exec_capture({ "python3", scripts + "/rad-hf-search", "repo", id }, 22000, &out, &rc))
+            return bad(q, 504, "Hugging Face repo fetch timed out");
+        const json parsed = json::parse(out, nullptr, false);
+        if (rc != 0 || parsed.is_discarded() || !parsed.is_object())
+            return bad(q, 502, "Hugging Face repo fetch failed (exit " + std::to_string(rc) + "): " + out.substr(0, 240));
+        return server::HttpResponse::json_body(200, parsed.dump());
+    });
+
+    /* local library scan: unregistered .rad containers and convertible checkpoints
+     * the fleet does not know about. read-only filesystem walk, time-capped. */
+    front_.route("GET", "/admin/local/scan", [this, guard, bad](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const std::string scripts = empyrean_scripts_dir();
+        if (scripts.empty())
+            return bad(q, 500, "could not locate engine scripts directory");
+        std::string out;
+        int rc = -1;
+        if (!run_exec_capture({ "python3", scripts + "/rad-local-scan" }, 12000, &out, &rc))
+            return bad(q, 504, "local library scan timed out");
+        const json parsed = json::parse(out, nullptr, false);
+        if (rc != 0 || parsed.is_discarded() || !parsed.is_object())
+            return bad(q, 502, "local library scan failed (exit " + std::to_string(rc) + "): " + out.substr(0, 240));
         return server::HttpResponse::json_body(200, parsed.dump());
     });
 

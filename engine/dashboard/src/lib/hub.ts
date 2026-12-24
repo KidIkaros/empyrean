@@ -44,11 +44,14 @@ export function estimateFit(
   vramTotalBytes: number,
   hostBudgetBytes: number,
   sizeBytes?: number | null,
+  opts?: { isMoe?: boolean },
 ): FitEstimate {
   const vramGb = vramTotalBytes > 0 ? vramTotalBytes / (1024 ** 3) : 15.9
   const hostGb = hostBudgetBytes > 0 ? hostBudgetBytes / (1024 ** 3) : 20
   const id = repoId.toLowerCase()
-  const isMoe = isLikelyMoeRepo(id)
+  // config.json's expert count is ground truth when the drill-down has it;
+  // the name heuristic is the fallback for unexplored rows.
+  const isMoe = opts?.isMoe ?? isLikelyMoeRepo(id)
 
   let estGb = 0
   if (typeof sizeBytes === "number" && sizeBytes > 0) {
@@ -112,23 +115,167 @@ export interface HfRepoSummary {
   isGguf: boolean
 }
 
-export interface HubPreset {
+export interface HubLane {
   id: string
   label: string
-  query: string
-  author?: string
+  hint: string
+  search: Partial<HfSearchParams>
 }
 
-export const HUB_PRESETS: HubPreset[] = [
-  { id: "rad", label: "Radiance .rad", query: "radiance" },
-  { id: "qwen4", label: "Qwen 4", query: "qwen4" },
-  { id: "gemma4", label: "Gemma 4", query: "gemma-4" },
-  { id: "uncensored", label: "Uncensored / Abliterated", query: "abliterated" },
+export interface HfSearchParams {
+  query: string
+  author: string
+  pipelineTag: string
+  filter: string
+  sort: "trendingScore" | "downloads" | "likes" | "createdAt" | "lastModified"
+  limit: number
+}
+
+export const DEFAULT_SEARCH: HfSearchParams = {
+  query: "",
+  author: "",
+  pipelineTag: "",
+  filter: "",
+  sort: "trendingScore",
+  limit: 24,
+}
+
+/* exploration lanes — each is a server-side HF query shape, not a local inventory
+ * filter. the hub is for discovering what exists out there; conversion makes any
+ * of it servable here. */
+export const HUB_LANES: HubLane[] = [
+  { id: "trending", label: "Trending", hint: "What the community is downloading right now", search: { sort: "trendingScore" } },
+  { id: "new", label: "New releases", hint: "Freshly published text-generation models", search: { sort: "createdAt", pipelineTag: "text-generation" } },
+  { id: "liked", label: "Most liked", hint: "All-time community favorites", search: { sort: "likes" } },
+  { id: "vision", label: "Vision", hint: "Image-understanding models (image-text-to-text)", search: { pipelineTag: "image-text-to-text", sort: "downloads" } },
+  { id: "moe", label: "MoE", hint: "Mixture-of-experts — Empyrean's expert-tiered sweet spot", search: { filter: "moe", sort: "downloads" } },
+  { id: "gguf", label: "GGUF", hint: "GGUF-quantized repos — convertible to .rad", search: { filter: "gguf", sort: "downloads" } },
+  { id: "rad", label: "Ready .rad", hint: "Pre-converted Empyrean containers — zero conversion, download & serve", search: { author: "StillDeadcode", sort: "downloads" } },
+  { id: "uncensored", label: "Uncensored", hint: "Abliterated / uncensored community fine-tunes", search: { query: "abliterated", sort: "downloads" } },
 ]
 
-export async function searchHuggingFace(query: string, signal?: AbortSignal): Promise<HfRepoSummary[]> {
-  const q = query.trim() || "radiance"
-  return api<HfRepoSummary[]>(`admin/hf/search?q=${encodeURIComponent(q)}`, { signal })
+export const PIPELINE_TAGS: Array<{ id: string; label: string }> = [
+  { id: "", label: "Any task" },
+  { id: "text-generation", label: "Text generation" },
+  { id: "image-text-to-text", label: "Vision (image+text)" },
+  { id: "automatic-speech-recognition", label: "Speech recognition" },
+  { id: "text-to-speech", label: "Text to speech" },
+  { id: "image-to-video", label: "Image to video" },
+  { id: "text-to-image", label: "Text to image" },
+]
+
+export const SORTS: Array<{ id: HfSearchParams["sort"]; label: string }> = [
+  { id: "trendingScore", label: "Trending" },
+  { id: "downloads", label: "Most downloaded" },
+  { id: "likes", label: "Most liked" },
+  { id: "createdAt", label: "Newest" },
+  { id: "lastModified", label: "Recently updated" },
+]
+
+export async function searchHuggingFace(params: HfSearchParams, signal?: AbortSignal): Promise<HfRepoSummary[]> {
+  const q = new URLSearchParams()
+  const query = params.query.trim()
+  q.set("q", query === "" ? "*" : query)
+  q.set("limit", String(params.limit))
+  if (params.author.trim()) q.set("author", params.author.trim())
+  if (params.pipelineTag) q.set("pipeline_tag", params.pipelineTag)
+  if (params.filter) q.set("filter", params.filter)
+  if (params.sort) q.set("sort", params.sort)
+  q.set("direction", "-1")
+  return api<HfRepoSummary[]>(`admin/hf/search?${q.toString()}`, { signal })
+}
+
+/* ---- per-repo drill-down (lazy expand) ---- */
+
+export interface HfFileVariant {
+  path: string
+  size_bytes: number
+  quant: string | null
+}
+
+export interface HfRepoDetail {
+  id: string
+  downloads: number
+  likes: number
+  lastModified?: string
+  createdAt?: string
+  tags: string[]
+  pipeline_tag?: string | null
+  library_name?: string | null
+  params_b: number | null
+  primary_weights_bytes: number
+  rad_variants: HfFileVariant[]
+  gguf_variants: HfFileVariant[]
+  safetensors_bytes: number
+  safetensors_shards: number
+  total_bytes: number
+  arch: {
+    arch?: string
+    layers?: number
+    experts?: number
+    is_moe?: boolean
+    has_vision?: boolean
+    source_quant?: string
+  }
+  conversion: {
+    path: "prebuilt-rad" | "recipe-covered" | "convert-unknown-arch" | "gguf-convert" | "no-weights"
+    note: string
+    recipes: Array<{ recipe: string; matched_on: string; needs_calibration: boolean }>
+  }
+  card_excerpt: string
+}
+
+export async function fetchRepoDetail(repoId: string, signal?: AbortSignal): Promise<HfRepoDetail> {
+  return api<HfRepoDetail>(`admin/hf/repo?id=${encodeURIComponent(repoId)}`, { signal })
+}
+
+/* ---- local library scan ---- */
+
+export interface LocalRadFile {
+  path: string
+  realpath: string
+  size_bytes: number
+  registered: boolean
+  root: string
+}
+
+export interface LocalCheckpoint {
+  path: string
+  kind: "safetensors" | "gguf"
+  shards?: number
+  size_bytes: number
+  root: string
+}
+
+export interface LocalScanResult {
+  roots: string[]
+  rad: LocalRadFile[]
+  checkpoints: LocalCheckpoint[]
+  truncated: boolean
+  scanned_ms: number
+  registered_count: number
+}
+
+export async function scanLocalLibrary(signal?: AbortSignal): Promise<LocalScanResult> {
+  return api<LocalScanResult>("admin/local/scan", { signal })
+}
+
+/* installed-state matching: a repo is already in the fleet when its slug tokens
+ * appear in a fleet model's .rad basename. heuristic, honestly labeled — the
+ * naming convention (org/model -> model.rad) is what rad-prep itself writes. */
+export function installedMatchFor(repoId: string, fleetFiles: string[]): boolean {
+  const slug = repoId.split("/").pop()?.toLowerCase() ?? ""
+  if (!slug) return false
+  const slugNorm = slug.replace(/[^a-z0-9]+/g, "")
+  for (const file of fleetFiles) {
+    const base = (file.split("/").pop() ?? "").toLowerCase().replace(/\.rad$/, "").replace(/[^a-z0-9]+/g, "")
+    if (!base) continue
+    if (base === slugNorm) return true
+    // the .rad name carries quant/variant suffixes the repo name lacks:
+    // qwen3.8-27b-iqr-v4 (repo) -> qwen38-27b-iq8r-v4.rad — containment is the tell.
+    if (base.startsWith(slugNorm.slice(0, Math.max(8, slugNorm.length - 8)))) return true
+  }
+  return false
 }
 
 export function pullCommandFor(repoId: string): string {

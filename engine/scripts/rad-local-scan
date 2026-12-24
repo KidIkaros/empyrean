@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Local model library scan for the Empyrean Studio Model Hub.
+
+Finds what the fleet does not know about: .rad containers sitting on disk without
+a fleet entry, and convertible checkpoints (safetensors dirs, GGUF files) that
+could become .rad. Scan roots are derived from reality, never hardcoded machine
+guesses: the parent dirs of fleet.yaml model paths, the empyrean fast/library
+conventions, and EMPYREAN_MODELS_DIR when set.
+
+Usage:
+    rad-local-scan [--fleet-yaml PATH] [--json]
+    rad-local-scan --selftest     fixture-based, no real filesystem dependence
+
+Read-only: never writes, never follows symlink cycles, time-capped.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+
+MAX_DEPTH = 3
+TIME_BUDGET_S = 8.0
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".cache", "proc", "sys"}
+
+
+def _fleet_yaml_default() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.normpath(os.path.join(here, "..", "deploy", "rx9060xt", "fleet.yaml"))
+    return cand if os.path.isfile(cand) else ""
+
+
+def fleet_model_paths(fleet_yaml: str) -> tuple[list[str], list[str]]:
+    """text-extract the model paths + entry names out of fleet.yaml. NEVER a yaml
+    library round-trip — this is read-only scraping of 'model: <path>' lines plus
+    their entry keys, the comments and quoting stay exactly as they are."""
+    paths: list[str] = []
+    names: list[str] = []
+    try:
+        with open(fleet_yaml) as f:
+            txt = f.read()
+    except OSError:
+        return paths, names
+    in_models = False
+    cur_name = None
+    for line in txt.splitlines():
+        if re.match(r"^models:\s*$", line):
+            in_models = True
+            continue
+        if in_models and re.match(r"^[a-zA-Z]", line):
+            break  # left the models section
+        if not in_models:
+            continue
+        nm = re.match(r"^  ([\w.\-]+):\s*$", line)
+        if nm:
+            cur_name = nm.group(1)
+            continue
+        mm = re.match(r"^    model:\s*(\S+)\s*$", line)
+        if mm and cur_name:
+            p = mm.group(1).strip().strip('"').strip("'")
+            paths.append(p)
+            names.append(cur_name)
+            cur_name = None
+    return paths, names
+
+
+def scan_roots(fleet_yaml: str) -> list[str]:
+    roots: list[str] = []
+
+    def add(p: str) -> None:
+        p = os.path.realpath(os.path.expanduser(p))
+        if os.path.isdir(p) and p not in roots:
+            roots.append(p)
+
+    paths, _ = fleet_model_paths(fleet_yaml)
+    for p in paths:
+        p = os.path.expanduser(p)
+        if os.path.isfile(p):
+            add(os.path.dirname(p))
+        elif os.path.isdir(p):
+            add(p)
+        elif os.path.islink(p):
+            try:
+                add(os.path.dirname(os.path.realpath(p)))
+            except OSError:
+                pass
+    env_dir = os.environ.get("EMPYREAN_MODELS_DIR", "").strip()
+    if env_dir:
+        add(env_dir)
+    add("~/.local/share/empyrean/fast")
+    add("~/.local/share/empyrean/library")
+    add("~/.local/share/radiance/hot")
+    # checkpoint sources live beside the library by convention — radiance-rad ↔
+    # radiance-src is the production layout rad-prep writes. derive siblings whose
+    # names end in -src/-hf/-checkpoints instead of hardcoding machine paths.
+    for root in list(roots):
+        parent = os.path.dirname(root)
+        base = os.path.basename(root)
+        if not base.endswith(("-rad", "-rads")):
+            continue
+        try:
+            for sib in os.listdir(parent):
+                slow = sib.lower()
+                if slow.endswith(("-src", "-hf", "-checkpoints")):
+                    add(os.path.join(parent, sib))
+        except OSError:
+            continue
+    return roots
+
+
+def _dir_size_quick(path: str, deadline: float) -> int:
+    """sum file sizes one level of a checkpoint dir — enough for fit triage."""
+    total = 0
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                if time.monotonic() > deadline:
+                    break
+                try:
+                    if e.is_file(follow_symlinks=True):
+                        total += e.stat(follow_symlinks=True).st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return total
+
+
+def scan(roots: list[str], registered_paths: list[str], deadline: float) -> dict:
+    registered_real = set()
+    for p in registered_paths:
+        try:
+            registered_real.add(os.path.realpath(os.path.expanduser(p)))
+        except OSError:
+            pass
+
+    rad_found: list[dict] = []
+    checkpoints: list[dict] = []
+    seen_rad: set[str] = set()
+    truncated = False
+
+    def walk(root: str, dirpath: str, depth: int) -> None:
+        nonlocal truncated
+        if time.monotonic() > deadline:
+            truncated = True
+            return
+        if depth > MAX_DEPTH:
+            return
+        try:
+            entries = list(os.scandir(dirpath))
+        except OSError:
+            return
+        has_config = False
+        st_files: list[str] = []
+        for e in entries:
+            if time.monotonic() > deadline:
+                truncated = True
+                return
+            try:
+                if e.is_file(follow_symlinks=True):
+                    low = e.name.lower()
+                    if low.endswith(".rad"):
+                        try:
+                            real = os.path.realpath(e.path)
+                        except OSError:
+                            real = e.path
+                        if real not in seen_rad:
+                            seen_rad.add(real)
+                            try:
+                                st = e.stat(follow_symlinks=True)
+                                size = st.st_size
+                            except OSError:
+                                size = 0
+                            rad_found.append({
+                                "path": e.path,
+                                "realpath": real,
+                                "size_bytes": size,
+                                "registered": real in registered_real,
+                                "root": root,
+                            })
+                    elif low.endswith(".gguf"):
+                        try:
+                            size = e.stat(follow_symlinks=True).st_size
+                        except OSError:
+                            size = 0
+                        checkpoints.append({
+                            "path": e.path,
+                            "kind": "gguf",
+                            "size_bytes": size,
+                            "root": root,
+                        })
+                    elif low.endswith(".safetensors"):
+                        st_files.append(e.name)
+                    elif e.name == "config.json":
+                        has_config = True
+                elif e.is_dir(follow_symlinks=True) and not e.is_symlink():
+                    if e.name in SKIP_DIRS or e.name.startswith("."):
+                        continue
+                    walk(root, e.path, depth + 1)
+            except OSError:
+                continue
+        # a directory carrying config.json + safetensors shards is a convertible checkpoint
+        if has_config and st_files:
+            checkpoints.insert(0 if dirpath in roots else len(checkpoints), {
+                "path": dirpath,
+                "kind": "safetensors",
+                "shards": len(st_files),
+                "size_bytes": _dir_size_quick(dirpath, deadline),
+                "root": root,
+            })
+
+    for root in roots:
+        walk(root, root, 0)
+
+    # dedupe checkpoint dirs that nest inside each other (keep the shallowest)
+    ckpt_paths = [c["path"] for c in checkpoints if c["kind"] == "safetensors"]
+    checkpoints = [
+        c for c in checkpoints
+        if c["kind"] != "safetensors" or not any(
+            c["path"] != other and c["path"].startswith(other + os.sep) for other in ckpt_paths
+        )
+    ]
+
+    rad_found.sort(key=lambda r: -r["size_bytes"])
+    return {
+        "roots": roots,
+        "rad": rad_found,
+        "checkpoints": checkpoints,
+        "truncated": truncated,
+    }
+
+
+def _selftest() -> int:
+    import tempfile
+    failures: list[str] = []
+
+    def check(name: str, cond: bool) -> None:
+        if not cond:
+            failures.append(name)
+
+    with tempfile.TemporaryDirectory() as td:
+        lib = os.path.join(td, "library")
+        os.makedirs(lib)
+        # one registered + one unregistered rad
+        reg = os.path.join(lib, "known-model.rad")
+        unreg = os.path.join(lib, "stray-model.rad")
+        for p in (reg, unreg):
+            with open(p, "wb") as f:
+                f.write(b"x" * 1024)
+        # a convertible checkpoint nested two deep
+        ckpt = os.path.join(td, "library", "download", "org-model")
+        os.makedirs(ckpt)
+        with open(os.path.join(ckpt, "config.json"), "w") as f:
+            f.write("{}")
+        with open(os.path.join(ckpt, "model-00001-of-00002.safetensors"), "wb") as f:
+            f.write(b"y" * 2048)
+        # a loose gguf
+        with open(os.path.join(lib, "loose.gguf"), "wb") as f:
+            f.write(b"z" * 512)
+
+        # fleet yaml fixture naming only the registered one
+        fy = os.path.join(td, "fleet.yaml")
+        with open(fy, "w") as f:
+            f.write(f"models:\n  known-model:\n    model: {reg}\n    priority: 5\n")
+
+        paths, names = fleet_model_paths(fy)
+        check("fleet path extracted", paths == [reg])
+        check("fleet name extracted", names == ["known-model"])
+
+        roots = scan_roots(fy)
+        check("root derived from fleet entry", os.path.realpath(lib) in roots)
+
+        result = scan(roots, paths, time.monotonic() + 5)
+        rads = {os.path.basename(r["path"]): r for r in result["rad"]}
+        check("both rads found", "known-model.rad" in rads and "stray-model.rad" in rads)
+        check("registered flag true", rads.get("known-model.rad", {}).get("registered") is True)
+        check("registered flag false", rads.get("stray-model.rad", {}).get("registered") is False)
+        kinds = {c["kind"] for c in result["checkpoints"]}
+        check("safetensors checkpoint found", "safetensors" in kinds)
+        check("gguf found", "gguf" in kinds)
+        st = next((c for c in result["checkpoints"] if c["kind"] == "safetensors"), None)
+        check("checkpoint size summed", st and st["size_bytes"] >= 2048)
+
+    if failures:
+        print("rad-local-scan selftest FAILED:")
+        for f in failures:
+            print(f"  ✖ {f}")
+        return 1
+    print("rad-local-scan selftest: all pass")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    if "--selftest" in args:
+        return _selftest()
+    fleet_yaml = _fleet_yaml_default()
+    if "--fleet-yaml" in args:
+        i = args.index("--fleet-yaml")
+        if i + 1 < len(args):
+            fleet_yaml = args[i + 1]
+    if not fleet_yaml or not os.path.isfile(fleet_yaml):
+        print(json.dumps({"error": f"fleet.yaml not found at {fleet_yaml or '(default lookup)'}"}), file=sys.stderr)
+        return 1
+    started = time.monotonic()
+    paths, _names = fleet_model_paths(fleet_yaml)
+    roots = scan_roots(fleet_yaml)
+    result = scan(roots, paths, started + TIME_BUDGET_S)
+    result["scanned_ms"] = int((time.monotonic() - started) * 1000)
+    result["registered_count"] = len(paths)
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

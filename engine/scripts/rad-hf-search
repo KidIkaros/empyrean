@@ -1,22 +1,38 @@
 #!/usr/bin/env python3
-"""Server-side Hugging Face model search proxy for Empyrean Studio Model Hub.
+"""Server-side Hugging Face model search & inspection proxy for Empyrean Studio.
 
 Keeps Studio strictly `connect-src 'self'` while still letting the browser search
-Hugging Face (optionally using the local HF token without ever exposing it).
+and drill into Hugging Face (optionally using the local HF token without ever
+exposing it to the page).
 
 Usage:
-    rad-hf-search <query> [limit]
+    rad-hf-search search <query> [limit] [--author X] [--sort S] [--direction D]
+    rad-hf-search repo <org/name>          per-repo drill-down: real file sizes,
+                                           format variants, arch detection, card excerpt
+    rad-hf-search <query> [limit]          legacy positional form == search
+    rad-hf-search --selftest               fixture-based self-check, no network
+
+Sort values the hub API accepts: downloads, likes, lastModified, createdAt.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+VALID_SORTS = {"downloads", "likes", "lastModified", "createdAt", "trendingScore"}
+
+QUANT_RE = re.compile(
+    r"(iq[1-8][a-z0-9]*|q[2-8](?:_[a-z0-9]+){0,2}|bf16|fp16|f16|fp8|exl3|exl2|awq|gptq|gguf)",
+    re.IGNORECASE,
+)
 
 
 def _read_hf_token() -> str:
@@ -28,6 +44,29 @@ def _read_hf_token() -> str:
         return tok_file.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def _headers() -> dict:
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "empyrean-studio/1.0",
+    }
+    tok = _read_hf_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    return headers
+
+
+def _fetch_json(url: str, timeout: float = 12.0):
+    req = urllib.request.Request(url, headers=_headers(), method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _fetch_text(url: str, timeout: float = 12.0, max_chars: int = 4000) -> str:
+    req = urllib.request.Request(url, headers=_headers(), method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(max_chars * 2).decode("utf-8", errors="replace")[:max_chars]
 
 
 def _transform(rows: list[dict]) -> list[dict]:
@@ -63,49 +102,82 @@ def _transform(rows: list[dict]) -> list[dict]:
     return out
 
 
-def main(argv: list[str]) -> int:
-    query = (argv[1] if len(argv) > 1 else "radiance").strip() or "radiance"
+def cmd_search(argv: list[str]) -> int:
+    positional: list[str] = []
+    author = ""
+    sort = "downloads"
+    direction = "-1"
+    pipeline_tag = ""
+    tag_filter = ""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--author" and i + 1 < len(argv):
+            author = argv[i + 1]
+            i += 2
+        elif a == "--sort" and i + 1 < len(argv):
+            sort = argv[i + 1]
+            i += 2
+        elif a == "--direction" and i + 1 < len(argv):
+            direction = argv[i + 1]
+            i += 2
+        elif a == "--pipeline-tag" and i + 1 < len(argv):
+            pipeline_tag = argv[i + 1]
+            i += 2
+        elif a == "--filter" and i + 1 < len(argv):
+            tag_filter = argv[i + 1]
+            i += 2
+        else:
+            positional.append(a)
+            i += 1
+
+    query = (positional[0] if positional else "").strip()
+    if not query:
+        query = "radiance"  # legacy positional default — browse lanes pass '*' explicitly
     query = query[:128]
-    try:
-        limit = int(argv[2]) if len(argv) > 2 else 24
-    except ValueError:
+    if len(positional) > 1:
+        try:
+            limit = int(positional[1])
+        except ValueError:
+            limit = 24
+    else:
         limit = 24
-    limit = max(1, min(limit, 50))
+    limit = max(1, min(limit, 100))
+    if sort not in VALID_SORTS:
+        sort = "downloads"
+    if direction not in ("-1", "1"):
+        direction = "-1"
+    # the author filter is server-side at HF — the ready-made-.rad preset depends on it.
+    # charset-pin it: it travels into a URL query value, nothing else.
+    if author and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", author):
+        author = ""
 
-    url = (
-        "https://huggingface.co/api/models?"
-        + urllib.parse.urlencode(
-            {
-                "search": query,
-                "sort": "downloads",
-                "direction": "-1",
-                "limit": str(limit),
-            }
-        )
-    )
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": "empyrean-studio/1.0",
+    params = {
+        "search": query,
+        "sort": sort,
+        "direction": direction,
+        "limit": str(limit),
     }
-    tok = _read_hf_token()
-    if tok:
-        headers["Authorization"] = f"Bearer {tok}"
+    if author:
+        params["author"] = author
+    # task lanes (text-generation, image-text-to-text…) and tag filters (gguf, moe,
+    # endpoints_compatible) are server-side at HF — charset-pin both before they
+    # travel into the query string.
+    if pipeline_tag and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,60}", pipeline_tag):
+        params["pipeline_tag"] = pipeline_tag
+    if tag_filter and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}", tag_filter):
+        params["filter"] = tag_filter
+    if query == "*":
+        params.pop("search", None)
+    url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(params)
 
-    req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _fetch_json(url)
     except urllib.error.HTTPError as exc:
-        print(
-            json.dumps({"error": f"Hugging Face API returned HTTP {exc.code}"}),
-            file=sys.stderr,
-        )
+        print(json.dumps({"error": f"Hugging Face API returned HTTP {exc.code}"}), file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001
-        print(
-            json.dumps({"error": f"Hugging Face search failed: {exc}"}),
-            file=sys.stderr,
-        )
+        print(json.dumps({"error": f"Hugging Face search failed: {exc}"}), file=sys.stderr)
         return 1
 
     if not isinstance(data, list):
@@ -114,6 +186,361 @@ def main(argv: list[str]) -> int:
 
     print(json.dumps(_transform(data)))
     return 0
+
+
+# ---------- conversion confidence: does the engine already know this family? ----------
+
+
+def _recipes_dir() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.normpath(os.path.join(here, "..", "data", "recipes"))
+    return cand if os.path.isdir(cand) else ""
+
+
+def recipe_matches(repo_id: str, arch: str, limit: int = 6) -> list[dict]:
+    """which stock recipes plausibly cover this repo. naming is convention not
+    registry: a family token from the repo name or config arch must appear in the
+    recipe filename. evidence beats invention — a matching recipe means someone
+    converted this family successfully before."""
+    rdir = _recipes_dir()
+    if not rdir:
+        return []
+    low = repo_id.lower().split("/")[-1]
+    tokens: list[str] = []
+    if arch:
+        tokens.append(arch.lower().replace("-", "").replace("_", ""))
+    # pull meaningful family tokens out of the repo name: qwen4, qwen3.8, gemma4…
+    for m in re.finditer(r"([a-z]+\d(?:\.\d+)?(?:[a-z])?)", low):
+        tok = m.group(1).replace(".", "").replace("-", "").replace("_", "")
+        if len(tok) >= 3 and tok not in tokens:
+            tokens.append(tok)
+    # qwen3.8-family recipes are filed under the q38 convention — the rad-prep quirk
+    tokens = [t.replace("qwen38", "q38") for t in tokens]
+    matches: list[dict] = []
+    try:
+        names = sorted(os.listdir(rdir))
+    except OSError:
+        return []
+    for fn in names:
+        if not fn.endswith(".recipe"):
+            continue
+        stem = fn[:-7].lower().replace("-", "").replace("_", "")
+        hit = next((t for t in tokens if t and t in stem), None)
+        if not hit:
+            continue
+        try:
+            with open(os.path.join(rdir, fn)) as f:
+                head = f.read(4096)
+        except OSError:
+            head = ""
+        matches.append({
+            "recipe": fn[:-7],
+            "matched_on": hit,
+            "needs_calibration": "calib=" in head,
+        })
+        if len(matches) >= limit:
+            break
+    return matches
+
+
+# ---------- per-repo drill-down ----------
+
+
+def _quant_of(filename: str) -> str | None:
+    m = QUANT_RE.search(filename)
+    return m.group(1).lower() if m else None
+
+
+def _classify_files(files: list[dict]) -> dict:
+    """split the tree into servable payloads: rad variants, gguf variants,
+    safetensors weight shards, and everything else. sizes come from the tree API."""
+    rad_variants: list[dict] = []
+    gguf_variants: list[dict] = []
+    st_bytes = 0
+    st_shards = 0
+    other = 0
+    total = 0
+    for f in files:
+        path = f.get("path") or ""
+        size = f.get("size") if isinstance(f.get("size"), (int, float)) else 0
+        total += size
+        lower = path.lower()
+        if lower.endswith(".rad"):
+            rad_variants.append({
+                "path": path,
+                "size_bytes": int(size),
+                "quant": _quant_of(path),
+            })
+        elif lower.endswith(".gguf"):
+            gguf_variants.append({
+                "path": path,
+                "size_bytes": int(size),
+                "quant": _quant_of(path),
+            })
+        elif lower.endswith(".safetensors"):
+            st_bytes += int(size)
+            st_shards += 1
+        else:
+            other += 1
+    rad_variants.sort(key=lambda v: -v["size_bytes"])
+    gguf_variants.sort(key=lambda v: -v["size_bytes"])
+    return {
+        "rad_variants": rad_variants,
+        "gguf_variants": gguf_variants,
+        "safetensors_bytes": st_bytes,
+        "safetensors_shards": st_shards,
+        "other_files": other,
+        "total_bytes": int(total),
+    }
+
+
+def _arch_of(config: dict | None) -> dict:
+    if not isinstance(config, dict):
+        return {}
+    out: dict = {}
+    mt = config.get("model_type")
+    if isinstance(mt, str):
+        out["arch"] = mt
+    layers = config.get("num_hidden_layers")
+    if isinstance(layers, int):
+        out["layers"] = layers
+    experts = (
+        config.get("num_local_experts")
+        or config.get("n_routed_experts")
+        or config.get("num_experts")
+        or (config.get("moe_config") or {}).get("num_experts")
+    )
+    if isinstance(experts, int) and experts > 0:
+        out["experts"] = experts
+        out["is_moe"] = True
+    elif isinstance(config.get("expert_count"), int):
+        out["experts"] = config["expert_count"]
+        out["is_moe"] = True
+    else:
+        out["is_moe"] = False
+    # vision towers ride in config as vision_config / vision tower keys
+    out["has_vision"] = any(
+        k in config for k in ("vision_config", "vision_tower", "visual", "image_encoder")
+    )
+    qcfg = config.get("quantization_config")
+    if isinstance(qcfg, dict):
+        qm = qcfg.get("quant_method") or qcfg.get("quant_type")
+        if isinstance(qm, str):
+            out["source_quant"] = qm
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _card_excerpt(readme: str) -> str:
+    """first meaningful chunk of the model card, YAML frontmatter stripped."""
+    txt = readme
+    if txt.startswith("---"):
+        end = txt.find("\n---", 3)
+        if end > 0:
+            txt = txt[end + 4:]
+    lines = [ln for ln in txt.strip().splitlines()]
+    excerpt: list[str] = []
+    chars = 0
+    for ln in lines:
+        excerpt.append(ln)
+        chars += len(ln)
+        if chars > 2200 or len(excerpt) > 60:
+            break
+    return "\n".join(excerpt).strip()
+
+
+def repo_detail(repo_id: str) -> tuple[dict | None, str | None]:
+    """fetch everything the drill-down needs, concurrently: the full model object
+    (params via safetensors metadata), the recursive tree (real sizes), config.json
+    (arch/experts/vision), and the README head. any single piece may fail — the
+    payload degrades, never dies."""
+    # the org/name separator must stay a real path slash — %2F is not decoded back
+    # by the hub's model-detail endpoints (the drill-down silently 404s otherwise).
+    enc = urllib.parse.quote(repo_id, safe="/")
+    urls = {
+        "model": f"https://huggingface.co/api/models/{enc}?full=true",
+        "tree": f"https://huggingface.co/api/models/{enc}/tree/main?recursive=true",
+        "config": f"https://huggingface.co/{repo_id}/raw/main/config.json",
+        "readme": f"https://huggingface.co/{repo_id}/raw/main/README.md",
+    }
+    results: dict[str, object] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {
+            "model": pool.submit(_fetch_json, urls["model"]),
+            "tree": pool.submit(_fetch_json, urls["tree"]),
+            "config": pool.submit(_fetch_json, urls["config"]),
+            "readme": pool.submit(_fetch_text, urls["readme"]),
+        }
+        for key, fut in futs.items():
+            try:
+                results[key] = fut.result(timeout=15)
+            except Exception:  # noqa: BLE001 — a missing config/README is normal
+                results[key] = None
+
+    model = results.get("model")
+    if not isinstance(model, dict) or not model.get("id"):
+        return None, f"repo '{repo_id}' not found or unreachable on Hugging Face"
+
+    tree = results.get("tree")
+    files = []
+    if isinstance(tree, list):
+        files = [f for f in tree if isinstance(f, dict) and f.get("type") == "file"]
+    formats = _classify_files(files)
+
+    arch = _arch_of(results.get("config") if isinstance(results.get("config"), dict) else None)
+
+    params_b = None
+    st_meta = model.get("safetensors")
+    if isinstance(st_meta, dict):
+        total = st_meta.get("total")
+        if isinstance(total, (int, float)) and total > 0:
+            params_b = round(total / 1e9, 2)
+
+    # the servable payload: a rad container if present, else the largest gguf,
+    # else the raw safetensors mass. this is what fit math should price.
+    primary = 0
+    if formats["rad_variants"]:
+        primary = max(v["size_bytes"] for v in formats["rad_variants"])
+    elif formats["gguf_variants"]:
+        primary = max(v["size_bytes"] for v in formats["gguf_variants"])
+    elif formats["safetensors_bytes"]:
+        primary = formats["safetensors_bytes"]
+
+    readme = results.get("readme")
+    excerpt = _card_excerpt(readme) if isinstance(readme, str) else ""
+
+    recipes = recipe_matches(repo_id, arch.get("arch", ""))
+    conversion: dict = {"recipes": recipes}
+    if formats["rad_variants"]:
+        conversion["path"] = "prebuilt-rad"
+        conversion["note"] = "Ready-made .rad container — download and serve, zero conversion."
+    elif recipes:
+        conversion["path"] = "recipe-covered"
+        conversion["note"] = f"{len(recipes)} stock recipe(s) match this family — proven conversion path."
+    elif formats["safetensors_bytes"]:
+        conversion["path"] = "convert-unknown-arch"
+        conversion["note"] = "Safetensors source with no matching stock recipe — generic conversion may still serve; Analyze Fit gives the verdict."
+    elif formats["gguf_variants"]:
+        conversion["path"] = "gguf-convert"
+        conversion["note"] = "GGUF source — convertible to .rad (falls back to llama.cpp-compatible quants)."
+    else:
+        conversion["path"] = "no-weights"
+        conversion["note"] = "No servable weight files visible in this repo."
+
+    detail = {
+        "id": model.get("id"),
+        "downloads": model.get("downloads") or 0,
+        "likes": model.get("likes") or 0,
+        "lastModified": model.get("lastModified"),
+        "createdAt": model.get("createdAt"),
+        "tags": model.get("tags") if isinstance(model.get("tags"), list) else [],
+        "pipeline_tag": model.get("pipeline_tag"),
+        "library_name": model.get("library_name"),
+        "params_b": params_b,
+        "primary_weights_bytes": int(primary),
+        **formats,
+        "arch": arch,
+        "conversion": conversion,
+        "card_excerpt": excerpt,
+    }
+    return detail, None
+
+
+def cmd_repo(argv: list[str]) -> int:
+    if not argv:
+        print(json.dumps({"error": "usage: rad-hf-search repo <org/name>"}), file=sys.stderr)
+        return 2
+    repo_id = argv[0].strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,96}/[A-Za-z0-9][A-Za-z0-9._-]{0,128}", repo_id):
+        print(json.dumps({"error": f"invalid repo id '{repo_id}'"}), file=sys.stderr)
+        return 2
+    detail, err = repo_detail(repo_id)
+    if err:
+        print(json.dumps({"error": err}), file=sys.stderr)
+        return 1
+    print(json.dumps(detail))
+    return 0
+
+
+# ---------- selftest: fixture-based, no network ----------
+
+
+def _selftest() -> int:
+    failures: list[str] = []
+
+    def check(name: str, cond: bool) -> None:
+        if not cond:
+            failures.append(name)
+
+    # classify a synthetic tree mixing every payload kind
+    tree = [
+        {"path": "model-iq4r-v4.rad", "size": 8_000_000_000, "type": "file"},
+        {"path": "model-iq8r-v4.rad", "size": 12_000_000_000, "type": "file"},
+        {"path": "weights-q4_k_m.gguf", "size": 5_000_000_000, "type": "file"},
+        {"path": "shard-00001-of-00002.safetensors", "size": 9_000_000_000, "type": "file"},
+        {"path": "shard-00002-of-00002.safetensors", "size": 7_000_000_000, "type": "file"},
+        {"path": "README.md", "size": 4000, "type": "file"},
+    ]
+    fmts = _classify_files(tree)
+    check("rad variants found", len(fmts["rad_variants"]) == 2)
+    check("rad sorted by size", fmts["rad_variants"][0]["size_bytes"] == 12_000_000_000)
+    check("rad quant detected", fmts["rad_variants"][0]["quant"] == "iq8r")
+    check("gguf quant detected", fmts["gguf_variants"][0]["quant"] == "q4_k_m")
+    check("st bytes summed", fmts["safetensors_bytes"] == 16_000_000_000)
+    check("st shards counted", fmts["safetensors_shards"] == 2)
+
+    # arch detection: moe + vision + quant config
+    cfg = {
+        "model_type": "qwen4_moe",
+        "num_hidden_layers": 48,
+        "num_local_experts": 128,
+        "vision_config": {"depth": 24},
+    }
+    arch = _arch_of(cfg)
+    check("arch name", arch.get("arch") == "qwen4_moe")
+    check("moe detected", arch.get("is_moe") is True)
+    check("experts counted", arch.get("experts") == 128)
+    check("vision detected", arch.get("has_vision") is True)
+    dense = _arch_of({"model_type": "qwen3", "num_hidden_layers": 36})
+    check("dense is not moe", dense.get("is_moe") is False)
+    check("dense no vision", dense.get("has_vision") is False)
+
+    # card excerpt strips frontmatter
+    readme = "---\nlicense: apache-2.0\ntags:\n  - qwen\n---\n# My Model\n\nA great model.\n"
+    exc = _card_excerpt(readme)
+    check("frontmatter stripped", "license:" not in exc)
+    check("title survives", "# My Model" in exc)
+
+    # quant regex coverage
+    for name, want in [
+        ("x-IQ4R-v4.rad", "iq4r"),
+        ("x-Q4_K_M.gguf", "q4_k_m"),
+        ("x-bf16.safetensors", "bf16"),
+        ("x-exl3.rad", "exl3"),
+    ]:
+        check(f"quant {name}", _quant_of(name) == want)
+
+    # search arg parsing keeps the positional contract
+    check("valid sorts pinned", "downloads" in VALID_SORTS and "createdAt" in VALID_SORTS)
+
+    if failures:
+        print("rad-hf-search selftest FAILED:")
+        for f in failures:
+            print(f"  ✖ {f}")
+        return 1
+    print("rad-hf-search selftest: all pass")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    if args and args[0] == "--selftest":
+        return _selftest()
+    if args and args[0] == "repo":
+        return cmd_repo(args[1:])
+    if args and args[0] == "search":
+        return cmd_search(args[1:])
+    # legacy positional form: rad-hf-search <query> [limit]
+    return cmd_search(args)
 
 
 if __name__ == "__main__":

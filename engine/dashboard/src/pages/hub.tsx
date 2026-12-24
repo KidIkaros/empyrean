@@ -4,19 +4,27 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Cpu,
   ExternalLink,
+  Eye,
+  Flame,
+  FolderSearch,
   Gauge,
   HardDrive,
   Loader2,
   MessageSquare,
+  PackageOpen,
+  RefreshCw,
   Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Square,
+  X,
   Zap,
 } from "lucide-react"
 import { Panel, StateBadge } from "@/components/bits"
@@ -26,18 +34,26 @@ import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { fBytes, fNum } from "@/lib/format"
 import {
-  HUB_PRESETS,
+  DEFAULT_SEARCH,
+  HUB_LANES,
+  PIPELINE_TAGS,
+  SORTS,
   cancelOnboardJob,
-  convertCommandFor,
   estimateFit,
   fetchOnboardPlan,
   fetchOnboardStatus,
+  fetchRepoDetail,
+  installedMatchFor,
   pullCommandFor,
+  scanLocalLibrary,
   searchHuggingFace,
   startOnboardJob,
   storageLabel,
   storageTierOf,
+  type HfRepoDetail,
   type HfRepoSummary,
+  type HfSearchParams,
+  type LocalScanResult,
   type OnboardJob,
   type OnboardPlan,
 } from "@/lib/hub"
@@ -74,6 +90,123 @@ function verdictTone(v: string): string {
   return "border-bad/40 bg-bad/10 text-bad"
 }
 
+function conversionTone(path?: string): string {
+  if (path === "prebuilt-rad") return "border-ok/40 bg-ok/10 text-ok"
+  if (path === "recipe-covered") return "border-primary/40 bg-primary/10 text-primary"
+  if (path === "gguf-convert") return "border-sky-500/40 bg-sky-500/10 text-sky-400"
+  if (path === "convert-unknown-arch") return "border-warn/40 bg-warn/10 text-warn"
+  return "border-bad/40 bg-bad/10 text-bad"
+}
+
+function conversionLabel(path?: string): string {
+  switch (path) {
+    case "prebuilt-rad": return "Ready .rad — zero conversion"
+    case "recipe-covered": return "Recipe-covered conversion"
+    case "gguf-convert": return "GGUF — convertible"
+    case "convert-unknown-arch": return "Convertible — untested family"
+    default: return "No servable weights"
+  }
+}
+
+/** the drill-down: everything fetched lazily for one repo — real sizes, format
+ * variants, arch truth from config.json, recipe coverage, model card excerpt. */
+function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
+  detail: HfRepoDetail
+  vramTotal: number
+  hostBudget: number
+  onAnalyze: () => void
+}) {
+  const isMoe = detail.arch.is_moe === true
+  const fit = estimateFit(detail.id, vramTotal, hostBudget, detail.primary_weights_bytes, { isMoe: detail.arch.is_moe })
+  return (
+    <div className="flex flex-col gap-2.5 rounded-md border border-primary/25 bg-card/60 p-3 text-xs">
+      {/* conversion path banner — the bridge from discovery to serving */}
+      <div className={cn("flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 font-medium", conversionTone(detail.conversion.path))}>
+        <PackageOpen className="size-3.5 shrink-0" />
+        <span>{conversionLabel(detail.conversion.path)}</span>
+        <span className="font-normal opacity-80">— {detail.conversion.note}</span>
+      </div>
+
+      {/* facts row */}
+      <div className="num flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+        {detail.params_b != null && <span>{detail.params_b}B params</span>}
+        {detail.arch.arch && <span>arch <span className="font-mono text-foreground">{detail.arch.arch}</span></span>}
+        {detail.arch.layers != null && <span>{detail.arch.layers} layers</span>}
+        {isMoe && detail.arch.experts != null && <span>{detail.arch.experts} experts</span>}
+        {detail.arch.has_vision && <span className="text-foreground">vision tower</span>}
+        {detail.primary_weights_bytes > 0 && <span>{fBytes(detail.primary_weights_bytes)} servable weights</span>}
+      </div>
+
+      {/* honest fit verdict from REAL bytes, not name-guessing */}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={cn("rounded-full border px-2 py-0.5 text-[10px] font-medium",
+          fit.verdict === "gpu" ? "border-ok/40 bg-ok/10 text-ok"
+            : fit.verdict === "three_tier" ? "border-sky-500/40 bg-sky-500/10 text-sky-400"
+              : "border-warn/40 bg-warn/10 text-warn")}>
+          {fit.label}
+        </span>
+        <span className="num text-muted-foreground">{fit.note} · measured weights</span>
+      </div>
+
+      {/* servable variants */}
+      {(detail.rad_variants.length > 0 || detail.gguf_variants.length > 0) && (
+        <div className="flex flex-col gap-1">
+          {detail.rad_variants.slice(0, 4).map((v) => (
+            <div key={v.path} className="num flex items-center gap-2 text-[11px]">
+              <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">.rad</span>
+              <span className="truncate font-mono text-foreground">{v.path}</span>
+              <span className="shrink-0 text-muted-foreground">{fBytes(v.size_bytes)}{v.quant ? ` · ${v.quant}` : ""}</span>
+            </div>
+          ))}
+          {detail.rad_variants.length === 0 && detail.gguf_variants.slice(0, 4).map((v) => (
+            <div key={v.path} className="num flex items-center gap-2 text-[11px]">
+              <span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">GGUF</span>
+              <span className="truncate font-mono text-foreground">{v.path}</span>
+              <span className="shrink-0 text-muted-foreground">{fBytes(v.size_bytes)}{v.quant ? ` · ${v.quant}` : ""}</span>
+            </div>
+          ))}
+          {detail.safetensors_bytes > 0 && detail.rad_variants.length === 0 && detail.gguf_variants.length === 0 && (
+            <div className="num text-[11px] text-muted-foreground">
+              safetensors source — {fBytes(detail.safetensors_bytes)} across {detail.safetensors_shards} shard(s) before conversion
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* matching stock recipes */}
+      {detail.conversion.recipes.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="text-muted-foreground">recipes:</span>
+          {detail.conversion.recipes.map((r) => (
+            <span key={r.recipe} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]" title={r.needs_calibration ? "needs calibration Hessians" : "calibration-free"}>
+              {r.recipe}{r.needs_calibration ? " †calib" : ""}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* model card excerpt */}
+      {detail.card_excerpt && (
+        <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-md bg-background/70 p-2 font-mono text-[10.5px] leading-4 text-muted-foreground">
+          {detail.card_excerpt}
+        </pre>
+      )}
+
+      <div className="flex flex-wrap gap-1.5 pt-0.5">
+        <Button size="xs" variant="default" onClick={onAnalyze}>
+          <Sparkles className="size-3" />
+          Analyze &amp; Add
+        </Button>
+        <CopyInline text={pullCommandFor(detail.id)} label="Copy CLI" />
+        <Button size="xs" variant="ghost" render={<a href={`https://huggingface.co/${detail.id}`} target="_blank" rel="noreferrer" />}>
+          <ExternalLink className="size-3" />
+          Open on HF
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 export function HubPage() {
   const scope = useScope(fleetScope)
   const f = scope.live
@@ -93,12 +226,18 @@ export function HubPage() {
   const [jobError, setJobError] = useState<string | null>(null)
   const logEndRef = useRef<HTMLDivElement | null>(null)
 
-  // HF explorer state
-  const [preset, setPreset] = useState(HUB_PRESETS[0].id)
-  const [query, setQuery] = useState(HUB_PRESETS[0].query)
+  // HF explorer state — exploration-first: every control is a server-side HF query
+  // dimension. lanes are starting points, the advanced row is the full freedom.
+  const [search, setSearch] = useState<HfSearchParams>({ ...DEFAULT_SEARCH })
+  const [activeLane, setActiveLane] = useState<string>(HUB_LANES[0].id)
   const [results, setResults] = useState<HfRepoSummary[]>([])
   const [loading, setLoading] = useState(false)
   const [hfError, setHfError] = useState<string | null>(null)
+  const [expanded, setExpanded] = useState<string | null>(null)
+  const [details, setDetails] = useState<Record<string, HfRepoDetail | "loading" | "error">>({})
+  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [localScan, setLocalScan] = useState<LocalScanResult | null>(null)
+  const [scanState, setScanState] = useState<"idle" | "loading" | "error">("idle")
 
   const refreshJob = () => {
     fetchOnboardStatus()
@@ -153,11 +292,11 @@ export function HubPage() {
     }
   }
 
-  const runSearch = (q: string) => {
+  const runSearch = (params: HfSearchParams) => {
     const controller = new AbortController()
     setLoading(true)
     setHfError(null)
-    searchHuggingFace(q, controller.signal)
+    searchHuggingFace(params, controller.signal)
       .then((rows) => {
         setResults(rows)
         setLoading(false)
@@ -170,8 +309,56 @@ export function HubPage() {
     return () => controller.abort()
   }
 
+  const applyLane = (laneId: string) => {
+    const lane = HUB_LANES.find((l) => l.id === laneId)
+    if (!lane) return
+    const next: HfSearchParams = { ...DEFAULT_SEARCH, ...lane.search, limit: search.limit > 24 ? search.limit : 24 }
+    setActiveLane(laneId)
+    setSearch(next)
+    runSearch(next)
+  }
+
+  const submitSearch = () => {
+    setActiveLane("")
+    runSearch(search)
+  }
+
+  const loadMore = () => {
+    const next = { ...search, limit: Math.min(search.limit + 24, 96) }
+    setSearch(next)
+    runSearch(next)
+  }
+
+  const toggleExpand = (repoId: string) => {
+    if (expanded === repoId) {
+      setExpanded(null)
+      return
+    }
+    setExpanded(repoId)
+    if (!details[repoId]) {
+      setDetails((d) => ({ ...d, [repoId]: "loading" }))
+      fetchRepoDetail(repoId)
+        .then((detail) => setDetails((d) => ({ ...d, [repoId]: detail })))
+        .catch(() => setDetails((d) => ({ ...d, [repoId]: "error" })))
+    }
+  }
+
+  const runLocalScan = () => {
+    setScanState("loading")
+    scanLocalLibrary()
+      .then((res) => {
+        setLocalScan(res)
+        setScanState("idle")
+      })
+      .catch(() => setScanState("error"))
+  }
+
   useEffect(() => {
-    return runSearch(query)
+    return runSearch({ ...DEFAULT_SEARCH, ...HUB_LANES[0].search })
+  }, [])
+
+  useEffect(() => {
+    runLocalScan()
   }, [])
 
   const canInstall =
@@ -462,106 +649,298 @@ export function HubPage() {
         </Table>
       </Panel>
 
-      {/* Hugging Face Explorer */}
+      {/* Local Library — what the fleet does not know about yet */}
       <Panel
-        title="Discover on Hugging Face"
-        description="Honest Dense vs MoE fit estimates against your GPU. Click Analyze & Add to run the real pre-flight check."
+        title="Local Library"
+        description="Unregistered .rad containers and convertible checkpoints found on your drives. Registering reuses the exact rad-prep pipeline — validate, write, engine-check."
+        action={
+          <Button size="xs" variant="outline" disabled={scanState === "loading"} onClick={runLocalScan}>
+            {scanState === "loading" ? <Loader2 className="size-3 animate-spin" /> : <RefreshCw className="size-3" />}
+            Rescan
+          </Button>
+        }
+      >
+        {scanState === "error" ? (
+          <div className="rounded-lg border border-warn/40 bg-warn/10 p-3 text-xs text-muted-foreground">
+            Local scan failed — the fleet API may be restarting. Installed fleet controls above still work.
+          </div>
+        ) : !localScan ? (
+          <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+            <Loader2 className="size-4 animate-spin text-primary" />
+            Scanning model drives…
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2.5 text-xs">
+            {localScan.rad.filter((r) => !r.registered).length === 0 && localScan.checkpoints.length === 0 ? (
+              <div className="text-muted-foreground">
+                Nothing unregistered — every .rad on the scanned roots is already in the fleet.
+                <span className="num ml-1 text-[11px]">({localScan.registered_count} registered · scanned in {localScan.scanned_ms} ms)</span>
+              </div>
+            ) : (
+              <>
+                {localScan.rad.filter((r) => !r.registered).length > 0 && (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="font-medium text-foreground">
+                      Unregistered .rad containers ({localScan.rad.filter((r) => !r.registered).length})
+                    </div>
+                    {localScan.rad.filter((r) => !r.registered).slice(0, 8).map((r) => (
+                      <div key={r.realpath} className="flex flex-wrap items-center gap-2 rounded-md border bg-background/50 px-2.5 py-1.5">
+                        <HardDrive className="size-3.5 shrink-0 text-primary" />
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={r.path}>{r.path}</span>
+                        <span className="num shrink-0 text-muted-foreground">{fBytes(r.size_bytes)}</span>
+                        <Button
+                          size="xs"
+                          variant="default"
+                          disabled={jobActive}
+                          title="Validate with the pre-flight advisor, then register into fleet.yaml through the proven rad-prep path"
+                          onClick={() => void analyzeTarget(r.realpath)}
+                        >
+                          <Sparkles className="size-3" />
+                          Analyze &amp; Register
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {localScan.checkpoints.length > 0 && (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="font-medium text-foreground">
+                      Convertible checkpoints ({localScan.checkpoints.length})
+                    </div>
+                    {localScan.checkpoints.slice(0, 8).map((c) => (
+                      <div key={c.path} className="flex flex-wrap items-center gap-2 rounded-md border bg-background/50 px-2.5 py-1.5">
+                        <FolderSearch className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={c.path}>{c.path}</span>
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">{c.kind}</span>
+                        <span className="num shrink-0 text-muted-foreground">{fBytes(c.size_bytes)}</span>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={jobActive}
+                          title="Run the pre-flight advisor on this checkpoint — fit verdict, recipe match, then convert & register"
+                          onClick={() => void analyzeTarget(c.path)}
+                        >
+                          <Sparkles className="size-3" />
+                          Analyze &amp; Convert
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {localScan.truncated && (
+                  <div className="text-[11px] text-warn">scan hit its time budget — results are partial.</div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </Panel>
+
+      {/* Hugging Face Explorer — exploration-first discovery */}
+      <Panel
+        title="Explore Hugging Face"
+        description="Every model out there is servable here — conversion is the bridge. Browse lanes or search freely; expand any result for real sizes, fit math, and the conversion path."
       >
         <div className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            {HUB_PRESETS.map((p) => (
+          {/* lanes */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {HUB_LANES.map((lane) => (
               <Button
-                key={p.id}
+                key={lane.id}
                 size="xs"
-                variant={preset === p.id ? "default" : "outline"}
-                onClick={() => {
-                  setPreset(p.id)
-                  setQuery(p.query)
-                  runSearch(p.query)
-                }}
+                variant={activeLane === lane.id ? "default" : "outline"}
+                title={lane.hint}
+                onClick={() => applyLane(lane.id)}
               >
-                {p.label}
+                {lane.id === "trending" && <Flame className="size-3" />}
+                {lane.label}
               </Button>
             ))}
-            <form
-              className="ml-auto flex min-w-56 flex-1 gap-2 sm:max-w-xs"
-              onSubmit={(e) => {
-                e.preventDefault()
-                setPreset("")
-                runSearch(query)
-              }}
-            >
-              <Input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search Hugging Face…"
-                className="h-8 text-xs"
-              />
-              <Button size="sm" type="submit" disabled={loading}>
-                {loading ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
-              </Button>
-            </form>
           </div>
 
+          {/* free search + sort */}
+          <form
+            className="flex flex-wrap items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault()
+              submitSearch()
+            }}
+          >
+            <Input
+              value={search.query}
+              onChange={(e) => setSearch((s) => ({ ...s, query: e.target.value }))}
+              placeholder="Search all of Hugging Face — qwen, mistral, vision, embedding…"
+              className="h-8 min-w-56 flex-1 text-xs"
+            />
+            <select
+              value={search.sort}
+              onChange={(e) => { const next = { ...search, sort: e.target.value as HfSearchParams["sort"] }; setSearch(next); setActiveLane(""); runSearch(next) }}
+              className="h-8 rounded-md border bg-background px-2 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+              title="Sort order — server-side at Hugging Face"
+            >
+              {SORTS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+            </select>
+            <Button size="sm" type="submit" disabled={loading}>
+              {loading ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
+              Search
+            </Button>
+            <Button size="sm" variant="ghost" type="button" onClick={() => setShowAdvanced((v) => !v)}>
+              {showAdvanced ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+              Filters
+            </Button>
+          </form>
+
+          {/* advanced filters */}
+          {showAdvanced && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border bg-background/50 p-2.5">
+              <Input
+                value={search.author}
+                onChange={(e) => setSearch((s) => ({ ...s, author: e.target.value }))}
+                placeholder="Author / org — e.g. Qwen, unsloth, bartowski"
+                className="h-8 w-56 text-xs"
+              />
+              <select
+                value={search.pipelineTag}
+                onChange={(e) => setSearch((s) => ({ ...s, pipelineTag: e.target.value }))}
+                className="h-8 rounded-md border bg-background px-2 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+                title="Task lane"
+              >
+                {PIPELINE_TAGS.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+              </select>
+              <select
+                value={search.filter}
+                onChange={(e) => setSearch((s) => ({ ...s, filter: e.target.value }))}
+                className="h-8 rounded-md border bg-background px-2 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+                title="Tag filter"
+              >
+                <option value="">Any format</option>
+                <option value="gguf">GGUF</option>
+                <option value="safetensors">safetensors</option>
+                <option value="moe">MoE</option>
+                <option value="endpoints_compatible">Endpoints-compatible</option>
+              </select>
+              {(search.author || search.pipelineTag || search.filter) && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  type="button"
+                  onClick={() => setSearch((s) => ({ ...s, author: "", pipelineTag: "", filter: "" }))}
+                >
+                  <X className="size-3" />
+                  Clear
+                </Button>
+              )}
+              <span className="text-[11px] text-muted-foreground">apply with Search — all filters are server-side at HF</span>
+            </div>
+          )}
+
+          {/* results */}
           {hfError ? (
             <div className="rounded-lg border border-warn/40 bg-warn/10 p-3 text-xs text-muted-foreground">
               Could not reach Hugging Face via Empyrean server ({hfError}). Installed fleet controls above still work offline.
             </div>
-          ) : loading ? (
+          ) : loading && results.length === 0 ? (
             <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">
               <Loader2 className="size-4 animate-spin text-primary" />
               Searching Hugging Face…
             </div>
           ) : results.length === 0 ? (
-            <div className="py-6 text-xs text-muted-foreground">No matching models found.</div>
+            <div className="py-6 text-xs text-muted-foreground">No matching models found — loosen the filters or try a broader query.</div>
           ) : (
-            <div className="grid gap-2 md:grid-cols-2">
-              {results.map((r) => {
-                const fit = estimateFit(r.id, vramTotal, hostBudget)
-                return (
-                  <div key={r.id} className="flex flex-col gap-2 rounded-lg border bg-background/50 p-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <a
-                        href={`https://huggingface.co/${r.id}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="flex min-w-0 items-center gap-1 font-medium text-sm hover:text-primary hover:underline"
-                      >
-                        <span className="truncate">{r.id}</span>
-                        <ExternalLink className="size-3 shrink-0 opacity-60" />
-                      </a>
-                      <span
-                        className={cn(
-                          "shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium",
-                          fit.verdict === "gpu"
-                            ? "border-ok/40 bg-ok/10 text-ok"
-                            : fit.verdict === "three_tier"
-                              ? "border-sky-500/40 bg-sky-500/10 text-sky-400"
-                              : "border-warn/40 bg-warn/10 text-warn",
+            <>
+              <div className="grid gap-2 md:grid-cols-2">
+                {results.map((r) => {
+                  const fit = estimateFit(r.id, vramTotal, hostBudget)
+                  const installed = installedMatchFor(r.id, models.map((m) => m.file ?? ""))
+                  const isOpen = expanded === r.id
+                  const detail = details[r.id]
+                  return (
+                    <div key={r.id} className="flex flex-col gap-2 rounded-lg border bg-background/50 p-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => toggleExpand(r.id)}
+                          className="flex min-w-0 items-center gap-1 text-left font-medium text-sm hover:text-primary"
+                          title="Expand for real sizes, fit math and the conversion path"
+                        >
+                          {isOpen ? <ChevronDown className="size-3.5 shrink-0" /> : <ChevronRight className="size-3.5 shrink-0" />}
+                          <span className="truncate">{r.id}</span>
+                        </button>
+                        <span
+                          className={cn(
+                            "shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium",
+                            fit.verdict === "gpu"
+                              ? "border-ok/40 bg-ok/10 text-ok"
+                              : fit.verdict === "three_tier"
+                                ? "border-sky-500/40 bg-sky-500/10 text-sky-400"
+                                : "border-warn/40 bg-warn/10 text-warn",
+                          )}
+                          title="Name-based estimate — expand for measured truth"
+                        >
+                          {fit.label}
+                        </span>
+                      </div>
+                      <div className="num flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                        <span>{fNum(r.downloads)} dl</span>
+                        <span>· {fNum(r.likes)} likes</span>
+                        {r.isRad && <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">.rad</span>}
+                        {!r.isRad && r.isGguf && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">GGUF</span>}
+                        {installed && (
+                          <span className="rounded bg-ok/15 px-1.5 py-0.5 text-[10px] font-medium text-ok" title="A model with this name already serves in your fleet (name-matched, heuristic)">
+                            in fleet
+                          </span>
                         )}
-                      >
-                        {fit.label}
-                      </span>
+                      </div>
+
+                      {isOpen && (
+                        detail === "loading" || detail == null ? (
+                          <div className="flex items-center gap-2 rounded-md border bg-card/60 p-3 text-xs text-muted-foreground">
+                            <Loader2 className="size-3.5 animate-spin text-primary" />
+                            Fetching real file sizes, config and card…
+                          </div>
+                        ) : detail === "error" ? (
+                          <div className="rounded-md border border-warn/40 bg-warn/10 p-2.5 text-xs text-muted-foreground">
+                            Repo detail fetch failed — Hugging Face may be rate-limiting. Try again in a moment.
+                          </div>
+                        ) : (
+                          <RepoDetailPanel
+                            detail={detail}
+                            vramTotal={vramTotal}
+                            hostBudget={hostBudget}
+                            onAnalyze={() => void analyzeTarget(r.id)}
+                          />
+                        )
+                      )}
+
+                      {!isOpen && (
+                        <div className="mt-auto flex flex-wrap gap-1.5 pt-1">
+                          <Button size="xs" variant="default" onClick={() => void analyzeTarget(r.id)}>
+                            <Sparkles className="size-3" />
+                            Analyze &amp; Add
+                          </Button>
+                          <Button size="xs" variant="outline" onClick={() => toggleExpand(r.id)}>
+                            <Eye className="size-3" />
+                            Details
+                          </Button>
+                          <CopyInline text={pullCommandFor(r.id)} label="Copy CLI" />
+                        </div>
+                      )}
                     </div>
-                    <div className="num flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                      <span>{fit.note}</span>
-                      <span>· {fNum(r.downloads)} dl</span>
-                      <span>· {fNum(r.likes)} likes</span>
-                      {r.isRad && <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">.rad</span>}
-                      {!r.isRad && r.isGguf && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">GGUF</span>}
-                    </div>
-                    <div className="mt-auto flex flex-wrap gap-1.5 pt-1">
-                      <Button size="xs" variant="default" onClick={() => void analyzeTarget(r.id)}>
-                        <Sparkles className="size-3" />
-                        Analyze &amp; Add
-                      </Button>
-                      <CopyInline text={pullCommandFor(r.id)} label="Copy CLI" />
-                      {!r.isRad && <CopyInline text={convertCommandFor(r.id)} label="Copy convert" />}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
+                  )
+                })}
+              </div>
+              <div className="flex items-center justify-center gap-3 pt-1">
+                {search.limit < 96 && (
+                  <Button size="xs" variant="outline" disabled={loading} onClick={loadMore}>
+                    {loading ? <Loader2 className="size-3 animate-spin" /> : <ChevronDown className="size-3" />}
+                    Load more ({results.length} shown)
+                  </Button>
+                )}
+                <span className="text-[11px] text-muted-foreground">
+                  {loading ? "searching…" : `${results.length} results`}
+                </span>
+              </div>
+            </>
           )}
         </div>
       </Panel>
