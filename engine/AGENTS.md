@@ -392,6 +392,20 @@ The reasoning, recorded so no future session re-closes the gate "helpfully":
   operator's own machines. It stays in the tree, tested, dormant — do not remove it,
   do not re-enable keyed loopback without an explicit operator instruction.
 
+## Loopback-Origin admit (2026-12-21, commit e8f0b324 — do not regress)
+
+The foreign-Origin leg of the keyless operator guard has one refinement: a page
+whose Origin authority is itself loopback (localhost / 127.x / [::1], any port) is
+NOT foreign — the browser derives Origin from the page's own URL, so a loopback
+origin is unforgeable proof the page was served from this machine (the operator's
+own proxies/dev tooling; the agent browser-preview proxy rewrites Host upstream,
+which is what surfaced this). Remote pages, rebinding pages (attacker-name
+authority), and "null" origins are refused exactly as before, and the socket/Host
+legs still gate everything — the refinement never admits by itself. Pinned by
+server_test's local_operator_admits_a_loopback_origin_through_a_rewriting_proxy.
+Symptom if ever regressed: dashboard reads fine but every POST action (analyze,
+install, choose, unload) 403s with "admin routes answer the local operator only".
+
 ## Trusted-subnet keyless posture (2026-12-20, operator directive — commit 3f4f1751)
 
 `--keyless-subnet` / `server.keyless-subnet` widens the one keyless admit: peers inside a
