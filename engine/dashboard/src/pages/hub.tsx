@@ -1,5 +1,6 @@
-// Empyrean Studio — Model Hub: hardware specs, Pre-Flight Physics Advisor,
-// one-click Install / Convert / Measured Auto-Tune jobs, installed fleet, and HF discovery.
+// Empyrean Studio — Model Hub: explore all of Hugging Face with conversion
+// confidence, one-click install/tune jobs, and the local library. The analysis
+// loop lives in a dialog so feedback is always where the click happened.
 import { useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
@@ -30,8 +31,10 @@ import {
 import { Panel, StateBadge } from "@/components/bits"
 import { ModelActions } from "@/components/model-actions"
 import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { fBytes, fNum } from "@/lib/format"
 import {
   DEFAULT_SEARCH,
@@ -108,6 +111,12 @@ function conversionLabel(path?: string): string {
   }
 }
 
+function fitTone(verdict: string): string {
+  if (verdict === "gpu") return "border-ok/40 bg-ok/10 text-ok"
+  if (verdict === "three_tier") return "border-sky-500/40 bg-sky-500/10 text-sky-400"
+  return "border-warn/40 bg-warn/10 text-warn"
+}
+
 /** the drill-down: everything fetched lazily for one repo — real sizes, format
  * variants, arch truth from config.json, recipe coverage, model card excerpt. */
 function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
@@ -120,14 +129,12 @@ function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
   const fit = estimateFit(detail.id, vramTotal, hostBudget, detail.primary_weights_bytes, { isMoe: detail.arch.is_moe })
   return (
     <div className="flex flex-col gap-2.5 rounded-md border border-primary/25 bg-card/60 p-3 text-xs">
-      {/* conversion path banner — the bridge from discovery to serving */}
       <div className={cn("flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 font-medium", conversionTone(detail.conversion.path))}>
         <PackageOpen className="size-3.5 shrink-0" />
         <span>{conversionLabel(detail.conversion.path)}</span>
         <span className="font-normal opacity-80">— {detail.conversion.note}</span>
       </div>
 
-      {/* facts row */}
       <div className="num flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
         {detail.params_b != null && <span>{detail.params_b}B params</span>}
         {detail.arch.arch && <span>arch <span className="font-mono text-foreground">{detail.arch.arch}</span></span>}
@@ -137,19 +144,14 @@ function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
         {detail.primary_weights_bytes > 0 && <span>{fBytes(detail.primary_weights_bytes)} servable weights</span>}
       </div>
 
-      {/* honest fit verdict from REAL bytes, not name-guessing */}
       <div className="flex flex-wrap items-center gap-2">
-        <span className={cn("rounded-full border px-2 py-0.5 text-[10px] font-medium",
-          fit.verdict === "gpu" ? "border-ok/40 bg-ok/10 text-ok"
-            : fit.verdict === "three_tier" ? "border-sky-500/40 bg-sky-500/10 text-sky-400"
-              : "border-warn/40 bg-warn/10 text-warn")}>
+        <span className={cn("rounded-full border px-2 py-0.5 text-[10px] font-medium", fitTone(fit.verdict))}>
           {fit.label}
         </span>
         <span className="num text-muted-foreground">{fit.note} · measured weights</span>
       </div>
 
-      {/* servable variants */}
-      {(detail.rad_variants.length > 0 || detail.gguf_variants.length > 0) && (
+      {(detail.rad_variants.length > 0 || detail.gguf_variants.length > 0 || detail.safetensors_bytes > 0) && (
         <div className="flex flex-col gap-1">
           {detail.rad_variants.slice(0, 4).map((v) => (
             <div key={v.path} className="num flex items-center gap-2 text-[11px]">
@@ -165,7 +167,7 @@ function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
               <span className="shrink-0 text-muted-foreground">{fBytes(v.size_bytes)}{v.quant ? ` · ${v.quant}` : ""}</span>
             </div>
           ))}
-          {detail.safetensors_bytes > 0 && detail.rad_variants.length === 0 && detail.gguf_variants.length === 0 && (
+          {detail.rad_variants.length === 0 && detail.gguf_variants.length === 0 && detail.safetensors_bytes > 0 && (
             <div className="num text-[11px] text-muted-foreground">
               safetensors source — {fBytes(detail.safetensors_bytes)} across {detail.safetensors_shards} shard(s) before conversion
             </div>
@@ -173,7 +175,6 @@ function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
         </div>
       )}
 
-      {/* matching stock recipes */}
       {detail.conversion.recipes.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           <span className="text-muted-foreground">recipes:</span>
@@ -185,7 +186,6 @@ function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
         </div>
       )}
 
-      {/* model card excerpt */}
       {detail.card_excerpt && (
         <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-md bg-background/70 p-2 font-mono text-[10.5px] leading-4 text-muted-foreground">
           {detail.card_excerpt}
@@ -207,6 +207,153 @@ function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
   )
 }
 
+/** the live job console — shared between the analyze dialog and the Installs tab. */
+function JobConsole({ job, jobActive, onCancel }: {
+  job: OnboardJob
+  jobActive: boolean
+  onCancel: () => void
+}) {
+  const logEndRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (jobActive) logEndRef.current?.scrollIntoView({ block: "end" })
+  }, [job.lines.length, jobActive])
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border bg-card p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs">
+          {job.status === "running" && <Loader2 className="size-3.5 animate-spin text-primary" />}
+          <span className="font-medium">
+            {job.mode === "tune" ? "Measured Auto-Tune" : job.mode === "audit" ? "Security Audit" : "Install & Convert"}: {job.target}
+          </span>
+          <span
+            className={cn(
+              "rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase",
+              job.status === "done"
+                ? "border-ok/40 bg-ok/10 text-ok"
+                : job.status === "running"
+                  ? "border-primary/40 bg-primary/10 text-primary"
+                  : "border-bad/40 bg-bad/10 text-bad",
+            )}
+          >
+            {job.status} · {job.stage}
+          </span>
+        </div>
+        {jobActive && (
+          <Button size="xs" variant="destructive" onClick={onCancel}>
+            <Square className="size-3" />
+            Cancel
+          </Button>
+        )}
+      </div>
+      <pre className="max-h-60 overflow-y-auto rounded-md bg-background/80 p-2.5 font-mono text-[11px] leading-4 text-muted-foreground">
+        {job.lines.length > 0 ? job.lines.join("\n") : "Starting…"}
+        <div ref={logEndRef} />
+      </pre>
+    </div>
+  )
+}
+
+/** the plan result inside the dialog — verdict, warnings, security, install actions. */
+function PlanResult({ plan, jobActive, onInstall }: {
+  plan: OnboardPlan
+  jobActive: boolean
+  onInstall: (tune: boolean) => void
+}) {
+  const canInstall =
+    plan.ok &&
+    (plan.can_install ??
+      !["BLOCKED-GFX1200", "REFUSED-FORMAT", "UNREACHABLE", "UNSUPPORTED-TARGET", "NEEDS-RECIPE", "GGUF-ONLY", "GGUF-LIMITED"].includes(plan.verdict))
+  const isHardBlocked = plan.verdict === "BLOCKED-GFX1200" || plan.verdict === "REFUSED-FORMAT"
+  const installLabel =
+    plan.verdict === "3-TIER-SSD"
+      ? "Install 3-Tier (VRAM+RAM+SSD) & Tune"
+      : plan.verdict === "STRETCH-OFFLOAD"
+        ? "Install Anyway (Stretch) & Tune"
+        : "Install & Measured Auto-Tune"
+  return (
+    <div className="flex flex-col gap-2.5 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={cn("rounded-full border px-2.5 py-0.5 font-semibold", verdictTone(plan.verdict))}>
+          {plan.tier_label ?? plan.verdict}
+        </span>
+        {plan.is_moe === true && <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">MoE</span>}
+        {plan.is_moe === false && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium">Dense</span>}
+        {plan.has_vision && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">Vision</span>}
+        {typeof plan.est_cold_load_s === "number" && (
+          <span className="num text-muted-foreground">~{plan.est_cold_load_s}s est. cold load</span>
+        )}
+      </div>
+
+      <div className="text-sm text-foreground">{plan.summary}</div>
+
+      {plan.est_tps_note && <div className="text-muted-foreground">{plan.est_tps_note}</div>}
+
+      {plan.selected_recipe && (
+        <div className="font-mono text-[11px] text-muted-foreground">
+          Fit-scored recipe: <span className="text-foreground">{plan.selected_recipe}</span>
+        </div>
+      )}
+
+      {plan.security && (
+        <div
+          className={cn(
+            "flex flex-col gap-1 rounded-md border px-2.5 py-2",
+            plan.security.status === "clean"
+              ? "border-ok/35 bg-ok/10 text-ok"
+              : plan.security.status === "danger"
+                ? "border-bad/40 bg-bad/10 text-bad"
+                : "border-warn/40 bg-warn/10 text-warn",
+          )}
+        >
+          <div className="flex items-center gap-1.5 font-medium">
+            {plan.security.status === "clean" ? (
+              <ShieldCheck className="size-3.5 shrink-0" />
+            ) : (
+              <ShieldAlert className="size-3.5 shrink-0" />
+            )}
+            <span>Supply-Chain Shield: {plan.security.summary}</span>
+          </div>
+          {plan.security.findings && plan.security.findings.length > 0 && (
+            <ul className="ml-5 list-disc space-y-0.5 text-[11px]">
+              {plan.security.findings.map((fd, i) => (
+                <li key={i}>{fd}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {plan.warnings && plan.warnings.length > 0 && (
+        <div
+          className={cn(
+            "flex flex-col gap-1 rounded-md border p-2.5",
+            isHardBlocked ? "border-bad/30 bg-bad/10 text-bad" : "border-warn/30 bg-warn/10 text-warn",
+          )}
+        >
+          {plan.warnings.map((w, i) => (
+            <div key={i} className="flex items-start gap-1.5">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              <span>{w}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {canInstall && (
+        <div className="flex flex-wrap gap-2 pt-1">
+          <Button size="sm" disabled={jobActive} onClick={() => onInstall(true)}>
+            <Gauge className="size-3.5" />
+            {installLabel}
+          </Button>
+          <Button size="sm" variant="outline" disabled={jobActive} onClick={() => onInstall(false)}>
+            Install Only (Fast)
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function HubPage() {
   const scope = useScope(fleetScope)
   const f = scope.live
@@ -216,18 +363,21 @@ export function HubPage() {
   const vramFree = card?.free_bytes ?? 0
   const hostBudget = f?.host?.budget_bytes ?? 0
 
-  // Pre-flight advisor + job runner state
-  const [target, setTarget] = useState("")
-  const [planning, setPlanning] = useState(false)
-  const [plan, setPlan] = useState<OnboardPlan | null>(null)
-  const [planError, setPlanError] = useState<string | null>(null)
+  // job runner state — shared between the dialog and the Installs tab
   const [job, setJob] = useState<OnboardJob | null>(null)
   const [jobActive, setJobActive] = useState(false)
   const [jobError, setJobError] = useState<string | null>(null)
-  const logEndRef = useRef<HTMLDivElement | null>(null)
 
-  // HF explorer state — exploration-first: every control is a server-side HF query
-  // dimension. lanes are starting points, the advanced row is the full freedom.
+  // analyze dialog state — the one feedback loop, always where the click happened
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [dialogTarget, setDialogTarget] = useState("")
+  const [planning, setPlanning] = useState(false)
+  const [plan, setPlan] = useState<OnboardPlan | null>(null)
+  const [planError, setPlanError] = useState<string | null>(null)
+  const [manualTarget, setManualTarget] = useState("")
+  const analysisSeq = useRef(0)
+
+  // explorer state
   const [search, setSearch] = useState<HfSearchParams>({ ...DEFAULT_SEARCH })
   const [activeLane, setActiveLane] = useState<string>(HUB_LANES[0].id)
   const [results, setResults] = useState<HfRepoSummary[]>([])
@@ -236,9 +386,14 @@ export function HubPage() {
   const [expanded, setExpanded] = useState<string | null>(null)
   const [details, setDetails] = useState<Record<string, HfRepoDetail | "loading" | "error">>({})
   const [showAdvanced, setShowAdvanced] = useState(false)
+
+  // local library state
   const [localScan, setLocalScan] = useState<LocalScanResult | null>(null)
   const [scanState, setScanState] = useState<"idle" | "loading" | "error">("idle")
 
+  const [tab, setTab] = useState("explore")
+
+  /* ---- job polling ---- */
   const refreshJob = () => {
     fetchOnboardStatus()
       .then((res) => {
@@ -246,7 +401,7 @@ export function HubPage() {
         setJob(res.job)
       })
       .catch(() => {
-        /* ignore transient polling errors */
+        /* transient polling errors are noise */
       })
   }
 
@@ -260,24 +415,23 @@ export function HubPage() {
     return () => window.clearInterval(timer)
   }, [jobActive])
 
-  useEffect(() => {
-    if (jobActive) logEndRef.current?.scrollIntoView({ block: "end" })
-  }, [job?.lines.length, jobActive])
-
-  const analyzeTarget = async (rawTarget?: string) => {
-    const t = (rawTarget ?? target).trim()
+  /* ---- the analyze loop: open the dialog instantly, fill it as the plan lands ---- */
+  const analyzeTarget = async (rawTarget: string) => {
+    const t = rawTarget.trim()
     if (!t) return
-    setTarget(t)
+    const seq = ++analysisSeq.current
+    setDialogTarget(t)
+    setDialogOpen(true)
     setPlanning(true)
     setPlanError(null)
     setPlan(null)
     try {
       const p = await fetchOnboardPlan(t)
-      setPlan(p)
+      if (analysisSeq.current === seq) setPlan(p)
     } catch (e) {
-      setPlanError(e instanceof Error ? e.message : String(e))
+      if (analysisSeq.current === seq) setPlanError(e instanceof Error ? e.message : String(e))
     } finally {
-      setPlanning(false)
+      if (analysisSeq.current === seq) setPlanning(false)
     }
   }
 
@@ -292,6 +446,14 @@ export function HubPage() {
     }
   }
 
+  const cancelJob = () => {
+    void cancelOnboardJob().then((r) => {
+      setJobActive(r.active)
+      setJob(r.job)
+    })
+  }
+
+  /* ---- explorer mechanics ---- */
   const runSearch = (params: HfSearchParams) => {
     const controller = new AbortController()
     setLoading(true)
@@ -312,7 +474,7 @@ export function HubPage() {
   const applyLane = (laneId: string) => {
     const lane = HUB_LANES.find((l) => l.id === laneId)
     if (!lane) return
-    const next: HfSearchParams = { ...DEFAULT_SEARCH, ...lane.search, limit: search.limit > 24 ? search.limit : 24 }
+    const next: HfSearchParams = { ...DEFAULT_SEARCH, ...lane.search, limit: 24 }
     setActiveLane(laneId)
     setSearch(next)
     runSearch(next)
@@ -361,18 +523,8 @@ export function HubPage() {
     runLocalScan()
   }, [])
 
-  const canInstall =
-    plan &&
-    plan.ok &&
-    (plan.can_install ??
-      !["BLOCKED-GFX1200", "REFUSED-FORMAT", "UNREACHABLE", "UNSUPPORTED-TARGET", "NEEDS-RECIPE", "GGUF-ONLY", "GGUF-LIMITED"].includes(plan.verdict))
-  const isHardBlocked = plan?.verdict === "BLOCKED-GFX1200" || plan?.verdict === "REFUSED-FORMAT"
-  const installLabel =
-    plan?.verdict === "3-TIER-SSD"
-      ? "Install 3-Tier (VRAM+RAM+SSD) & Tune"
-      : plan?.verdict === "STRETCH-OFFLOAD"
-        ? "Install Anyway (Stretch) & Tune"
-        : "Install & Measured Auto-Tune"
+  const unregisteredRads = useMemo(() => localScan?.rad.filter((r) => !r.registered) ?? [], [localScan])
+  const checkpointCount = localScan?.checkpoints.length ?? 0
 
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6">
@@ -380,7 +532,7 @@ export function HubPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Model Hub</h1>
           <p className="text-sm text-muted-foreground">
-            Pre-flight physics check, one-click .rad install/convert, measured auto-tuning, and Hugging Face discovery.
+            Explore Hugging Face, know the conversion path for anything you find, install in one click.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-3 py-2 text-xs">
@@ -393,356 +545,45 @@ export function HubPage() {
         </div>
       </div>
 
-      {/* Add & Auto-Tune Model (Pre-Flight Physics Advisor) */}
-      <Panel
-        title="Add, Convert & Measured Auto-Tune"
-        description="Analyze any Hugging Face repo or local .rad before downloading — catches dense PCIe spills and blocked kernels upfront."
+      {/* direct analysis entry — the same dialog answers it */}
+      <form
+        className="flex flex-wrap gap-2"
+        onSubmit={(e) => {
+          e.preventDefault()
+          void analyzeTarget(manualTarget)
+        }}
       >
-        <div className="flex flex-col gap-3">
-          <form
-            className="flex flex-wrap gap-2"
-            onSubmit={(e) => {
-              e.preventDefault()
-              void analyzeTarget()
-            }}
-          >
-            <Input
-              value={target}
-              onChange={(e) => setTarget(e.target.value)}
-              placeholder="e.g. StillDeadcode/muse-glimmer-30b-iq8r-dflash or /path/to/model.rad"
-              className="min-w-64 flex-1 font-mono text-xs"
-            />
-            <Button type="submit" disabled={planning || !target.trim()}>
-              {planning ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
-              Analyze Fit
-            </Button>
-          </form>
+        <Input
+          value={manualTarget}
+          onChange={(e) => setManualTarget(e.target.value)}
+          placeholder="Analyze any model — org/repo or /path/to/model.rad …"
+          className="h-8 min-w-64 flex-1 font-mono text-xs"
+        />
+        <Button size="sm" type="submit" disabled={!manualTarget.trim()}>
+          <Sparkles className="size-3.5" />
+          Analyze Fit
+        </Button>
+      </form>
 
-          {planError && (
-            <div className="rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">
-              Pre-flight check failed: {planError}
-            </div>
-          )}
-
-          {plan && (
-            <div className="flex flex-col gap-2.5 rounded-lg border bg-background/60 p-3.5 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className={cn("rounded-full border px-2.5 py-0.5 font-semibold", verdictTone(plan.verdict))}>
-                  {plan.tier_label ?? plan.verdict}
-                </span>
-                <span className="font-mono text-foreground">{plan.target}</span>
-                {plan.is_moe === true && <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">MoE</span>}
-                {plan.is_moe === false && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium">Dense</span>}
-                {plan.has_vision && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">Vision</span>}
-                {typeof plan.est_cold_load_s === "number" && (
-                  <span className="num text-muted-foreground">~{plan.est_cold_load_s}s est. cold load</span>
-                )}
-              </div>
-
-              <div className="text-sm text-foreground">{plan.summary}</div>
-
-              {plan.est_tps_note && (
-                <div className="text-muted-foreground">{plan.est_tps_note}</div>
-              )}
-
-              {plan.selected_recipe && (
-                <div className="font-mono text-[11px] text-muted-foreground">
-                  Fit-scored recipe: <span className="text-foreground">{plan.selected_recipe}</span>
-                </div>
-              )}
-
-              {plan.security && (
-                <div
-                  className={cn(
-                    "flex flex-col gap-1 rounded-md border px-2.5 py-2",
-                    plan.security.status === "clean"
-                      ? "border-ok/35 bg-ok/10 text-ok"
-                      : plan.security.status === "danger"
-                        ? "border-bad/40 bg-bad/10 text-bad"
-                        : "border-warn/40 bg-warn/10 text-warn",
-                  )}
-                >
-                  <div className="flex items-center gap-1.5 font-medium">
-                    {plan.security.status === "clean" ? (
-                      <ShieldCheck className="size-3.5 shrink-0" />
-                    ) : (
-                      <ShieldAlert className="size-3.5 shrink-0" />
-                    )}
-                    <span>Supply-Chain Shield: {plan.security.summary}</span>
-                  </div>
-                  {plan.security.findings && plan.security.findings.length > 0 && (
-                    <ul className="ml-5 list-disc space-y-0.5 text-[11px]">
-                      {plan.security.findings.map((fd, i) => (
-                        <li key={i}>{fd}</li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-
-              {plan.warnings && plan.warnings.length > 0 && (
-                <div
-                  className={cn(
-                    "flex flex-col gap-1 rounded-md border p-2.5",
-                    isHardBlocked ? "border-bad/30 bg-bad/10 text-bad" : "border-warn/30 bg-warn/10 text-warn",
-                  )}
-                >
-                  {plan.warnings.map((w, i) => (
-                    <div key={i} className="flex items-start gap-1.5">
-                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-                      <span>{w}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {canInstall && (
-                <div className="flex flex-wrap gap-2 pt-1">
-                  <Button
-                    size="sm"
-                    disabled={jobActive}
-                    onClick={() => void launchJob({ mode: "add", target: plan.target, tune: true })}
-                  >
-                    <Gauge className="size-3.5" />
-                    {installLabel}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={jobActive}
-                    onClick={() => void launchJob({ mode: "add", target: plan.target, tune: false })}
-                  >
-                    Install Only (Fast)
-                  </Button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {jobError && (
-            <div className="rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">{jobError}</div>
-          )}
-
-          {/* Live Job Runner Console */}
-          {job && (
-            <div className="flex flex-col gap-2 rounded-lg border bg-card p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs">
-                  {job.status === "running" && <Loader2 className="size-3.5 animate-spin text-primary" />}
-                  <span className="font-medium">
-                    {job.mode === "tune" ? "Measured Auto-Tune" : job.mode === "audit" ? "Security Audit" : "Install & Convert"}: {job.target}
-                  </span>
-                  <span
-                    className={cn(
-                      "rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase",
-                      job.status === "done"
-                        ? "border-ok/40 bg-ok/10 text-ok"
-                        : job.status === "running"
-                          ? "border-primary/40 bg-primary/10 text-primary"
-                          : "border-bad/40 bg-bad/10 text-bad",
-                    )}
-                  >
-                    {job.status} · {job.stage}
-                  </span>
-                </div>
-                {jobActive && (
-                  <Button size="xs" variant="destructive" onClick={() => void cancelOnboardJob().then((r) => { setJobActive(r.active); setJob(r.job) })}>
-                    <Square className="size-3" />
-                    Cancel
-                  </Button>
-                )}
-              </div>
-              <pre className="max-h-60 overflow-y-auto rounded-md bg-background/80 p-2.5 font-mono text-[11px] leading-4 text-muted-foreground">
-                {job.lines.length > 0 ? job.lines.join("\n") : "Starting…"}
-                <div ref={logEndRef} />
-              </pre>
-            </div>
-          )}
-        </div>
-      </Panel>
-
-      {/* Installed Fleet */}
-      <Panel
-        title="Installed Fleet"
-        description="Dynamic unpinned swapping. Click Measure & Tune to run rad-tune + interleaved A/B hill-climbing + ceiling smell test."
-        flush
-      >
-        <Table>
-          <TableHeader>
-            <TableRow className="hover:bg-transparent">
-              <TableHead className="pl-4">Model</TableHead>
-              <TableHead>State</TableHead>
-              <TableHead>Storage</TableHead>
-              <TableHead className="text-right">VRAM</TableHead>
-              <TableHead className="text-right">Host</TableHead>
-              <TableHead className="pr-4">Actions</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {models.map((m) => {
-              const tier = storageTierOf(m)
-              const ti = storageLabel(tier)
-              const vramHeld = m.vram_bytes_by_card
-                ? Object.values(m.vram_bytes_by_card).reduce((a, b) => a + b, 0)
-                : m.vram_bytes_per_card ?? 0
-              const hostHeld = (m.host_bytes ?? 0) + (m.host_pinned_bytes ?? 0)
-              return (
-                <TableRow key={m.id}>
-                  <TableCell className="pl-4">
-                    <a href={hrefOf(m.id)} className="font-medium hover:underline">
-                      {displayNameOf(m)}
-                    </a>
-                    {hasOwnName(m) && (
-                      <div className="num text-xs text-muted-foreground">{m.id}</div>
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    <StateBadge state={m.state} doing={m.doing} progress={m.load_progress} />
-                  </TableCell>
-                  <TableCell>
-                    <span
-                      title={ti.hint}
-                      className={cn(
-                        "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium",
-                        tier === "nvme" ? "border-ok/40 bg-ok/10 text-ok" : "border-warn/40 bg-warn/10 text-warn",
-                      )}
-                    >
-                      {tier === "nvme" ? <Zap className="size-3" /> : <HardDrive className="size-3" />}
-                      {ti.label}
-                    </span>
-                  </TableCell>
-                  <TableCell className="num text-right">{vramHeld > 0 ? fBytes(vramHeld) : "–"}</TableCell>
-                  <TableCell className="num text-right">{hostHeld > 0 ? fBytes(hostHeld) : "–"}</TableCell>
-                  <TableCell className="pr-4">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <ModelActions model={m} compact />
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={jobActive}
-                        title="Run rad-tune + interleaved A/B hill-climb + ceiling smell test"
-                        onClick={() => void launchJob({ mode: "tune", target: m.id, fast: false })}
-                      >
-                        <Gauge className="size-3" />
-                        Tune
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        disabled={jobActive}
-                        title="Run agent-safety security audit (uses NVIDIA/garak if installed, else quick pack)"
-                        onClick={() => void launchJob({ mode: "audit", target: m.id, pack: "auto" })}
-                      >
-                        <Shield className="size-3" />
-                        Audit
-                      </Button>
-                      <Button size="xs" variant="ghost" render={<a href={chatHref(m.id)} />}>
-                        <MessageSquare className="size-3" />
-                        Chat
-                      </Button>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              )
-            })}
-          </TableBody>
-        </Table>
-      </Panel>
-
-      {/* Local Library — what the fleet does not know about yet */}
-      <Panel
-        title="Local Library"
-        description="Unregistered .rad containers and convertible checkpoints found on your drives. Registering reuses the exact rad-prep pipeline — validate, write, engine-check."
-        action={
-          <Button size="xs" variant="outline" disabled={scanState === "loading"} onClick={runLocalScan}>
-            {scanState === "loading" ? <Loader2 className="size-3 animate-spin" /> : <RefreshCw className="size-3" />}
-            Rescan
-          </Button>
-        }
-      >
-        {scanState === "error" ? (
-          <div className="rounded-lg border border-warn/40 bg-warn/10 p-3 text-xs text-muted-foreground">
-            Local scan failed — the fleet API may be restarting. Installed fleet controls above still work.
-          </div>
-        ) : !localScan ? (
-          <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
-            <Loader2 className="size-4 animate-spin text-primary" />
-            Scanning model drives…
-          </div>
-        ) : (
-          <div className="flex flex-col gap-2.5 text-xs">
-            {localScan.rad.filter((r) => !r.registered).length === 0 && localScan.checkpoints.length === 0 ? (
-              <div className="text-muted-foreground">
-                Nothing unregistered — every .rad on the scanned roots is already in the fleet.
-                <span className="num ml-1 text-[11px]">({localScan.registered_count} registered · scanned in {localScan.scanned_ms} ms)</span>
-              </div>
-            ) : (
-              <>
-                {localScan.rad.filter((r) => !r.registered).length > 0 && (
-                  <div className="flex flex-col gap-1.5">
-                    <div className="font-medium text-foreground">
-                      Unregistered .rad containers ({localScan.rad.filter((r) => !r.registered).length})
-                    </div>
-                    {localScan.rad.filter((r) => !r.registered).slice(0, 8).map((r) => (
-                      <div key={r.realpath} className="flex flex-wrap items-center gap-2 rounded-md border bg-background/50 px-2.5 py-1.5">
-                        <HardDrive className="size-3.5 shrink-0 text-primary" />
-                        <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={r.path}>{r.path}</span>
-                        <span className="num shrink-0 text-muted-foreground">{fBytes(r.size_bytes)}</span>
-                        <Button
-                          size="xs"
-                          variant="default"
-                          disabled={jobActive}
-                          title="Validate with the pre-flight advisor, then register into fleet.yaml through the proven rad-prep path"
-                          onClick={() => void analyzeTarget(r.realpath)}
-                        >
-                          <Sparkles className="size-3" />
-                          Analyze &amp; Register
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {localScan.checkpoints.length > 0 && (
-                  <div className="flex flex-col gap-1.5">
-                    <div className="font-medium text-foreground">
-                      Convertible checkpoints ({localScan.checkpoints.length})
-                    </div>
-                    {localScan.checkpoints.slice(0, 8).map((c) => (
-                      <div key={c.path} className="flex flex-wrap items-center gap-2 rounded-md border bg-background/50 px-2.5 py-1.5">
-                        <FolderSearch className="size-3.5 shrink-0 text-muted-foreground" />
-                        <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={c.path}>{c.path}</span>
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">{c.kind}</span>
-                        <span className="num shrink-0 text-muted-foreground">{fBytes(c.size_bytes)}</span>
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          disabled={jobActive}
-                          title="Run the pre-flight advisor on this checkpoint — fit verdict, recipe match, then convert & register"
-                          onClick={() => void analyzeTarget(c.path)}
-                        >
-                          <Sparkles className="size-3" />
-                          Analyze &amp; Convert
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {localScan.truncated && (
-                  <div className="text-[11px] text-warn">scan hit its time budget — results are partial.</div>
-                )}
-              </>
+      <Tabs value={tab} onValueChange={setTab}>
+        <TabsList>
+          <TabsTrigger value="explore" className="px-3">Explore</TabsTrigger>
+          <TabsTrigger value="installs" className="px-3">
+            Installs &amp; Fleet
+            {jobActive && <Loader2 className="ml-1.5 size-3 animate-spin text-primary" />}
+          </TabsTrigger>
+          <TabsTrigger value="library" className="px-3">
+            Local Library
+            {(unregisteredRads.length > 0 || checkpointCount > 0) && (
+              <span className="ml-1.5 rounded-full bg-primary/15 px-1.5 text-[10px] font-medium text-primary">
+                {unregisteredRads.length + checkpointCount}
+              </span>
             )}
-          </div>
-        )}
-      </Panel>
+          </TabsTrigger>
+        </TabsList>
 
-      {/* Hugging Face Explorer — exploration-first discovery */}
-      <Panel
-        title="Explore Hugging Face"
-        description="Every model out there is servable here — conversion is the bridge. Browse lanes or search freely; expand any result for real sizes, fit math, and the conversion path."
-      >
-        <div className="flex flex-col gap-3">
-          {/* lanes */}
+        {/* ============================== EXPLORE ============================== */}
+        <TabsContent value="explore" className="flex flex-col gap-3 pt-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {HUB_LANES.map((lane) => (
               <Button
@@ -758,7 +599,6 @@ export function HubPage() {
             ))}
           </div>
 
-          {/* free search + sort */}
           <form
             className="flex flex-wrap items-center gap-2"
             onSubmit={(e) => {
@@ -790,7 +630,6 @@ export function HubPage() {
             </Button>
           </form>
 
-          {/* advanced filters */}
           {showAdvanced && (
             <div className="flex flex-wrap items-center gap-2 rounded-md border bg-background/50 p-2.5">
               <Input
@@ -834,10 +673,9 @@ export function HubPage() {
             </div>
           )}
 
-          {/* results */}
           {hfError ? (
             <div className="rounded-lg border border-warn/40 bg-warn/10 p-3 text-xs text-muted-foreground">
-              Could not reach Hugging Face via Empyrean server ({hfError}). Installed fleet controls above still work offline.
+              Could not reach Hugging Face via Empyrean server ({hfError}). The other tabs still work offline.
             </div>
           ) : loading && results.length === 0 ? (
             <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">
@@ -848,14 +686,14 @@ export function HubPage() {
             <div className="py-6 text-xs text-muted-foreground">No matching models found — loosen the filters or try a broader query.</div>
           ) : (
             <>
-              <div className="grid gap-2 md:grid-cols-2">
+              <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
                 {results.map((r) => {
                   const fit = estimateFit(r.id, vramTotal, hostBudget)
                   const installed = installedMatchFor(r.id, models.map((m) => m.file ?? ""))
                   const isOpen = expanded === r.id
                   const detail = details[r.id]
                   return (
-                    <div key={r.id} className="flex flex-col gap-2 rounded-lg border bg-background/50 p-3">
+                    <div key={r.id} className={cn("flex flex-col gap-2 rounded-lg border bg-background/50 p-3", isOpen && "md:col-span-2 xl:col-span-3")}>
                       <div className="flex items-start justify-between gap-2">
                         <button
                           type="button"
@@ -867,14 +705,7 @@ export function HubPage() {
                           <span className="truncate">{r.id}</span>
                         </button>
                         <span
-                          className={cn(
-                            "shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium",
-                            fit.verdict === "gpu"
-                              ? "border-ok/40 bg-ok/10 text-ok"
-                              : fit.verdict === "three_tier"
-                                ? "border-sky-500/40 bg-sky-500/10 text-sky-400"
-                                : "border-warn/40 bg-warn/10 text-warn",
-                          )}
+                          className={cn("shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium", fitTone(fit.verdict))}
                           title="Name-based estimate — expand for measured truth"
                         >
                           {fit.label}
@@ -942,8 +773,251 @@ export function HubPage() {
               </div>
             </>
           )}
-        </div>
-      </Panel>
+        </TabsContent>
+
+        {/* ============================== INSTALLS & FLEET ============================== */}
+        <TabsContent value="installs" className="flex flex-col gap-4 pt-2">
+          {jobError && (
+            <div className="rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">{jobError}</div>
+          )}
+
+          {job ? (
+            <JobConsole job={job} jobActive={jobActive} onCancel={cancelJob} />
+          ) : (
+            <div className="rounded-lg border border-dashed p-4 text-xs text-muted-foreground">
+              No install or tune jobs yet. Analyze any model — from Explore, the Local Library, or the input above —
+              and the install runs here with a live console.
+            </div>
+          )}
+
+          <Panel
+            title="Installed Fleet"
+            description="Dynamic unpinned swapping. Tune runs rad-tune + interleaved A/B hill-climbing + ceiling smell test."
+            flush
+          >
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="pl-4">Model</TableHead>
+                  <TableHead>State</TableHead>
+                  <TableHead>Storage</TableHead>
+                  <TableHead className="text-right">VRAM</TableHead>
+                  <TableHead className="text-right">Host</TableHead>
+                  <TableHead className="pr-4">Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {models.map((m) => {
+                  const tier = storageTierOf(m)
+                  const ti = storageLabel(tier)
+                  const vramHeld = m.vram_bytes_by_card
+                    ? Object.values(m.vram_bytes_by_card).reduce((a, b) => a + b, 0)
+                    : m.vram_bytes_per_card ?? 0
+                  const hostHeld = (m.host_bytes ?? 0) + (m.host_pinned_bytes ?? 0)
+                  return (
+                    <TableRow key={m.id}>
+                      <TableCell className="pl-4">
+                        <a href={hrefOf(m.id)} className="font-medium hover:underline">
+                          {displayNameOf(m)}
+                        </a>
+                        {hasOwnName(m) && (
+                          <div className="num text-xs text-muted-foreground">{m.id}</div>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        <StateBadge state={m.state} doing={m.doing} progress={m.load_progress} />
+                      </TableCell>
+                      <TableCell>
+                        <span
+                          title={ti.hint}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium",
+                            tier === "nvme" ? "border-ok/40 bg-ok/10 text-ok" : "border-warn/40 bg-warn/10 text-warn",
+                          )}
+                        >
+                          {tier === "nvme" ? <Zap className="size-3" /> : <HardDrive className="size-3" />}
+                          {ti.label}
+                        </span>
+                      </TableCell>
+                      <TableCell className="num text-right">{vramHeld > 0 ? fBytes(vramHeld) : "–"}</TableCell>
+                      <TableCell className="num text-right">{hostHeld > 0 ? fBytes(hostHeld) : "–"}</TableCell>
+                      <TableCell className="pr-4">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <ModelActions model={m} compact />
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={jobActive}
+                            title="Run rad-tune + interleaved A/B hill-climb + ceiling smell test"
+                            onClick={() => void launchJob({ mode: "tune", target: m.id, fast: false })}
+                          >
+                            <Gauge className="size-3" />
+                            Tune
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={jobActive}
+                            title="Run agent-safety security audit (uses NVIDIA/garak if installed, else quick pack)"
+                            onClick={() => void launchJob({ mode: "audit", target: m.id, pack: "auto" })}
+                          >
+                            <Shield className="size-3" />
+                            Audit
+                          </Button>
+                          <Button size="xs" variant="ghost" render={<a href={chatHref(m.id)} />}>
+                            <MessageSquare className="size-3" />
+                            Chat
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
+              </TableBody>
+            </Table>
+          </Panel>
+        </TabsContent>
+
+        {/* ============================== LOCAL LIBRARY ============================== */}
+        <TabsContent value="library" className="flex flex-col gap-3 pt-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs text-muted-foreground">
+              Unregistered .rad containers and convertible checkpoints on your drives — registration reuses the exact rad-prep pipeline.
+            </p>
+            <Button size="xs" variant="outline" disabled={scanState === "loading"} onClick={runLocalScan}>
+              {scanState === "loading" ? <Loader2 className="size-3 animate-spin" /> : <RefreshCw className="size-3" />}
+              Rescan
+            </Button>
+          </div>
+
+          {scanState === "error" ? (
+            <div className="rounded-lg border border-warn/40 bg-warn/10 p-3 text-xs text-muted-foreground">
+              Local scan failed — the fleet API may be restarting.
+            </div>
+          ) : !localScan ? (
+            <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+              <Loader2 className="size-4 animate-spin text-primary" />
+              Scanning model drives…
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3 text-xs">
+              {unregisteredRads.length === 0 && checkpointCount === 0 ? (
+                <div className="rounded-lg border border-dashed p-4 text-muted-foreground">
+                  Nothing unregistered — every .rad on the scanned roots is already in the fleet.
+                  <span className="num ml-1 text-[11px]">({localScan.registered_count} registered · scanned in {localScan.scanned_ms} ms)</span>
+                </div>
+              ) : (
+                <>
+                  {unregisteredRads.length > 0 && (
+                    <div className="flex flex-col gap-1.5">
+                      <div className="font-medium text-foreground">
+                        Unregistered .rad containers ({unregisteredRads.length})
+                      </div>
+                      {unregisteredRads.slice(0, 10).map((r) => (
+                        <div key={r.realpath} className="flex flex-wrap items-center gap-2 rounded-md border bg-background/50 px-2.5 py-1.5">
+                          <HardDrive className="size-3.5 shrink-0 text-primary" />
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={r.path}>{r.path}</span>
+                          <span className="num shrink-0 text-muted-foreground">{fBytes(r.size_bytes)}</span>
+                          <Button
+                            size="xs"
+                            variant="default"
+                            disabled={jobActive}
+                            title="Validate with the pre-flight advisor, then register into fleet.yaml through the proven rad-prep path"
+                            onClick={() => void analyzeTarget(r.realpath)}
+                          >
+                            <Sparkles className="size-3" />
+                            Analyze &amp; Register
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {localScan.checkpoints.length > 0 && (
+                    <div className="flex flex-col gap-1.5">
+                      <div className="font-medium text-foreground">
+                        Convertible checkpoints ({localScan.checkpoints.length})
+                      </div>
+                      {localScan.checkpoints.slice(0, 10).map((c) => (
+                        <div key={c.path} className="flex flex-wrap items-center gap-2 rounded-md border bg-background/50 px-2.5 py-1.5">
+                          <FolderSearch className="size-3.5 shrink-0 text-muted-foreground" />
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={c.path}>{c.path}</span>
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">{c.kind}</span>
+                          <span className="num shrink-0 text-muted-foreground">{fBytes(c.size_bytes)}</span>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={jobActive}
+                            title="Run the pre-flight advisor on this checkpoint — fit verdict, recipe match, then convert & register"
+                            onClick={() => void analyzeTarget(c.path)}
+                          >
+                            <Sparkles className="size-3" />
+                            Analyze &amp; Convert
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {localScan.truncated && (
+                    <div className="text-[11px] text-warn">scan hit its time budget — results are partial.</div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </TabsContent>
+      </Tabs>
+
+      {/* ============================== THE ANALYZE DIALOG ==============================
+          every Analyze click — explorer rows, drill-downs, library rows, the manual
+          input — lands here instantly. no more feedback vacuum at the wrong end of
+          a long page. */}
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              {planning ? <Loader2 className="size-4 animate-spin text-primary" /> : <Sparkles className="size-4 text-primary" />}
+              Pre-Flight Analysis
+            </DialogTitle>
+            <DialogDescription className="break-all font-mono text-xs">{dialogTarget}</DialogDescription>
+          </DialogHeader>
+
+          {planning ? (
+            <div className="flex flex-col items-center gap-3 py-8">
+              <Loader2 className="size-6 animate-spin text-primary" />
+              <div className="text-center text-xs text-muted-foreground">
+                Running the pre-flight physics check — fit verdict, security shield, recipe match.
+                <br />
+                First-time repos can take half a minute: the advisor inspects every file before answering.
+              </div>
+            </div>
+          ) : planError ? (
+            <div className="rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">
+              Pre-flight check failed: {planError}
+            </div>
+          ) : plan ? (
+            <>
+              <PlanResult
+                plan={plan}
+                jobActive={jobActive}
+                onInstall={(tune) => void launchJob({ mode: "add", target: plan.target, tune })}
+              />
+              {jobError && (
+                <div className="mt-2 rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">{jobError}</div>
+              )}
+              {job && job.target === plan.target && (
+                <div className="mt-3 flex flex-col gap-2 border-t pt-3">
+                  <div className="text-xs font-medium text-muted-foreground">Install progress</div>
+                  <JobConsole job={job} jobActive={jobActive} onCancel={cancelJob} />
+                </div>
+              )}
+            </>
+          ) : null}
+
+          {job && !planning && !plan && !planError && (
+            <JobConsole job={job} jobActive={jobActive} onCancel={cancelJob} />
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
