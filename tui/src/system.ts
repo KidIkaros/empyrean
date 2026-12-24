@@ -3943,7 +3943,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     } catch { /* ignore */ }
     const fleetCtxById = new Map<string, number>()
     for (const e of parseFleetYamlModels(PATHS.fleetYaml)) {
-      if (e.maxModelLen > 0) fleetCtxById.set(e.id, e.maxModelLen)
+      if (e.ctx > 0) fleetCtxById.set(e.id, e.ctx)
     }
     const cachePath = join(homedir(), ".hermes", "context_length_cache.yaml")
     try {
