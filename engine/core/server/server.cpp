@@ -791,6 +791,14 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         err->message = why;
         err->code = "context_length_exceeded";
         err->n_prompt_tokens = (int64_t)r.prompts[(size_t)g.prompt_index].tokens.size();
+        /* What the client compacts under: the cache's own per-sequence bound when it sizes below
+         * the configured context, else that context — never a target the next try cannot keep. */
+        if (deps_.sched) {
+            const int64_t cap = deps_.sched->sequence_capacity();
+            err->n_ctx = cap > 0 ? cap : opt_.max_ctx;
+        } else {
+            err->n_ctx = opt_.max_ctx;
+        }
         return RAD_E_FULL;
     }
     return RAD_OK;

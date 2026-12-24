@@ -181,6 +181,7 @@ public:
     }
 
     int64_t reset_prefix_cache() override { return s_->reset_prefix_cache(); }
+    int64_t sequence_capacity() const override { return s_->sequence_capacity(); }
     int64_t max_in_flight() const override { return s_->max_in_flight(); }
     int     set_max_in_flight(int64_t n) override { return s_->set_max_in_flight(n); }
 

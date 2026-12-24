@@ -190,6 +190,11 @@ public:
      * allocated), but it takes the scheduler's lock because a step may be inserting into the map. */
     virtual int64_t reset_prefix_cache() { return RAD_E_UNSUPPORTED; }
 
+    /* The longest prompt one sequence can ever hold here: the KV pool's own bound when the
+     * cache sizes below the configured context, else that context. 0 when unknown (test fakes);
+     * the context-overflow refusal then falls back to the configured ceiling. */
+    virtual int64_t sequence_capacity() const { return 0; }
+
     /* Live concurrency cap (`POST /admin/max-in-flight`, #667): 0 when not supported. */
     virtual int64_t max_in_flight() const { return 0; }
     virtual int     set_max_in_flight(int64_t) { return RAD_E_UNSUPPORTED; }

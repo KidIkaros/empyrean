@@ -260,6 +260,10 @@ public:
     uint64_t wake_seq();
     void     wait_idle(uint64_t seen, std::chrono::microseconds max);
     void     wake();
+    /* The longest prompt one sequence can ever hold here: the pool's own bound when the cache
+     * sizes below the context (pool_tokens_ at init), else the configured context's. Read-only
+     * after init, for the context-overflow refusal's n_ctx. */
+    int64_t  sequence_capacity() const { return pool_tokens_ >= 0 ? pool_tokens_ : ctx_limit_; }
     /* Frees blocks immediately rather than at completion (spec §14); otherwise the pool shrinks
      * under exactly the load that cancels. */
     int      cancel(uint64_t id);
