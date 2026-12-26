@@ -1515,6 +1515,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!m.b_gu_w || !m.b_ffn_w) return RAD_E_INVAL;
     }
     m.b_hout = decl_b(b, nm.f("h_out"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
+    if (g.act_dtype == RAD_BF16) RAD_ARCH_TRY(rad_declare_scores(b, m.b_hout, RAD_NULL_HANDLE));
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32,     {g.max_logit_rows, g.n_vocab});
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
