@@ -1504,6 +1504,7 @@ TEST(a_slot_is_never_reloaded_under_a_live_hold) {
         if (live[slot].load() != 0) ++bad;
         t.publish(slot, "a", "/a");
         ++loads;
+        std::this_thread::yield();
     }
     stop.store(true);
     for (std::thread& u : users) u.join();

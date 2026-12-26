@@ -204,6 +204,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.gu = decl_b(b, nm.f("gate_up"), RAD_BF16, {T, 2 * F});
     m.ff = decl_b(b, nm.f("ff"), RAD_BF16, {T, F});
     m.hout = decl_b(b, nm.f("h_out"), RAD_BF16, {g.max_logit_rows, E});
+    RAD_ARCH_TRY(rad_declare_scores(b, m.hout, RAD_NULL_HANDLE));
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, g.n_vocab});
     if (!m.x || !m.delta || !m.h || !m.q || !m.k || !m.v || !m.gate || !m.attn || !m.gu || !m.ff ||
         !m.hout || !m.logits) return RAD_E_INVAL;

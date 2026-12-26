@@ -858,6 +858,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.op_final_norm = rmsnorm(g.max_logit_rows, g.n_embd, m.w_out_norm, m.b_hout, m.b_hout);
     if (lfm_bool(meta, "tie_word_embeddings", false))
         RAD_ARCH_TRY(rad_declare_scores(b, m.b_hout, m.w_tok));
+    else
+        RAD_ARCH_TRY(rad_declare_scores(b, m.b_hout, RAD_NULL_HANDLE));
     m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                     RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),

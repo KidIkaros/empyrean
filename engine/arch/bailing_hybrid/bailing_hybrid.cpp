@@ -775,6 +775,7 @@ static int buffers(RadBuilder* b, Model& m) {
     }
     m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
     m.logit_input = bf("logit_input", { g.max_logit_rows, E });
+    RAD_ARCH_TRY(rad_declare_scores(b, m.logit_input, RAD_NULL_HANDLE));
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
     RAD_ARCH_TRY(rad_declare_logits(b, m.logits));
 
