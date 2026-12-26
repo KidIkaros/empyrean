@@ -95,6 +95,17 @@ export interface Stats {
   // hit) and why, as radiance:kv_dropped_tokens_total; and snapshots given up, by why.
   kv_dropped?: Record<string, Record<string, number>>
   snapshots_dropped?: Record<string, number>
+  // Intrinsic residual/neuron-lens statistics accumulated across /v1/hidden_state readouts.
+  neuron_lens?: NeuronLensStats
+}
+export interface NeuronLensChannel { channel: number; mean: number; std: number; abs_max: number; active_rate: number }
+export interface NeuronLensHit { channel: number; value: number; z_score: number }
+export interface NeuronLensStats {
+  available: boolean; dim: number; samples: number
+  l2_norm_mean: number; l2_norm_min: number; l2_norm_max: number
+  effective_rank_pr: number; anisotropy_mean_norm: number; outlier_ratio: number
+  top_variance_channels: NeuronLensChannel[]
+  last_active_channels: NeuronLensHit[]
 }
 export interface Session { id: number | string; label?: string; tokens: number; bytes: number; idle_s: number; on_device: number; on_host: number; moving: boolean; snapshots: number; resume_tokens: number; lora?: string }
 export interface Sessions {

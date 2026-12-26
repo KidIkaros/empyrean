@@ -476,6 +476,7 @@ private:
     HttpResponse handle_infill(const HttpRequest& req);
     HttpResponse handle_embeddings(const HttpRequest& req);
     HttpResponse handle_hidden_state(const HttpRequest& req);
+    HttpResponse handle_neuron_lens(const HttpRequest& req);
     HttpResponse handle_rerank(const HttpRequest& req);
     HttpResponse handle_classify(const HttpRequest& req);
     /* What a pooled row answers: an embedding, a rerank score, or a classifier's label logits. */
@@ -761,6 +762,30 @@ private:
     std::string                             trace_tap_path_;
     size_t                                  trace_tap_max_bytes_ = 32ull << 20;
     mutable std::mutex                      trace_tap_mu_;
+
+    /* Lightweight online Welford residual/neuron-lens telemetry (zero alloc until first
+     * /v1/hidden_state readout; zero overhead on normal /v1/chat/completions traffic). */
+    struct ResidualLensStats {
+        struct ChannelHit {
+            int64_t channel = 0;
+            float   value   = 0.0f;
+            float   z_score = 0.0f;
+        };
+        mutable std::mutex    mu;
+        int64_t               dim = 0;
+        int64_t               samples = 0;
+        double                l2_sum = 0.0;
+        double                l2_min = 0.0;
+        double                l2_max = 0.0;
+        std::vector<double>   mean;
+        std::vector<double>   m2;
+        std::vector<double>   abs_max;
+        std::vector<uint64_t> active_count;
+        std::vector<ChannelHit> last_top;
+    };
+    ResidualLensStats neuron_lens_;
+    std::vector<ResidualLensStats::ChannelHit> observe_hidden_vector(const std::vector<float>& raw_vec);
+    json build_neuron_lens_json(bool include_vectors) const;
 };
 
 /* Deterministic secret scrubber for the opt-in passive trace tap (SYMBION Milestone C). */

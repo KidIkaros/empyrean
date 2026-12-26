@@ -8507,7 +8507,7 @@ TEST(assistant_message_accepts_null_or_omitted_content) {
 }
 
 
-RAD_TEST(trace_tap_disabled_by_default_and_scrubs_secrets) {
+TEST(trace_tap_disabled_by_default_and_scrubs_secrets) {
     /* Verify direct scrubber catches all secret families. */
     const std::string dirty =
         "k=sk-1234567890abcdefghijklmnop "
@@ -8533,10 +8533,10 @@ RAD_TEST(trace_tap_disabled_by_default_and_scrubs_secrets) {
     /* End-to-end tap writes 0600 scrubbed JSONL on completed chat. */
     const std::string tap_path = "/tmp/rad_trace_tap_test_" + std::to_string((long long)::getpid()) + ".jsonl";
     ::unlink(tap_path.c_str());
-    Fixture f;
-    f.opt.trace_tap_path = tap_path;
+    Fixture f(Fixture::Tweak{ [tap_path](ServerOptions& o, Deps&) {
+        o.trace_tap_path = tap_path;
+    } });
     f.sched.reply = "ok with sk-9876543210abcdefghijklmnop done";
-    f.start();
     json body = {
         { "messages", json::array({ { { "role", "user" }, { "content", "hello AKIAIOSFODNN7EXAMPLE" } } }) },
     };
@@ -8557,22 +8557,22 @@ RAD_TEST(trace_tap_disabled_by_default_and_scrubs_secrets) {
     CHECK(sinfo["capabilities"]["trace_tap"].get<bool>());
 }
 
-RAD_TEST(hidden_state_endpoint_readout_and_operator_guard) {
+TEST(hidden_state_endpoint_readout_and_operator_guard) {
     /* Unsupported model answers 501. */
     {
-        Fixture f;
-        f.opt.supports_hidden_state = false;
-        f.start();
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.supports_hidden_state = false;
+        } });
         HttpResponse r = f.post("/v1/hidden_state", R"({"input":"alpha"})");
         CHECK_EQ(r.status, 501);
     }
     /* Supported model returns normalized hidden state, l2_norm, and dim. */
     {
-        Fixture f;
-        f.opt.supports_hidden_state = true;
-        f.opt.hidden_dim = 4;
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.supports_hidden_state = true;
+            o.hidden_dim = 4;
+        } });
         f.sched.hidden_vec = { 3.0f, 4.0f, 0.0f, 0.0f };
-        f.start();
         HttpResponse r = f.post("/v1/hidden_state", R"({"input":["alpha","beta"],"normalize":true})");
         CHECK_EQ(r.status, 200);
         json j = json::parse(r.body);
@@ -8590,21 +8590,85 @@ RAD_TEST(hidden_state_endpoint_readout_and_operator_guard) {
     }
     /* Non-operator (service) scope is rejected with 403. */
     {
-        Fixture f;
-        f.opt.supports_hidden_state = true;
-        f.opt.hidden_dim = 4;
-        f.opt.api_key = "rad-test-op-key";
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.supports_hidden_state = true;
+            o.hidden_dim = 4;
+            o.api_key = "rad-test-op-key";
+        } });
         f.sched.hidden_vec = { 1.0f, 0.0f, 0.0f, 0.0f };
-        f.start();
         HttpRequest req;
         req.method = "POST";
         req.path = "/v1/hidden_state";
         req.body = R"({"input":"alpha"})";
         req.peer = "10.0.0.2";
+        req.raw_peer = req.peer;
+        req.authenticated = true;
         req.auth_scope = server::KeyScope::service;
         HttpResponse r = f.srv->router().dispatch(req);
         CHECK_EQ(r.status, 403);
     }
 }
 
-RAD_TEST_MAIN()
+TEST(neuron_lens_tracks_hidden_state_telemetry_and_operator_guard) {
+    Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+        o.supports_hidden_state = true;
+        o.hidden_dim = 4;
+        o.api_key = "rad-test-op-key";
+    } });
+    f.sched.hidden_vec = { 6.0f, 0.5f, 0.2f, 0.1f };
+
+    HttpRequest post_req;
+    post_req.method = "POST";
+    post_req.path = "/v1/hidden_state";
+    post_req.body = R"({"input":"alpha","normalize":true})";
+    post_req.peer = "127.0.0.1:50100";
+    post_req.raw_peer = post_req.peer;
+    post_req.headers["Host"] = "localhost:8000";
+    post_req.authenticated = true;
+    post_req.auth_scope = server::KeyScope::operator_;
+    HttpResponse r1 = f.srv->router().dispatch(post_req);
+    CHECK_EQ(r1.status, 200);
+    json j1 = json::parse(r1.body);
+    CHECK(j1["data"][0].contains("top_channels"));
+    CHECK_EQ((int)j1["data"][0]["top_channels"].size(), 4);
+    CHECK_EQ(j1["data"][0]["top_channels"][0]["channel"].get<int>(), 0);
+
+    /* Second readout with shifted variance so Welford std, PR, and outlier_ratio populate. */
+    f.sched.hidden_vec = { 1.0f, 0.6f, 0.2f, 0.1f };
+    HttpResponse r2 = f.srv->router().dispatch(post_req);
+    CHECK_EQ(r2.status, 200);
+
+    json stats = get_json(f, "/stats");
+    CHECK(stats.contains("neuron_lens"));
+    CHECK(stats["neuron_lens"]["available"].get<bool>());
+    CHECK_EQ(stats["neuron_lens"]["samples"].get<int>(), 2);
+    CHECK_EQ(stats["neuron_lens"]["dim"].get<int>(), 4);
+    CHECK(stats["neuron_lens"]["effective_rank_pr"].get<double>() > 0.0);
+    CHECK(stats["neuron_lens"]["anisotropy_mean_norm"].get<double>() > 0.0);
+    CHECK(stats["neuron_lens"]["outlier_ratio"].get<double>() > 1.0);
+    CHECK_EQ((int)stats["neuron_lens"]["top_variance_channels"].size(), 4);
+    CHECK_EQ((int)stats["neuron_lens"]["last_active_channels"].size(), 4);
+
+    /* Operator GET /v1/neuron_lens returns full mean/scale/abs_max vectors. */
+    HttpRequest get_op;
+    get_op.method = "GET";
+    get_op.path = "/v1/neuron_lens";
+    get_op.peer = "127.0.0.1:50101";
+    get_op.raw_peer = get_op.peer;
+    get_op.headers["Host"] = "localhost:8000";
+    get_op.authenticated = true;
+    get_op.auth_scope = server::KeyScope::operator_;
+    HttpResponse r_op = f.srv->router().dispatch(get_op);
+    CHECK_EQ(r_op.status, 200);
+    json jnl = json::parse(r_op.body);
+    CHECK_EQ((int)jnl["mean"].size(), 4);
+    CHECK_EQ((int)jnl["scale"].size(), 4);
+    CHECK_EQ((int)jnl["abs_max"].size(), 4);
+
+    /* Service scope is rejected with 403. */
+    HttpRequest get_svc = get_op;
+    get_svc.peer = "10.0.0.2";
+    get_svc.raw_peer = get_svc.peer;
+    get_svc.auth_scope = server::KeyScope::service;
+    CHECK_EQ(f.srv->router().dispatch(get_svc).status, 403);
+}

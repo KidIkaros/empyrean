@@ -304,6 +304,7 @@ void Server::register_routes() {
     router_.get ("/server_info",         [this](const HttpRequest& q) { return handle_server_info(q); });
     router_.get ("/props",               [this](const HttpRequest& q) { return handle_props(q); });
     router_.get_guarded ("/diagnostics",         [this](const HttpRequest& q) { return handle_diagnostics(q); });
+    router_.get_guarded ("/v1/neuron_lens",      [this](const HttpRequest& q) { return handle_neuron_lens(q); });
 
     router_.post("/tokenize",            [this](const HttpRequest& q) { return handle_tokenize(q); });
     router_.post("/detokenize",          [this](const HttpRequest& q) { return handle_detokenize(q); });
@@ -2441,6 +2442,196 @@ HttpResponse Server::handle_embeddings(const HttpRequest& req) {
     return serve_pooled(req, Pooled::Embed);
 }
 
+std::vector<Server::ResidualLensStats::ChannelHit>
+Server::observe_hidden_vector(const std::vector<float>& raw_vec) {
+    if (raw_vec.empty()) return {};
+    const int64_t d = (int64_t)raw_vec.size();
+    double sq = 0.0;
+    for (float v : raw_vec) sq += (double)v * (double)v;
+    const double l2 = std::sqrt(sq);
+    const double rms = std::max(l2 / std::sqrt((double)d), 1e-8);
+
+    std::lock_guard<std::mutex> lk(neuron_lens_.mu);
+    if (neuron_lens_.dim != d) {
+        neuron_lens_.dim = d;
+        neuron_lens_.samples = 0;
+        neuron_lens_.l2_sum = 0.0;
+        neuron_lens_.l2_min = 0.0;
+        neuron_lens_.l2_max = 0.0;
+        neuron_lens_.mean.assign((size_t)d, 0.0);
+        neuron_lens_.m2.assign((size_t)d, 0.0);
+        neuron_lens_.abs_max.assign((size_t)d, 0.0);
+        neuron_lens_.active_count.assign((size_t)d, 0);
+        neuron_lens_.last_top.clear();
+    }
+    neuron_lens_.samples += 1;
+    const double n = (double)neuron_lens_.samples;
+    neuron_lens_.l2_sum += l2;
+    if (neuron_lens_.samples == 1) {
+        neuron_lens_.l2_min = l2;
+        neuron_lens_.l2_max = l2;
+    } else {
+        neuron_lens_.l2_min = std::min(neuron_lens_.l2_min, l2);
+        neuron_lens_.l2_max = std::max(neuron_lens_.l2_max, l2);
+    }
+
+    const double act_thresh = 2.0 * rms;
+    std::vector<int64_t> order((size_t)d);
+    for (int64_t j = 0; j < d; ++j) {
+        const double x = (double)raw_vec[(size_t)j];
+        const double delta = x - neuron_lens_.mean[(size_t)j];
+        neuron_lens_.mean[(size_t)j] += delta / n;
+        const double delta2 = x - neuron_lens_.mean[(size_t)j];
+        neuron_lens_.m2[(size_t)j] += delta * delta2;
+        const double ax = std::abs(x);
+        if (ax > neuron_lens_.abs_max[(size_t)j]) neuron_lens_.abs_max[(size_t)j] = ax;
+        if (ax > act_thresh) neuron_lens_.active_count[(size_t)j] += 1;
+        order[(size_t)j] = j;
+    }
+    const size_t k = std::min<size_t>(12, (size_t)d);
+    std::partial_sort(order.begin(), order.begin() + (ptrdiff_t)k, order.end(),
+        [&](int64_t a, int64_t b) {
+            const float aa = std::abs(raw_vec[(size_t)a]);
+            const float ab = std::abs(raw_vec[(size_t)b]);
+            if (aa != ab) return aa > ab;
+            return a < b;
+        });
+
+    std::vector<ResidualLensStats::ChannelHit> top;
+    top.reserve(k);
+    for (size_t i = 0; i < k; ++i) {
+        const int64_t ch = order[i];
+        const double x = (double)raw_vec[(size_t)ch];
+        double z = x / rms;
+        if (neuron_lens_.samples >= 2) {
+            const double var = neuron_lens_.m2[(size_t)ch] / (n - 1.0);
+            const double sd = std::sqrt(std::max(var, 0.0));
+            if (sd > 1e-8) z = (x - neuron_lens_.mean[(size_t)ch]) / sd;
+        }
+        top.push_back({ ch, raw_vec[(size_t)ch], (float)z });
+    }
+    neuron_lens_.last_top = top;
+    return top;
+}
+
+json Server::build_neuron_lens_json(bool include_vectors) const {
+    std::lock_guard<std::mutex> lk(neuron_lens_.mu);
+    const int64_t d = neuron_lens_.dim > 0 ? neuron_lens_.dim : opt_.hidden_dim;
+    const int64_t n = neuron_lens_.samples;
+    json out;
+    out["available"] = opt_.supports_hidden_state;
+    out["dim"] = d;
+    out["samples"] = n;
+    if (n <= 0 || d <= 0) {
+        out["l2_norm_mean"] = 0.0;
+        out["l2_norm_min"] = 0.0;
+        out["l2_norm_max"] = 0.0;
+        out["effective_rank_pr"] = 0.0;
+        out["anisotropy_mean_norm"] = 0.0;
+        out["outlier_ratio"] = 0.0;
+        out["top_variance_channels"] = json::array();
+        out["last_active_channels"] = json::array();
+        if (include_vectors) {
+            out["mean"] = json::array();
+            out["scale"] = json::array();
+            out["abs_max"] = json::array();
+        }
+        return out;
+    }
+
+    const double l2_mean = neuron_lens_.l2_sum / (double)n;
+    double mean_sq = 0.0;
+    double sum_var = 0.0;
+    double sum_var2 = 0.0;
+    std::vector<double> stds((size_t)d, 0.0);
+    std::vector<int64_t> rank((size_t)d);
+    for (int64_t j = 0; j < d; ++j) {
+        const double mj = neuron_lens_.mean[(size_t)j];
+        mean_sq += mj * mj;
+        const double var = (n >= 2) ? std::max(0.0, neuron_lens_.m2[(size_t)j] / (double)(n - 1)) : 0.0;
+        stds[(size_t)j] = std::sqrt(var);
+        sum_var += var;
+        sum_var2 += var * var;
+        rank[(size_t)j] = j;
+    }
+    const double pr = (n >= 2 && sum_var2 > 1e-24) ? (sum_var * sum_var) / sum_var2 : 0.0;
+    const double aniso = (l2_mean > 1e-8) ? std::sqrt(mean_sq) / l2_mean : 0.0;
+    double outlier = 0.0;
+    if (n >= 2) {
+        std::vector<double> sorted_s = stds;
+        std::sort(sorted_s.begin(), sorted_s.end());
+        const double med = sorted_s[(size_t)d / 2];
+        const double mx = sorted_s[(size_t)d - 1];
+        outlier = (med > 1e-8) ? (mx / med) : 0.0;
+    }
+
+    const size_t k = std::min<size_t>(16, (size_t)d);
+    std::partial_sort(rank.begin(), rank.begin() + (ptrdiff_t)k, rank.end(),
+        [&](int64_t a, int64_t b) {
+            const double sa = (n >= 2) ? stds[(size_t)a] : neuron_lens_.abs_max[(size_t)a];
+            const double sb = (n >= 2) ? stds[(size_t)b] : neuron_lens_.abs_max[(size_t)b];
+            if (sa != sb) return sa > sb;
+            return a < b;
+        });
+
+    json top_var = json::array();
+    for (size_t i = 0; i < k; ++i) {
+        const int64_t j = rank[i];
+        top_var.push_back({
+            { "channel", j },
+            { "mean", neuron_lens_.mean[(size_t)j] },
+            { "std", stds[(size_t)j] },
+            { "abs_max", neuron_lens_.abs_max[(size_t)j] },
+            { "active_rate", (double)neuron_lens_.active_count[(size_t)j] / (double)n },
+        });
+    }
+    json last_arr = json::array();
+    for (const auto& h : neuron_lens_.last_top) {
+        last_arr.push_back({
+            { "channel", h.channel },
+            { "value", h.value },
+            { "z_score", h.z_score },
+        });
+    }
+
+    out["l2_norm_mean"] = l2_mean;
+    out["l2_norm_min"] = neuron_lens_.l2_min;
+    out["l2_norm_max"] = neuron_lens_.l2_max;
+    out["effective_rank_pr"] = pr;
+    out["anisotropy_mean_norm"] = aniso;
+    out["outlier_ratio"] = outlier;
+    out["top_variance_channels"] = std::move(top_var);
+    out["last_active_channels"] = std::move(last_arr);
+    if (include_vectors) {
+        json jmean = json::array();
+        json jscale = json::array();
+        json jamax = json::array();
+        for (int64_t j = 0; j < d; ++j) {
+            jmean.push_back((float)neuron_lens_.mean[(size_t)j]);
+            jscale.push_back((float)stds[(size_t)j]);
+            jamax.push_back((float)neuron_lens_.abs_max[(size_t)j]);
+        }
+        out["mean"] = std::move(jmean);
+        out["scale"] = std::move(jscale);
+        out["abs_max"] = std::move(jamax);
+    }
+    return out;
+}
+
+HttpResponse Server::handle_neuron_lens(const HttpRequest& req) {
+    if (!operator_admitted(req)) {
+        ApiError e;
+        e.status = 403;
+        e.type = "permission_error";
+        e.message = "/v1/neuron_lens requires operator scope";
+        return error_response(e, req.peer);
+    }
+    metrics_.observe_http(200);
+    json out = build_neuron_lens_json(/*include_vectors=*/true);
+    out["model"] = opt_.model_id;
+    return HttpResponse::json_body(200, json_dump(out));
+}
+
 HttpResponse Server::handle_hidden_state(const HttpRequest& req) {
     if (!operator_admitted(req)) {
         ApiError e;
@@ -2504,6 +2695,15 @@ HttpResponse Server::handle_hidden_state(const HttpRequest& req) {
     for (size_t i = 0; i < scores.size(); ++i) {
         std::vector<float> vec = scores[i]->hidden;
         if (!vec.empty()) dim = (int64_t)vec.size();
+        const auto top_hits = observe_hidden_vector(vec);
+        json top_arr = json::array();
+        for (const auto& h : top_hits) {
+            top_arr.push_back({
+                { "channel", h.channel },
+                { "value", h.value },
+                { "z_score", h.z_score },
+            });
+        }
         double sq = 0.0;
         for (float v : vec) sq += (double)v * (double)v;
         const double l2 = std::sqrt(sq);
@@ -2516,6 +2716,7 @@ HttpResponse Server::handle_hidden_state(const HttpRequest& req) {
             { "hidden_state", std::move(vec) },
             { "l2_norm", l2 },
             { "input_tokens", n_toks[i] },
+            { "top_channels", std::move(top_arr) },
         });
     }
     metrics_.observe_http(200);

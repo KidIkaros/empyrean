@@ -79,6 +79,8 @@ export function Details({ model, stats }: { model: string; stats: Stats | null }
 
       <ControlVector model={model} />
 
+      {stats?.neuron_lens?.available && <NeuronLensPanel lens={stats.neuron_lens} />}
+
       <div className="grid gap-4 lg:grid-cols-2">
         <Panel title="Memory" description="Per accelerator, by use">
           <div className="flex flex-col gap-4">
@@ -200,6 +202,86 @@ function ControlVector({ model }: { model: string }) {
       <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">{cv.name ?? ""}</span>
       <Switch checked={!!cv.default} onCheckedChange={set} />
     </label>
+  )
+}
+
+function NeuronLensPanel({ lens }: { lens: NonNullable<Stats["neuron_lens"]> }) {
+  const maxStd = Math.max(...lens.top_variance_channels.map((ch) => ch.std || ch.abs_max), 1e-6)
+  return (
+    <Panel
+      title="Neuron Lens"
+      description="Live residual-stream channel statistics from /v1/hidden_state (zero overhead on normal chat)"
+    >
+      {lens.samples === 0 ? (
+        <div className="text-xs text-muted-foreground">
+          No hidden-state readouts yet — run <span className="font-mono">POST /v1/hidden_state</span> or <span className="font-mono">symbion3 align-donor</span> to populate live channel telemetry.
+        </div>
+      ) : (
+        <div className="flex flex-col gap-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+            {[
+              ["Dim", fNum(lens.dim)],
+              ["Samples", fNum(lens.samples)],
+              ["Mean ‖h‖₂", lens.l2_norm_mean.toFixed(2)],
+              ["Eff. Rank (PR)", lens.effective_rank_pr.toFixed(1)],
+              ["Anisotropy", lens.anisotropy_mean_norm.toFixed(3)],
+              ["Outlier Ratio", `${lens.outlier_ratio.toFixed(1)}×`],
+            ].map(([k, v]) => (
+              <div key={k} className="rounded-lg border px-3 py-2">
+                <div className="truncate text-[11px] text-muted-foreground">{k}</div>
+                <div className="num text-sm font-medium">{v}</div>
+              </div>
+            ))}
+          </div>
+
+          {lens.last_active_channels.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <div className="text-xs font-medium text-muted-foreground">Last Readout Active Channels</div>
+              <div className="flex flex-wrap gap-1.5">
+                {lens.last_active_channels.slice(0, 12).map((h) => (
+                  <span key={h.channel} className="num rounded-md border bg-muted/40 px-2 py-0.5 font-mono text-[11px]">
+                    #{h.channel}: {h.value.toFixed(2)} ({h.z_score >= 0 ? "+" : ""}{h.z_score.toFixed(1)}σ)
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {lens.top_variance_channels.length > 0 && (
+            <div className="max-h-64 overflow-auto rounded-lg border">
+              <Table>
+                <TableHeader className="sticky top-0 bg-card">
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead className="pl-3">Channel</TableHead>
+                    <TableHead className="text-right">Mean</TableHead>
+                    <TableHead className="text-right">σ (Scale)</TableHead>
+                    <TableHead className="w-32">Spread</TableHead>
+                    <TableHead className="text-right">Max |x|</TableHead>
+                    <TableHead className="pr-3 text-right">Active</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {lens.top_variance_channels.map((ch) => (
+                    <TableRow key={ch.channel}>
+                      <TableCell className="num pl-3 font-mono text-xs">#{ch.channel}</TableCell>
+                      <TableCell className="num text-right font-mono text-xs">{ch.mean.toFixed(3)}</TableCell>
+                      <TableCell className="num text-right font-mono text-xs">{ch.std.toFixed(3)}</TableCell>
+                      <TableCell>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                          <div className="h-full rounded-full bg-primary" style={{ width: `${Math.min(100, (100 * (ch.std || ch.abs_max)) / maxStd)}%` }} />
+                        </div>
+                      </TableCell>
+                      <TableCell className="num text-right font-mono text-xs">{ch.abs_max.toFixed(2)}</TableCell>
+                      <TableCell className="num pr-3 text-right text-xs text-muted-foreground">{(ch.active_rate * 100).toFixed(0)}%</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </div>
+      )}
+    </Panel>
   )
 }
 

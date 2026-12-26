@@ -1123,7 +1123,8 @@ bool Front::dashboard_read(const HttpRequest& q) {
     if (q.method != "GET") return false;
     const std::string p = path_canonical(q.path);
     return p == "/stats" || p == "/sessions" || p == "/graph" ||
-           p == "/server_info" || p == "/admin/control-vector" || p == "/admin/control-vectors";
+           p == "/server_info" || p == "/v1/neuron_lens" ||
+           p == "/admin/control-vector" || p == "/admin/control-vectors";
 }
 
 std::optional<HttpResponse> Front::cold_loras(const std::string& model) {

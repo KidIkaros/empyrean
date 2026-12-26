@@ -840,6 +840,10 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
         }
     }
 
+    if (opt_.supports_hidden_state) {
+        o["neuron_lens"] = build_neuron_lens_json(/*include_vectors=*/false);
+    }
+
     /* Not counted in metrics_.observe_http, as for /health: a page polling twice a second would
      * make the request counters describe the dashboard. */
     return HttpResponse::json_body(200, json_dump(o));
