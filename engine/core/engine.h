@@ -892,6 +892,7 @@ private:
      * come from the hidden rows and the head table's rows at `score_ids_` (every scored row's
      * candidates, sorted and unique), both read back into `score_host`. */
     bool                 score_only_ = false;
+    bool                 any_hidden_ = false;
     std::vector<int32_t> score_ids_;
     int64_t              score_embd_ = 0;
     int  stage_scored_rows(const StepPlan& plan, const StepOut& so, std::vector<uint64_t>& cancel);

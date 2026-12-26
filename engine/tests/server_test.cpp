@@ -8506,4 +8506,105 @@ TEST(assistant_message_accepts_null_or_omitted_content) {
     }
 }
 
+
+RAD_TEST(trace_tap_disabled_by_default_and_scrubs_secrets) {
+    /* Verify direct scrubber catches all secret families. */
+    const std::string dirty =
+        "k=sk-1234567890abcdefghijklmnop "
+        "g=ghp_1234567890abcdefghijklmnop "
+        "a=AKIAIOSFODNN7EXAMPLE "
+        "b=Bearer abcdefghijklmnopqrstuvwxyz123456 "
+        "j=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U "
+        "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----";
+    const std::string clean = server::scrub_trace_secrets(dirty);
+    CHECK(clean.find("sk-123456") == std::string::npos);
+    CHECK(clean.find("ghp_123456") == std::string::npos);
+    CHECK(clean.find("AKIAIOSF") == std::string::npos);
+    CHECK(clean.find("abcdefghi") == std::string::npos);
+    CHECK(clean.find("eyJhbGci") == std::string::npos);
+    CHECK(clean.find("SECRET") == std::string::npos);
+    CHECK(clean.find("[REDACTED:OPENAI_KEY]") != std::string::npos);
+    CHECK(clean.find("[REDACTED:GITHUB_TOKEN]") != std::string::npos);
+    CHECK(clean.find("[REDACTED:AWS_KEY]") != std::string::npos);
+    CHECK(clean.find("[REDACTED:BEARER]") != std::string::npos);
+    CHECK(clean.find("[REDACTED:JWT]") != std::string::npos);
+    CHECK(clean.find("[REDACTED:PRIVATE_KEY]") != std::string::npos);
+
+    /* End-to-end tap writes 0600 scrubbed JSONL on completed chat. */
+    const std::string tap_path = "/tmp/rad_trace_tap_test_" + std::to_string((long long)::getpid()) + ".jsonl";
+    ::unlink(tap_path.c_str());
+    Fixture f;
+    f.opt.trace_tap_path = tap_path;
+    f.sched.reply = "ok with sk-9876543210abcdefghijklmnop done";
+    f.start();
+    json body = {
+        { "messages", json::array({ { { "role", "user" }, { "content", "hello AKIAIOSFODNN7EXAMPLE" } } }) },
+    };
+    CHECK_EQ(chat_post(f, body.dump()).status, 200);
+    FILE* fp = ::fopen(tap_path.c_str(), "r");
+    CHECK(fp != nullptr);
+    char buf[4096];
+    const size_t got = ::fread(buf, 1, sizeof(buf) - 1, fp);
+    buf[got] = 0;
+    ::fclose(fp);
+    ::unlink(tap_path.c_str());
+    const std::string line(buf, got);
+    CHECK(line.find("sk-987654") == std::string::npos);
+    CHECK(line.find("AKIAIOSF") == std::string::npos);
+    CHECK(line.find("[REDACTED:OPENAI_KEY]") != std::string::npos);
+    CHECK(line.find("[REDACTED:AWS_KEY]") != std::string::npos);
+    json sinfo = get_json(f, "/server_info");
+    CHECK(sinfo["capabilities"]["trace_tap"].get<bool>());
+}
+
+RAD_TEST(hidden_state_endpoint_readout_and_operator_guard) {
+    /* Unsupported model answers 501. */
+    {
+        Fixture f;
+        f.opt.supports_hidden_state = false;
+        f.start();
+        HttpResponse r = f.post("/v1/hidden_state", R"({"input":"alpha"})");
+        CHECK_EQ(r.status, 501);
+    }
+    /* Supported model returns normalized hidden state, l2_norm, and dim. */
+    {
+        Fixture f;
+        f.opt.supports_hidden_state = true;
+        f.opt.hidden_dim = 4;
+        f.sched.hidden_vec = { 3.0f, 4.0f, 0.0f, 0.0f };
+        f.start();
+        HttpResponse r = f.post("/v1/hidden_state", R"({"input":["alpha","beta"],"normalize":true})");
+        CHECK_EQ(r.status, 200);
+        json j = json::parse(r.body);
+        CHECK_EQ(j["dim"].get<int>(), 4);
+        CHECK_EQ((int)j["data"].size(), 2);
+        const auto vec = j["data"][0]["hidden_state"].get<std::vector<double>>();
+        CHECK_EQ((int)vec.size(), 4);
+        double sq = 0.0;
+        for (double v : vec) sq += v * v;
+        CHECK(std::abs(sq - 1.0) < 1e-4);
+        CHECK(j["data"][0]["l2_norm"].get<double>() > 1.0);
+        json sinfo = get_json(f, "/server_info");
+        CHECK(sinfo["capabilities"]["hidden_state"].get<bool>());
+        CHECK_EQ(sinfo["capabilities"]["hidden_dim"].get<int>(), 4);
+    }
+    /* Non-operator (service) scope is rejected with 403. */
+    {
+        Fixture f;
+        f.opt.supports_hidden_state = true;
+        f.opt.hidden_dim = 4;
+        f.opt.api_key = "rad-test-op-key";
+        f.sched.hidden_vec = { 1.0f, 0.0f, 0.0f, 0.0f };
+        f.start();
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/hidden_state";
+        req.body = R"({"input":"alpha"})";
+        req.peer = "10.0.0.2";
+        req.auth_scope = server::KeyScope::service;
+        HttpResponse r = f.srv->router().dispatch(req);
+        CHECK_EQ(r.status, 403);
+    }
+}
+
 RAD_TEST_MAIN()

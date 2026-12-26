@@ -611,6 +611,9 @@ int Engine::run_server() {
     o.default_dry_breakers_set = cfg_.sample_dry_seq_breakers.has_value();
     /* An embedding model samples nothing, so it has no logprobs to give. */
     o.supports_logprobs = !embedding_ && ranks_[0]->sampler.has_logprobs();
+    o.supports_hidden_state = !embedding_ && ranks_[0]->program.score_hidden != RAD_NULL_HANDLE;
+    if (o.supports_hidden_state)
+        o.hidden_dim = ranks_[0]->program.buffers[ranks_[0]->program.score_hidden].decl.shape[1];
     /* -1 keeps ServerOptions' default, `auto` (0), resolved per request against the context, so
      * it needs a known context. */
     if (cfg_.default_max_tokens >= 0) o.default_max_tokens = cfg_.default_max_tokens;

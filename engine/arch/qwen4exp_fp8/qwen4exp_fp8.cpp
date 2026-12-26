@@ -1333,6 +1333,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     m.b_hout   = decl_b(b, nm.f("hout"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
+    if (g.act_dtype == RAD_BF16) RAD_ARCH_TRY(rad_declare_scores(b, m.b_hout, RAD_NULL_HANDLE));
 
     /* The DFlash2 taps (Model::op_tap), only when the container carries the drafter and the
      * deployment drafts with it: speculating, and not by prompt lookup alone (--spec-ngram sets

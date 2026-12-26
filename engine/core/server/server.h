@@ -318,6 +318,13 @@ struct ServerOptions {
     std::string memory_url;
     /* Bounds the augment call on the request path and the fire-and-forget archive posts. */
     int         memory_timeout_ms = 2000;
+    /* Opt-in passive scrubbed JSONL trace tap for distillation (SYMBION Milestone C).
+     * Empty disables completely (zero I/O, zero overhead). Also reads RAD_TRACE_TAP_PATH. */
+    std::string trace_tap_path;
+    size_t      trace_tap_max_bytes = 32ull << 20;
+    /* Opt-in final-normed hidden-state readout (POST /v1/hidden_state). */
+    bool        supports_hidden_state = false;
+    int64_t     hidden_dim = 0;
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an
      * operator reaches the box by that the loopback IP check cannot know. Case-insensitive. */
     std::vector<std::string> local_hosts;
@@ -468,6 +475,7 @@ private:
     HttpResponse handle_native_completion(const HttpRequest& req);
     HttpResponse handle_infill(const HttpRequest& req);
     HttpResponse handle_embeddings(const HttpRequest& req);
+    HttpResponse handle_hidden_state(const HttpRequest& req);
     HttpResponse handle_rerank(const HttpRequest& req);
     HttpResponse handle_classify(const HttpRequest& req);
     /* What a pooled row answers: an embedding, a rerank score, or a classifier's label logits. */
@@ -691,6 +699,10 @@ private:
      * realtime session makes, which its own lines account for. */
     void  record(const OaiRequest& r, const std::vector<Generation>& gens, Finish overall,
                  bool quiet = false);
+    void  write_trace_tap(const OaiRequest& r, const std::vector<Generation>& gens,
+                          Finish overall, int64_t n_prompt, int64_t cache_n,
+                          int64_t n_gen, int64_t reasoning_n, double ttft,
+                          double rate, double e2e) const;
 
     Deps           deps_;
     ServerOptions  opt_;
@@ -746,7 +758,13 @@ private:
     /* The background shapes (/send), oldest first, and their threads (shapes.cpp). */
     std::mutex                              shapes_m_;
     std::vector<std::shared_ptr<ShapeJob>>  shapes_;
+    std::string                             trace_tap_path_;
+    size_t                                  trace_tap_max_bytes_ = 32ull << 20;
+    mutable std::mutex                      trace_tap_mu_;
 };
+
+/* Deterministic secret scrubber for the opt-in passive trace tap (SYMBION Milestone C). */
+std::string scrub_trace_secrets(const std::string& in);
 
 }  /* namespace server */
 }  /* namespace rad */

@@ -871,8 +871,10 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
 #endif
 #endif
 
-    if (opt.lm_head)
+    if (opt.lm_head) {
         m.b_hout = decl_b(b, nm.f("h_out"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
+        if (g.act_dtype == RAD_BF16) RAD_ARCH_TRY(rad_declare_scores(b, m.b_hout, RAD_NULL_HANDLE));
+    }
 
     /* The auxiliary taps, only when the container carries the drafter and the deployment
      * speculates: one residual stream per tap, 100 MiB at a 2048-token chunk and five taps. `cast`

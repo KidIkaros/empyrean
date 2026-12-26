@@ -465,6 +465,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(m.a_ffn.declare_qs(b, nm, g, "ffn", g.n_ff, 0, m.trunk_i8, !m.a_ffn.q8_fed,
                                    m.trunk_g8));
     m.b_hout   = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
+    if (g.act_dtype == RAD_BF16) RAD_ARCH_TRY(rad_declare_scores(b, m.b_hout, RAD_NULL_HANDLE));
 
     /* ---- the drafter's taps, only when the container carries a drafter that reads them and the
      * deployment speculates: the buffer is one residual stream per tap, 40 MiB at a 2048-token

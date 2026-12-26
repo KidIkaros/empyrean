@@ -882,6 +882,9 @@ struct SamplingParams {
 struct TokenScores {
     std::vector<int32_t> tokens;
     std::vector<float>   logits;
+    /* Opt-in final-normed hidden-state readout (POST /v1/hidden_state, SYMBION Milestone C). */
+    bool                 want_hidden = false;
+    std::vector<float>   hidden;
 };
 
 struct KVParcel;   /* core/mem/parcel.h */

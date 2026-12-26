@@ -820,6 +820,7 @@ struct FakeScheduler : IScheduler {
      * apart. */
     std::vector<float> embedding;
     bool embed_mark_length = false;
+    std::vector<float> hidden_vec;
     /* Manual mode: see the file comment. A cancel finishes the request at once, as an engine
      * frees a cancelled request's blocks before the next step. */
     bool manual = false;
@@ -894,12 +895,23 @@ struct FakeScheduler : IScheduler {
         const int32_t nd = drafts;
         std::vector<float> vec = embedding;
         if (embed_mark_length && !vec.empty()) vec[0] = (float)r.prompt.size();
-        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd, np, embed, vec] {
+        std::shared_ptr<TokenScores> ts = r.token_scores;
+        std::vector<float> hvec = hidden_vec;
+        const int64_t plen = (int64_t)r.prompt.size();
+        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd, np, embed, vec, ts, hvec, plen] {
             sink_admitted(sink);
             sink_prompt_stats(sink, 8, 4);
             if (embed) {
                 if (fst) { sink_fail(sink, fst, fwhy); return; }
                 if (!vec.empty()) sink_embedding(sink, vec.data(), (int64_t)vec.size());
+                sink_push(sink, 'x', nullptr);
+                sink_finish(sink, Finish::Length);
+                return;
+            }
+            if (ts && ts->want_hidden) {
+                if (fst) { sink_fail(sink, fst, fwhy); return; }
+                ts->hidden = hvec;
+                if (!ts->hidden.empty()) ts->hidden[0] += (float)plen * 0.1f;
                 sink_push(sink, 'x', nullptr);
                 sink_finish(sink, Finish::Length);
                 return;

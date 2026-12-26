@@ -682,7 +682,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * an option and one for the decide token (abi/rad_decider.h, RAD_DECIDER_MAX_COLS). */
     static const size_t kMaxScoredCandidates = 1u << 16;
     if (r->token_scores) {
-        if (r->embed || r->token_scores->tokens.empty()) return RAD_E_INVAL;
+        if (r->embed || (r->token_scores->tokens.empty() && !r->token_scores->want_hidden)) return RAD_E_INVAL;
         if (r->token_scores->tokens.size() > kMaxScoredCandidates) {
             RAD_WARN("request %llu refused: %zu scored candidate ids, over the cap of %zu",
                      (unsigned long long)r->id, r->token_scores->tokens.size(),

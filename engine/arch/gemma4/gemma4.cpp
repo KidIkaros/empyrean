@@ -1063,6 +1063,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("%s.norm.weight", L)));
     m.w_tok   = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, E}, RAD_ACCESS_VOCAB,
                        RAD_SHARD_ROW, grp_model());
+    RAD_ARCH_TRY(rad_declare_scores(b, m.b_hout, m.w_tok));
     m.w_onorm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {E}, RAD_ACCESS_PER_TOKEN,
                        RAD_SHARD_NONE, grp_model());
 
@@ -2556,11 +2557,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out, brows(m.b_h, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.b_hout, batch->n_out));
-        RAD_ISSUE_N(c, m.op_logits, batch->n_out, brows(m.b_hout, batch->n_out), RAD_W(m.w_tok),
-                    brows(m.b_logits, batch->n_out));
-        if (m.op_cap)
-            RAD_ISSUE_N(c, m.op_cap, batch->n_out, brows(m.b_logits, batch->n_out),
+        if (!batch->score_only) {
+            RAD_ISSUE_N(c, m.op_logits, batch->n_out, brows(m.b_hout, batch->n_out), RAD_W(m.w_tok),
                         brows(m.b_logits, batch->n_out));
+            if (m.op_cap)
+                RAD_ISSUE_N(c, m.op_cap, batch->n_out, brows(m.b_logits, batch->n_out),
+                            brows(m.b_logits, batch->n_out));
+        }
     }
 }
 

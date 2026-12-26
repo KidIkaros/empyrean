@@ -3,6 +3,11 @@
 #include "server_priv.h"
 
 #include <cstdio>
+#include <cctype>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "adapters/clef.h"
 #include "adapters/decider.h"
 #include <rad_decider.h>
@@ -115,6 +120,12 @@ Server::Server(const Deps& d, const ServerOptions& o)
     queue_depth_ = opt_.queue_depth > 0 ? opt_.queue_depth : opt_.max_seqs * 8;
     lim_.max_batch = queue_depth_;
     started_at_ = unix_now();
+    trace_tap_path_ = opt_.trace_tap_path;
+    if (trace_tap_path_.empty()) {
+        if (const char* env_tap = std::getenv("RAD_TRACE_TAP_PATH"); env_tap && *env_tap)
+            trace_tap_path_ = env_tap;
+    }
+    trace_tap_max_bytes_ = opt_.trace_tap_max_bytes > 0 ? opt_.trace_tap_max_bytes : (32ull << 20);
     register_routes();
 }
 
@@ -176,6 +187,7 @@ void Server::register_routes() {
     router_.post("/v1/chat/completions", [this](const HttpRequest& q) { return handle_chat(q); });
     router_.post("/v1/completions",      [this](const HttpRequest& q) { return handle_completion(q); });
     router_.post("/v1/embeddings",       [this](const HttpRequest& q) { return handle_embeddings(q); });
+    router_.post_guarded("/v1/hidden_state", [this](const HttpRequest& q) { return handle_hidden_state(q); });
     router_.post("/rerank", [this](const HttpRequest& q) { return handle_rerank(q); });
     router_.post("/v1/rerank", [this](const HttpRequest& q) { return handle_rerank(q); });
     router_.post("/classify",    [this](const HttpRequest& q) { return handle_classify(q); });
@@ -1352,6 +1364,169 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
             }
         }
     }
+    write_trace_tap(r, gens, overall, n_prompt, t.valid ? t.cache_n : 0, n_gen,
+                    u.reasoning >= 0 ? u.reasoning : 0, ttft, rate, e2e);
+}
+
+static bool is_tok_char(unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '-' || c == '.';
+}
+
+std::string scrub_trace_secrets(const std::string& in) {
+    if (in.empty()) return in;
+    std::string out;
+    out.reserve(in.size());
+    size_t i = 0;
+    const size_t n = in.size();
+    while (i < n) {
+        /* -----BEGIN ... PRIVATE KEY----- */
+        if (in[i] == '-' && in.compare(i, 11, "-----BEGIN ") == 0) {
+            const size_t end_hdr = in.find("PRIVATE KEY-----", i + 11);
+            if (end_hdr != std::string::npos && (end_hdr - i) < 64) {
+                const size_t end_blk = in.find("-----END ", end_hdr + 16);
+                if (end_blk != std::string::npos) {
+                    const size_t close_dash = in.find("-----", end_blk + 9);
+                    out += "[REDACTED:PRIVATE_KEY]";
+                    i = (close_dash != std::string::npos) ? (close_dash + 5) : n;
+                    continue;
+                }
+                out += "[REDACTED:PRIVATE_KEY]";
+                i = end_hdr + 16;
+                continue;
+            }
+        }
+        /* Bearer <20+ token chars> (case-insensitive) */
+        if ((in[i] == 'B' || in[i] == 'b') && i + 7 < n &&
+            std::tolower((unsigned char)in[i + 1]) == 'e' &&
+            std::tolower((unsigned char)in[i + 2]) == 'a' &&
+            std::tolower((unsigned char)in[i + 3]) == 'r' &&
+            std::tolower((unsigned char)in[i + 4]) == 'e' &&
+            std::tolower((unsigned char)in[i + 5]) == 'r' &&
+            std::isspace((unsigned char)in[i + 6])) {
+            size_t j = i + 6;
+            while (j < n && std::isspace((unsigned char)in[j])) ++j;
+            size_t k = j;
+            while (k < n && is_tok_char((unsigned char)in[k])) ++k;
+            if (k - j >= 20) {
+                out += "[REDACTED:BEARER]";
+                i = k;
+                continue;
+            }
+        }
+        const bool at_bound = (i == 0) || !std::isalnum((unsigned char)in[i - 1]);
+        if (at_bound) {
+            /* sk-<20+ alnum/_-> */
+            if (in.compare(i, 3, "sk-") == 0) {
+                size_t k = i + 3;
+                while (k < n && (std::isalnum((unsigned char)in[k]) || in[k] == '_' || in[k] == '-')) ++k;
+                if (k - (i + 3) >= 20) {
+                    out += "[REDACTED:OPENAI_KEY]";
+                    i = k;
+                    continue;
+                }
+            }
+            /* gh[opsu]_<20+ alnum> */
+            if (i + 4 < n && in[i] == 'g' && in[i + 1] == 'h' &&
+                (in[i + 2] == 'o' || in[i + 2] == 'p' || in[i + 2] == 's' || in[i + 2] == 'u') &&
+                in[i + 3] == '_') {
+                size_t k = i + 4;
+                while (k < n && std::isalnum((unsigned char)in[k])) ++k;
+                if (k - (i + 4) >= 20) {
+                    out += "[REDACTED:GITHUB_TOKEN]";
+                    i = k;
+                    continue;
+                }
+            }
+            /* AKIA<16 upper/digit> */
+            if (in.compare(i, 4, "AKIA") == 0 && i + 20 <= n) {
+                bool ok_aws = true;
+                for (size_t k = i + 4; k < i + 20; ++k) {
+                    unsigned char c = (unsigned char)in[k];
+                    if (!std::isupper(c) && !std::isdigit(c)) { ok_aws = false; break; }
+                }
+                if (ok_aws && (i + 20 == n || !std::isalnum((unsigned char)in[i + 20]))) {
+                    out += "[REDACTED:AWS_KEY]";
+                    i += 20;
+                    continue;
+                }
+            }
+            /* eyJ<10+>.<10+>.<10+> JWT */
+            if (in.compare(i, 3, "eyJ") == 0) {
+                size_t k = i;
+                int dots = 0;
+                while (k < n && is_tok_char((unsigned char)in[k])) {
+                    if (in[k] == '.') ++dots;
+                    ++k;
+                }
+                if (dots == 2 && k - i >= 36) {
+                    out += "[REDACTED:JWT]";
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        out.push_back(in[i++]);
+    }
+    return out;
+}
+
+void Server::write_trace_tap(const OaiRequest& r, const std::vector<Generation>& gens,
+                             Finish overall, int64_t n_prompt, int64_t cache_n,
+                             int64_t n_gen, int64_t reasoning_n, double ttft,
+                             double rate, double e2e) const {
+    if (trace_tap_path_.empty()) return;
+    if (overall != Finish::Stop && overall != Finish::Length && overall != Finish::ToolCalls) return;
+    std::string reply;
+    const Generation* g0 = nullptr;
+    for (const auto& g : gens) {
+        if (g.index == 0) { g0 = &g; reply = g.text; break; }
+    }
+    const std::string prompt_cut = r.last_user.size() > 512 ? r.last_user.substr(0, 512) : r.last_user;
+    const std::string reply_cut = reply.size() > 2048 ? reply.substr(0, 2048) : reply;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+    json rec;
+    rec["ts_ms"] = (int64_t)ms;
+    rec["req_id"] = r.id;
+    rec["model"] = r.model.empty() ? opt_.model_id : r.model;
+    rec["finish"] = finish_reason_oai(overall);
+    rec["prompt_tokens"] = n_prompt;
+    rec["cache_tokens"] = cache_n;
+    rec["gen_tokens"] = n_gen;
+    rec["reasoning_tokens"] = reasoning_n;
+    rec["ttft_s"] = ttft >= 0.0 ? ttft : 0.0;
+    rec["decode_tps"] = rate >= 0.0 ? rate : 0.0;
+    rec["e2e_s"] = e2e;
+    rec["prompt_preview"] = scrub_trace_secrets(prompt_cut);
+    rec["reply"] = scrub_trace_secrets(reply_cut);
+    if (r.want_logprobs && g0 && !g0->logprobs.empty()) {
+        json tlp = json::array();
+        const size_t cap = std::min<size_t>(g0->logprobs.size(), 32);
+        for (size_t i = 0; i < cap; ++i) {
+            const auto& e = g0->logprobs[i];
+            tlp.push_back({ { "tok", scrub_trace_secrets(e.text) }, { "lp", e.logprob } });
+        }
+        rec["top_logprobs"] = std::move(tlp);
+    }
+    const std::string line = rec.dump() + "\n";
+
+    std::lock_guard<std::mutex> lk(trace_tap_mu_);
+    struct stat st {};
+    if (::stat(trace_tap_path_.c_str(), &st) == 0 && (size_t)st.st_size >= trace_tap_max_bytes_) {
+        const std::string prev = trace_tap_path_ + ".prev";
+        (void)::rename(trace_tap_path_.c_str(), prev.c_str());
+    }
+    const int fd = ::open(trace_tap_path_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) return;
+    const char* ptr = line.data();
+    size_t rem = line.size();
+    while (rem > 0) {
+        const ssize_t w = ::write(fd, ptr, rem);
+        if (w <= 0) break;
+        ptr += w;
+        rem -= (size_t)w;
+    }
+    (void)::close(fd);
 }
 
 /* ------------------------------------------------------------------ non-streaming */
@@ -2264,6 +2439,92 @@ HttpResponse Server::handle_completion(const HttpRequest& req) {
 
 HttpResponse Server::handle_embeddings(const HttpRequest& req) {
     return serve_pooled(req, Pooled::Embed);
+}
+
+HttpResponse Server::handle_hidden_state(const HttpRequest& req) {
+    if (!operator_admitted(req)) {
+        ApiError e;
+        e.status = 403;
+        e.type = "permission_error";
+        e.message = "/v1/hidden_state requires operator scope";
+        return error_response(e, req.peer);
+    }
+    if (!opt_.supports_hidden_state || !deps_.sched || !deps_.tok)
+        return error_response(err_not_implemented(
+            "/v1/hidden_state requires a loaded model declaring score_hidden"), req.peer);
+    json body;
+    try {
+        body = json::parse(req.body);
+    } catch (...) {
+        return error_response(err_bad("body", "must be valid JSON"), req.peer);
+    }
+    if (!body.is_object() || !body.contains("input"))
+        return error_response(err_bad("input", "missing required field 'input'"), req.peer);
+    std::vector<std::string> inputs;
+    if (body["input"].is_string()) {
+        inputs.push_back(body["input"].get<std::string>());
+    } else if (body["input"].is_array()) {
+        for (const auto& item : body["input"]) {
+            if (!item.is_string())
+                return error_response(err_bad("input", "array items must be strings"), req.peer);
+            inputs.push_back(item.get<std::string>());
+        }
+    } else {
+        return error_response(err_bad("input", "must be a string or array of strings"), req.peer);
+    }
+    if (inputs.empty() || inputs.size() > 16)
+        return error_response(err_bad("input", "must contain between 1 and 16 items"), req.peer);
+    const bool do_norm = body.value("normalize", true);
+
+    std::vector<std::shared_ptr<TokenScores>> scores;
+    std::vector<Request> rqs;
+    std::vector<int64_t> n_toks;
+    scores.reserve(inputs.size());
+    rqs.reserve(inputs.size());
+    for (const std::string& text : inputs) {
+        if (text.empty())
+            return error_response(err_bad("input", "items must be non-empty"), req.peer);
+        const std::vector<int32_t> ids = deps_.tok->encode(text, /*add_special=*/true, /*parse_special=*/false);
+        if (ids.empty())
+            return error_response(err_bad("input", "failed to tokenize input"), req.peer);
+        auto ts = std::make_shared<TokenScores>();
+        ts->want_hidden = true;
+        Request rq;
+        rq.prompt = ids;
+        rq.token_scores = ts;
+        n_toks.push_back((int64_t)ids.size());
+        rqs.push_back(std::move(rq));
+        scores.push_back(std::move(ts));
+    }
+    if (auto no = admit((int64_t)rqs.size(), req.peer, ApiShape::OpenAI, "input")) return *no;
+    if (auto no = run_scoring_requests(req, rqs, {}, /*two_stage=*/false)) return std::move(*no);
+
+    json data = json::array();
+    int64_t dim = opt_.hidden_dim;
+    for (size_t i = 0; i < scores.size(); ++i) {
+        std::vector<float> vec = scores[i]->hidden;
+        if (!vec.empty()) dim = (int64_t)vec.size();
+        double sq = 0.0;
+        for (float v : vec) sq += (double)v * (double)v;
+        const double l2 = std::sqrt(sq);
+        if (do_norm && l2 > 1e-8) {
+            const float inv = (float)(1.0 / l2);
+            for (float& v : vec) v *= inv;
+        }
+        data.push_back({
+            { "index", (int64_t)i },
+            { "hidden_state", std::move(vec) },
+            { "l2_norm", l2 },
+            { "input_tokens", n_toks[i] },
+        });
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "object", "list" },
+        { "model", opt_.model_id },
+        { "dim", dim },
+        { "data", std::move(data) },
+    }));
 }
 
 HttpResponse Server::handle_rerank(const HttpRequest& req) {

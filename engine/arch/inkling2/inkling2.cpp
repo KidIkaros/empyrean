@@ -780,6 +780,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_yo  = decl_b(b, nm.f("yo"), RAD_BF16, {T, m.H});
     m.b_yn  = decl_b(b, nm.f("yn"), RAD_BF16, {T, m.H});
     m.b_hout = decl_b(b, nm.f("hout"), RAD_BF16, {g.max_logit_rows, m.H});
+    RAD_ARCH_TRY(rad_declare_scores(b, m.b_hout, RAD_NULL_HANDLE));
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, g.n_vocab});
     /* The planner bounds a buffer's life by the op range its declared uses span, in declaration
      * order, but a step runs the 24 physical layers' ops 48 times. A buffer that carries values

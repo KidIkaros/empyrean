@@ -89,6 +89,9 @@ struct Engine::Rank {
      * memory ahead of the sampler. Grown to the most rows a step has scored. */
     float*    score_host = nullptr;
     int64_t   score_rows_cap = 0;
+    /* Opt-in hidden-state readout buffer (bf16), allocated only when want_hidden is requested. */
+    uint16_t* hidden_host = nullptr;
+    int64_t   hidden_rows_cap = 0;
     rad_buf   tok_buf = 0;      /* where the chain writes the sampled ids */
     /* CAST think_exit single-token logit bias (op `sample_logit_bias`): declared beside the
      * sampler so GPU ranks dispatch to libgeneric and host ranks to libref with zero sync.

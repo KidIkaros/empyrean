@@ -1174,6 +1174,7 @@ Engine::~Engine() {
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) {
         if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
+        if (r->hidden_host) rad_dev_free(r->hidden_host, RAD_MEM_HOST_PINNED);
         for (int k = 0; k < 2; ++k) {
             if (r->te_cols_stage[k])   rad_dev_free(r->te_cols_stage[k], RAD_MEM_HOST_PINNED);
             if (r->te_boosts_stage[k]) rad_dev_free(r->te_boosts_stage[k], RAD_MEM_HOST_PINNED);
@@ -2763,6 +2764,7 @@ int Engine::stage_scored_rows(const StepPlan& plan, const StepOut& so,
                               std::vector<uint64_t>& cancel) {
     score_rows_.clear();
     score_only_ = false;
+    any_hidden_ = false;
     score_ids_.clear();
     if (embedding_) return RAD_OK;
     std::vector<uint64_t> scored;
@@ -2777,15 +2779,19 @@ int Engine::stage_scored_rows(const StepPlan& plan, const StepOut& so,
 
     /* A scored step reads back the hidden rows and the candidates' table rows instead of whole
      * logits rows (BatchBuilder set the flag on the same facts). */
+    for (const auto& sr : score_rows_)
+        if (sr.second->want_hidden) { any_hidden_ = true; break; }
     const RadBatch* b0 = sched_.batch_for(0);
     score_only_ = b0 && b0->score_only;
-    if (score_only_) {
-        const Program& p = ranks_[0]->program;
-        score_embd_ = p.buffers[p.score_hidden].decl.shape[1];
-        for (const auto& sr : score_rows_)
-            for (int32_t t : sr.second->tokens) score_ids_.push_back(t);
-        std::sort(score_ids_.begin(), score_ids_.end());
-        score_ids_.erase(std::unique(score_ids_.begin(), score_ids_.end()), score_ids_.end());
+    const Program& p0 = ranks_[0]->program;
+    if (score_only_ || (any_hidden_ && p0.score_hidden != RAD_NULL_HANDLE)) {
+        score_embd_ = p0.buffers[p0.score_hidden].decl.shape[1];
+        if (score_only_) {
+            for (const auto& sr : score_rows_)
+                for (int32_t t : sr.second->tokens) score_ids_.push_back(t);
+            std::sort(score_ids_.begin(), score_ids_.end());
+            score_ids_.erase(std::unique(score_ids_.begin(), score_ids_.end()), score_ids_.end());
+        }
     }
     bool host_failed = false;
     /* The step-wide sibling of the scheduler's kMaxScoredCandidates. That cap bounds one
@@ -2824,12 +2830,25 @@ int Engine::stage_scored_rows(const StepPlan& plan, const StepOut& so,
         if (!rk->score_host) { host_failed = true; failed_rows = rows; break; }
     }
     if (ranks_.size() > 1) RAD_TRY(rad_dev_set(ranks_[0]->device));
+    if (!host_failed && any_hidden_ && !score_only_ && p0.score_hidden != RAD_NULL_HANDLE) {
+        Rank* rk0 = ranks_[0].get();
+        if (n > rk0->hidden_rows_cap) {
+            if (ranks_.size() > 1) RAD_TRY(rad_dev_set(rk0->device));
+            if (rk0->hidden_host) rad_dev_free(rk0->hidden_host, RAD_MEM_HOST_PINNED);
+            rk0->hidden_host = static_cast<uint16_t*>(
+                rad_dev_alloc(n * score_embd_ * (int64_t)sizeof(uint16_t), RAD_MEM_HOST_PINNED));
+            rk0->hidden_rows_cap = rk0->hidden_host ? n : 0;
+            if (!rk0->hidden_host) { host_failed = true; failed_rows = n; }
+            if (ranks_.size() > 1) RAD_TRY(rad_dev_set(ranks_[0]->device));
+        }
+    }
     if (host_failed) {
         RAD_ERR("scored rows: no pinned memory for %lld logits rows; cancelling the scored "
                 "requests, not the engine", (long long)failed_rows);
         cancel.insert(cancel.end(), scored.begin(), scored.end());
         score_rows_.clear();
         score_only_ = false;
+        any_hidden_ = false;
         score_ids_.clear();
     }
     return RAD_OK;
@@ -2858,10 +2877,22 @@ int Engine::issue_scored_rows(Rank& r) {
                                      rb, r.ctx.stream()));
         return rad_memset_async(logits, 0, n * width * (int64_t)sizeof(float), r.ctx.stream());
     }
+    if (any_hidden_ && r.hidden_host && r.program.score_hidden != RAD_NULL_HANDLE) {
+        const int64_t rb = score_embd_ * (int64_t)sizeof(uint16_t);
+        const char* hid = static_cast<const char*>(r.ctx.buf_ptr(r.program.score_hidden));
+        if (!hid) return RAD_E_STATE;
+        for (size_t k = 0; k < score_rows_.size(); ++k) {
+            if (!score_rows_[k].second->want_hidden) continue;
+            RAD_TRY(rad_memcpy_async(reinterpret_cast<char*>(r.hidden_host) + (int64_t)k * rb,
+                                     hid + (int64_t)score_rows_[k].first * rb,
+                                     rb, r.ctx.stream()));
+        }
+    }
     for (size_t k = 0; k < score_rows_.size(); ++k)
-        RAD_TRY(rad_memcpy_async(r.score_host + (int64_t)k * width,
-                                 logits + (int64_t)score_rows_[k].first * width * 4,
-                                 width * 4, r.ctx.stream()));
+        if (!score_rows_[k].second->tokens.empty())
+            RAD_TRY(rad_memcpy_async(r.score_host + (int64_t)k * width,
+                                     logits + (int64_t)score_rows_[k].first * width * 4,
+                                     width * 4, r.ctx.stream()));
     return RAD_OK;
 }
 
@@ -3225,6 +3256,12 @@ int Engine::collect_scored_rows() {
         const int64_t n = (int64_t)score_rows_.size();
         for (int64_t k = 0; k < n; ++k) {
             TokenScores& ts = *score_rows_[(size_t)k].second;
+            if (ts.want_hidden && score_embd_ > 0) {
+                ts.hidden.resize((size_t)score_embd_);
+                const uint16_t* row = host + k * score_embd_;
+                for (int64_t i = 0; i < score_embd_; ++i)
+                    ts.hidden[(size_t)i] = __builtin_bit_cast(float, (uint32_t)row[i] << 16);
+            }
             ts.logits.assign(ts.tokens.size(), 0.0f);
             for (size_t j = 0; j < ts.tokens.size(); ++j) {
                 const auto it = std::lower_bound(score_ids_.begin(), score_ids_.end(), ts.tokens[j]);
@@ -3235,10 +3272,17 @@ int Engine::collect_scored_rows() {
         }
         score_rows_.clear();
         score_only_ = false;
+        any_hidden_ = false;
         return RAD_OK;
     }
     for (size_t k = 0; k < score_rows_.size(); ++k) {
         TokenScores& ts = *score_rows_[k].second;
+        if (ts.want_hidden && ranks_[0]->hidden_host && score_embd_ > 0) {
+            ts.hidden.resize((size_t)score_embd_);
+            const uint16_t* row = ranks_[0]->hidden_host + (int64_t)k * score_embd_;
+            for (int64_t i = 0; i < score_embd_; ++i)
+                ts.hidden[(size_t)i] = __builtin_bit_cast(float, (uint32_t)row[i] << 16);
+        }
         ts.logits.assign(ts.tokens.size(), 0.0f);
         for (size_t j = 0; j < ts.tokens.size(); ++j) {
             const int64_t t = ts.tokens[j];
@@ -3251,6 +3295,7 @@ int Engine::collect_scored_rows() {
         }
     }
     score_rows_.clear();
+    any_hidden_ = false;
     return RAD_OK;
 }
 

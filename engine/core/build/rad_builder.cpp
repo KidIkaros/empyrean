@@ -1352,28 +1352,36 @@ int Builder::declare_scores(rad_buf hidden, rad_weight table) {
         err(RAD_E_INVAL, "declare_scores: %u is not a declared buffer", (unsigned)hidden);
         return RAD_E_INVAL;
     }
-    if (table == RAD_NULL_HANDLE || (size_t)table >= prog_.weights.size()) {
-        err(RAD_E_INVAL, "declare_scores: %u is not a declared weight", (unsigned)table);
-        return RAD_E_INVAL;
-    }
     const RadBufDecl& h = prog_.buffers[hidden].decl;
-    const auto& w = prog_.weights[table];
-    if (h.dtype != RAD_BF16 || h.rank != 2 || w.decl.dtype != RAD_BF16 || w.decl.rank != 2 ||
-        w.decl.shape[1] != h.shape[1]) {
-        err(RAD_E_INVAL, "declare_scores: the hidden rows ('%s') and the table ('%s') must be bf16 "
-            "[rows, n_embd] and [n_vocab, n_embd]", prog_.buffers[hidden].name.c_str(),
-            w.name.c_str());
+    if (h.dtype != RAD_BF16 || h.rank != 2) {
+        err(RAD_E_INVAL, "declare_scores: the hidden rows ('%s') must be bf16 [rows, n_embd]",
+            prog_.buffers[hidden].name.c_str());
         return RAD_E_INVAL;
     }
-    /* The table must cover the vocabulary: the scored readout indexes it by token id (the
-     * scheduler bounds candidate ids by meta.n_vocab), and a table a few thousand rows short
-     * would turn the last block of the vocabulary into a read off the end of a weight — a device
-     * fault, not a refusal. More rows than the vocabulary is padding and reads fine. */
-    if (w.decl.shape[0] < prog_.meta.n_vocab) {
-        err(RAD_E_INVAL, "declare_scores: the table ('%s') has %lld rows, under the %lld-token "
-            "vocabulary the scored readout indexes it by", w.name.c_str(),
-            (long long)w.decl.shape[0], (long long)prog_.meta.n_vocab);
-        return RAD_E_INVAL;
+    /* RAD_NULL_HANDLE table enables hidden-state-only readout (POST /v1/hidden_state) on
+     * plugins with quantized lm_heads without enabling score_only head bypass. */
+    if (table != RAD_NULL_HANDLE) {
+        if ((size_t)table >= prog_.weights.size()) {
+            err(RAD_E_INVAL, "declare_scores: %u is not a declared weight", (unsigned)table);
+            return RAD_E_INVAL;
+        }
+        const auto& w = prog_.weights[table];
+        if (w.decl.dtype != RAD_BF16 || w.decl.rank != 2 || w.decl.shape[1] != h.shape[1]) {
+            err(RAD_E_INVAL, "declare_scores: the hidden rows ('%s') and the table ('%s') must be bf16 "
+                "[rows, n_embd] and [n_vocab, n_embd]", prog_.buffers[hidden].name.c_str(),
+                w.name.c_str());
+            return RAD_E_INVAL;
+        }
+        /* The table must cover the vocabulary: the scored readout indexes it by token id (the
+         * scheduler bounds candidate ids by meta.n_vocab), and a table a few thousand rows short
+         * would turn the last block of the vocabulary into a read off the end of a weight — a device
+         * fault, not a refusal. More rows than the vocabulary is padding and reads fine. */
+        if (w.decl.shape[0] < prog_.meta.n_vocab) {
+            err(RAD_E_INVAL, "declare_scores: the table ('%s') has %lld rows, under the %lld-token "
+                "vocabulary the scored readout indexes it by", w.name.c_str(),
+                (long long)w.decl.shape[0], (long long)prog_.meta.n_vocab);
+            return RAD_E_INVAL;
+        }
     }
     prog_.score_hidden = hidden;
     prog_.score_table  = table;
