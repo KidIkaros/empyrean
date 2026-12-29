@@ -38,7 +38,20 @@ defaults:
   prefill-room-gate: on
 
 models:
-  # Add models automatically with:
+  # Placeholder entry so a verbatim copy passes `empyrean --check`: replace the path
+  # with your first .rad container (or run `empyrean add <hf-repo-or-path>` and delete
+  # this entry). Until then, requests to this id fail honestly with file-not-found and
+  # `empyrean doctor` flags the missing file.
+  example-placeholder:
+    model: ${EMPYREAN_MODELS_DIR}/REPLACE-ME.rad
+    max-model-len: 32768
+    max-num-seqs: 1
+    kv-cache-dtype: i8
+    metadata:
+      display_name: Replace Me — first .rad container
+      role: placeholder
+  #
+  # Add more models automatically with:
   #   empyrean add <hf-org/repo-or-local-path>
   # Or declare .rad containers manually below:
   #
@@ -72,7 +85,8 @@ models:
   #     display_name: Fast Daily / Auxiliary
   #     role: alias
 
-groups:
-  # List all GPU-resident model IDs here so they swap cleanly on single-GPU setups.
-  gpu0-exclusive:
-    exclusive: []
+# groups:
+#   # Uncomment once you have two or more GPU-resident models — an exclusive group
+#   # swaps them cleanly on single-GPU setups (the list must name at least two ids):
+#   # gpu0-exclusive:
+#   #   exclusive: [my-flagship, my-fast-model]

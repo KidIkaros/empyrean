@@ -36,9 +36,62 @@ fi
 RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 PID_FILE="$RUN_DIR/empyrean-fleet.pid"
 LOG_FILE="$RUN_DIR/empyrean-fleet.log"
+RUNTIME_YAML="$RUN_DIR/empyrean-fleet-active.yaml"
 
-PORT="${EMPYREAN_PORT:-8098}"
-HOST="${EMPYREAN_HOST:-0.0.0.0}"
+PORT="${EMPYREAN_PORT:-}"
+HOST="${EMPYREAN_HOST:-}"
+
+# The engine takes only `--config FILE`: host/port live in the YAML's server: block.
+# --host/--port (or EMPYREAN_HOST/EMPYREAN_PORT) therefore render a runtime copy with
+# those values; absent overrides, the file's own server: values win.
+yaml_server_value() {
+  # $1 = key (host|port), $2 = file — first `  key:` under the top-level server: block
+  awk -v key="$1" '
+    /^server:[[:space:]]*$/ { in_srv=1; next }
+    in_srv && /^[^[:space:]#]/ { in_srv=0 }
+    in_srv && $0 ~ "^  " key ":" {
+      sub("^  " key ":[[:space:]]*", ""); gsub(/[[:space:]#].*$/, ""); print; exit
+    }' "$2" 2>/dev/null | head -1
+}
+
+render_runtime_yaml() {
+  # Writes $FLEET_YAML with server.host/server.port set to $HOST/$PORT into
+  # $RUNTIME_YAML. python3 does the line surgery so comments and quoting survive.
+  HOST="$HOST" PORT="$PORT" SRC="$FLEET_YAML" DST="$RUNTIME_YAML" python3 - <<'PY'
+import os, sys
+src, dst = os.environ["SRC"], os.environ["DST"]
+host, port = os.environ.get("HOST", ""), os.environ.get("PORT", "")
+lines = open(src, encoding="utf-8").read().splitlines()
+out, in_srv, saw_host, saw_port = [], False, False, False
+i = 0
+while i < len(lines):
+    line = lines[i]
+    if line.startswith("server:"):
+        in_srv = True
+        out.append(line)
+        i += 1
+        # copy the block, rewriting host:/port: in place
+        while i < len(lines) and (lines[i].startswith(" ") or lines[i].strip() == "" or lines[i].lstrip().startswith("#")):
+            s = lines[i].strip()
+            if s.startswith("host:") and host:
+                out.append(f"  host: {host}"); saw_host = True; i += 1; continue
+            if s.startswith("port:") and port:
+                out.append(f"  port: {port}"); saw_port = True; i += 1; continue
+            out.append(lines[i]); i += 1
+        if host and not saw_host: out.append(f"  host: {host}")
+        if port and not saw_port: out.append(f"  port: {port}")
+        in_srv = False
+        continue
+    out.append(line)
+    i += 1
+if not any(l.startswith("server:") for l in out):
+    block = ["server:"]
+    if host: block.append(f"  host: {host}")
+    if port: block.append(f"  port: {port}")
+    out = block + [""] + out
+open(dst, "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY
+}
 
 is_running() {
   [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null
@@ -76,6 +129,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# status/reload need the port even when no start-time overrides were given:
+# the file's own server: values win, 8098 is the last resort.
+if [[ -z "$PORT" && -f "$FLEET_YAML" ]]; then
+  PORT="$(yaml_server_value port "$FLEET_YAML")"
+fi
+: "${PORT:=8098}"
+
 case "$CMD" in
   start)
     if is_running; then
@@ -93,8 +153,12 @@ case "$CMD" in
       exit 1
     fi
     mkdir -p "$EMPYREAN_STATE_DIR" "$EMPYREAN_MODELS_DIR" "$(dirname "$PID_FILE")"
-    echo "Starting Empyrean fleet ($FLEET_YAML) on $HOST:$PORT ..."
-    nohup "$EMPYREAN_BIN" serve --config "$FLEET_YAML" --host "$HOST" --port "$PORT" >>"$LOG_FILE" 2>&1 &
+    # Resolve effective bind: explicit flag/env wins, else the file's own server: values.
+    : "${HOST:=$(yaml_server_value host "$FLEET_YAML")}"
+    : "${HOST:=127.0.0.1}"
+    render_runtime_yaml
+    echo "Starting Empyrean fleet ($FLEET_YAML → $RUNTIME_YAML) on $HOST:$PORT ..."
+    nohup "$EMPYREAN_BIN" --config "$RUNTIME_YAML" >>"$LOG_FILE" 2>&1 &
     PID=$!
     echo "$PID" > "$PID_FILE"
     for _ in $(seq 1 30); do
@@ -136,7 +200,10 @@ case "$CMD" in
     ;;
   restart)
     "$0" stop
-    "$0" start --host "$HOST" --port "$PORT" --config "$FLEET_YAML"
+    rargs=()
+    [[ -n "$HOST" ]] && rargs+=(--host "$HOST")
+    [[ -n "$PORT" ]] && rargs+=(--port "$PORT")
+    "$0" start "${rargs[@]}" --config "$FLEET_YAML"
     ;;
   status)
     if is_running; then
@@ -156,7 +223,16 @@ case "$CMD" in
       echo "ERROR: engine binary not found at $EMPYREAN_BIN" >&2
       exit 1
     fi
-    "$EMPYREAN_BIN" serve --config "$FLEET_YAML" --check
+    # Check what will actually run: the rendered runtime copy when overrides apply.
+    if [[ -n "$HOST" || -n "$PORT" ]]; then
+      : "${HOST:=$(yaml_server_value host "$FLEET_YAML")}"
+      : "${PORT:=$(yaml_server_value port "$FLEET_YAML")}"
+      : "${HOST:=0.0.0.0}" "${PORT:=8098}"
+      render_runtime_yaml
+      "$EMPYREAN_BIN" --config "$RUNTIME_YAML" --check
+    else
+      "$EMPYREAN_BIN" --config "$FLEET_YAML" --check
+    fi
     ;;
   logs)
     if [[ ! -f "$LOG_FILE" ]]; then

@@ -609,7 +609,47 @@ json build_setup_report(const json& fleet_status,
     const double disk_free_gib = free_disk_gib(home.empty() ? "/" : home);
     std::error_code ec;
     const bool has_kfd = fs::exists("/dev/kfd", ec);
-    const bool has_rocm = fs::exists("/opt/rocm", ec);
+    /* ROCm is not always /opt/rocm: TheRock wheels and other relocatable SDKs surface through
+     * ROCM_PATH or a CMAKE_PREFIX_PATH entry. Any of them is a real SDK for our purposes. */
+    auto is_rocm_root = [](const std::string& p) {
+        if (p.empty()) return false;
+        std::error_code e2;
+        return fs::exists(fs::path(p) / "lib", e2) || fs::exists(fs::path(p) / "include", e2) ||
+               fs::exists(p, e2);
+    };
+    bool has_rocm = fs::exists("/opt/rocm", ec);
+    if (!has_rocm) {
+        const std::string rocm_path = env_str("ROCM_PATH");
+        if (is_rocm_root(rocm_path)) has_rocm = true;
+    }
+    if (!has_rocm) {
+        const std::string cprefix = env_str("CMAKE_PREFIX_PATH");
+        size_t pos = 0;
+        while (!has_rocm && pos <= cprefix.size()) {
+            const size_t sep = cprefix.find(':', pos);
+            const std::string entry = cprefix.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
+            if (entry.find("rocm") != std::string::npos && is_rocm_root(entry)) has_rocm = true;
+            if (sep == std::string::npos) break;
+            pos = sep + 1;
+        }
+    }
+    if (!has_rocm) {
+        /* Last resort: ROCm's own tooling on PATH (TheRock ships `rocm-sdk`; HIP installs
+         * ship `hipconfig`) is itself evidence the SDK exists somewhere relocatable. */
+        const std::string path_env = env_str("PATH");
+        const char* tools[] = { "rocm-sdk", "hipconfig" };
+        size_t pos = 0;
+        while (!has_rocm && pos <= path_env.size()) {
+            const size_t sep = path_env.find(':', pos);
+            const std::string dir = path_env.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
+            for (const char* tool : tools) {
+                std::error_code e3;
+                if (fs::exists(fs::path(dir) / tool, e3)) { has_rocm = true; break; }
+            }
+            if (sep == std::string::npos) break;
+            pos = sep + 1;
+        }
+    }
     const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
 
     json gpu = json::object();
@@ -682,7 +722,7 @@ json build_setup_report(const json& fleet_status,
     if (!has_kfd)
         notices.push_back({ { "level", "bad" }, { "code", "no_kfd" }, { "message", "/dev/kfd is missing — add your user to the render and video groups for ROCm GPU access." } });
     if (!has_rocm)
-        notices.push_back({ { "level", "warn" }, { "code", "no_rocm" }, { "message", "/opt/rocm not found — ensure AMD ROCm runtime libraries are installed." } });
+        notices.push_back({ { "level", "warn" }, { "code", "no_rocm" }, { "message", "No ROCm SDK found (/opt/rocm, $ROCM_PATH, CMAKE_PREFIX_PATH, or rocm-sdk/hipconfig on PATH) — ensure AMD ROCm runtime libraries are installed." } });
     if (disk_free_gib >= 0.0 && disk_free_gib < 20.0)
         notices.push_back({ { "level", "warn" }, { "code", "low_disk" }, { "message", "Low free disk on $HOME (<20 GiB). Model weights and prefix caches can fill disks quickly." } });
     if (swap_used_gib >= 2.0)

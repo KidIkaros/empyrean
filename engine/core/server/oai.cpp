@@ -3815,6 +3815,7 @@ static json model_card(const ModelCard& c) {
         m["context_length"] = c.max_model_len;
         m["context_window"] = c.max_model_len;
     }
+    if (c.sequence_capacity > 0) m["sequence_capacity"] = c.sequence_capacity;
     /* The OpenAI model-card `root` is lineage metadata upstream — this engine historically
      * stuffed the .rad filesystem path into it, which leaks the operator's home directory
      * layout (username included) into every /v1/models reply. Nothing consumes it — the

@@ -3513,6 +3513,12 @@ HttpResponse Server::handle_models(const HttpRequest& req) {
     c.id = opt_.model_id;
     c.created = started_at_;
     c.max_model_len = opt_.max_ctx;
+    /* The pool's own bound on one sequence, once the scheduler exists: it can sit below the
+     * configured context, and it is the number a client must compact against. */
+    if (deps_.sched) {
+        const int64_t cap = deps_.sched->sequence_capacity();
+        if (cap > 0) c.sequence_capacity = cap;
+    }
     /* `root` is a path on this machine -- the one field of the card that describes the server's
      * filesystem, and /v1/models is the first route a keyless scanner reaches. Keyless, it
      * belongs to the operator alone, the rule /diagnostics and the LoRA admin follow; with a

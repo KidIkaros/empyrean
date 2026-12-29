@@ -154,7 +154,14 @@ export const PATHS = {
   radAutotuneBin: process.env.RADTUI_AUTOTUNE_BIN || join(RADIANCE_ROOT, "build", "bin", "rad-autotune"),
   radianceHome: process.env.RADIANCE_HOME || join(RADIANCE_ROOT, "build", "radiance_home"),
   deployDir: join(RADIANCE_ROOT, "deploy", "rx9060xt"),
-  fleetYaml: process.env.RADTUI_FLEET_YAML || join(RADIANCE_ROOT, "deploy", "rx9060xt", "fleet.yaml"),
+  /* The operator's own fleet config wins; the checked-in deploy sample is the fallback
+   * for a fresh clone. Reading the sample first showed every other machine the author's
+   * /home/mo fleet (upstream report: "empyrean models shows the repository author's models"). */
+  fleetYaml:
+    process.env.RADTUI_FLEET_YAML ||
+    (existsSync(join(homedir(), ".config", "empyrean", "fleet.yaml"))
+      ? join(homedir(), ".config", "empyrean", "fleet.yaml")
+      : join(RADIANCE_ROOT, "deploy", "rx9060xt", "fleet.yaml")),
   recipesDir: join(RADIANCE_ROOT, "data", "recipes"),
   benchDir: resolveBenchDir(),
   benchSummary: process.env.RADIANCE_BENCH_SUMMARY || join(resolveBenchDir(), "omh-quality-summary.json"),

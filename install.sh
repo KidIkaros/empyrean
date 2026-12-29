@@ -66,8 +66,28 @@ if [[ "$NODE_MAJOR" -lt 20 ]]; then
   exit 1
 fi
 
-if [[ ! -d /opt/rocm ]]; then
-  echo "WARN: /opt/rocm not found — HIP build requires AMD ROCm installed."
+# ROCm may live outside /opt/rocm (TheRock wheels, ROCM_PATH, custom prefixes).
+# Probe the same roots the engine's /admin/setup does so a nonstandard install
+# doesn't get a false "ROCm missing" warning.
+ROCM_PREFIX=""
+ROCM_CANDIDATES=()
+[[ -n "${ROCM_PATH:-}" ]] && ROCM_CANDIDATES+=("$ROCM_PATH")
+if [[ -n "${CMAKE_PREFIX_PATH:-}" ]]; then
+  IFS=':' read -ra _cp_entries <<< "$CMAKE_PREFIX_PATH"
+  for e in "${_cp_entries[@]}"; do
+    [[ "${e,,}" == *rocm* ]] && ROCM_CANDIDATES+=("$e")
+  done
+fi
+for cand in "${ROCM_CANDIDATES[@]}" "/opt/rocm"; do
+  [[ -n "$cand" && -d "$cand" ]] && { ROCM_PREFIX="$cand"; break; }
+done
+if command -v hipconfig >/dev/null 2>&1 || command -v rocminfo >/dev/null 2>&1; then
+  ROCM_PREFIX="${ROCM_PREFIX:-$(dirname "$(command -v hipconfig 2>/dev/null || command -v rocminfo)")/..}"
+fi
+if [[ -n "$ROCM_PREFIX" && -d "$ROCM_PREFIX" ]]; then
+  echo "  ROCm root             : $ROCM_PREFIX"
+else
+  echo "WARN: no ROCm installation found (/opt/rocm, ROCM_PATH, or CMAKE_PREFIX_PATH) — HIP build requires AMD ROCm."
 fi
 if [[ ! -e /dev/kfd ]]; then
   echo "WARN: /dev/kfd not accessible — ensure your user is in the 'render' and 'video' groups."
@@ -107,6 +127,13 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   else
     CMAKE_ARGS=(-S "$REPO_ROOT/engine" -B "$BUILD_DIR" -G Ninja -DRADIANCE_HIP=ON)
     [[ -n "$GFX_TARGET" ]] && CMAKE_ARGS+=(-DCMAKE_HIP_ARCHITECTURES="$GFX_TARGET")
+    # Non-/opt/rocm installs (ROCM_PATH, TheRock): put the SDK's bin on PATH and
+    # hand its prefix to CMake, otherwise hipcc/CMake can't find the toolchain.
+    if [[ -n "$ROCM_PREFIX" && "$ROCM_PREFIX" != "/opt/rocm" ]]; then
+      export PATH="$ROCM_PREFIX/bin:$PATH"
+      CMAKE_ARGS+=(-DCMAKE_PREFIX_PATH="$ROCM_PREFIX")
+      echo "  Using ROCm prefix     : $ROCM_PREFIX"
+    fi
     cmake "${CMAKE_ARGS[@]}"
     cmake --build "$BUILD_DIR" --target radiance -j"$(nproc)"
   fi
@@ -120,6 +147,20 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  [dry-run] npm --prefix $REPO_ROOT/tui install"
 else
   npm --prefix "$REPO_ROOT/tui" install
+fi
+
+# Native mesh/tunnel binary — the TUI warns "empyrean-mesh binary not found" when
+# this is skipped, and a turnkey install shouldn't leave that dangling.
+if command -v cargo >/dev/null 2>&1; then
+  echo "==> Building native empyrean-mesh (radcore PQC tunnel) ..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "  [dry-run] cargo build --release --manifest-path $REPO_ROOT/tui/radcore/Cargo.toml"
+  else
+    cargo build --release --manifest-path "$REPO_ROOT/tui/radcore/Cargo.toml" \
+      || echo "WARN: radcore build failed — mesh/tunnel features unavailable until it succeeds."
+  fi
+else
+  echo "Note: 'cargo' not found — install the Rust toolchain for the native empyrean-mesh tunnel binary."
 fi
 
 # 5. Install CLI wrapper & desktop entry

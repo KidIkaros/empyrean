@@ -138,6 +138,9 @@ struct Dash {
         ServerOptions o;
         o.model_id = "dash";
         o.max_seqs = 4;
+        /* The page reads stats.neuron_lens; the route emits it only for hidden-state engines,
+         * so the fixture must declare the capability or the field-coverage test lies. */
+        o.supports_hidden_state = true;
         if (with_graph) o.graph_json = [] { return std::string(R"({"order":[]})"); };
         sched.m.running = 1;
         sched.m.waiting = 2;

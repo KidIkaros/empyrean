@@ -538,6 +538,11 @@ struct ModelCard {
      * card field. Clients size their own context from it (history compression, UI meters);
      * without it they guess from the model name. 0 leaves the field out. */
     int64_t     max_model_len = 0;
+    /* The scheduler's per-sequence bound once the model is loaded
+     * (IScheduler::sequence_capacity): the KV pool can size below the configured context,
+     * and a client that compacts against max_model_len alone overflows early. 0 leaves the
+     * field out (model not loaded / no scheduler). */
+    int64_t     sequence_capacity = 0;
     /* What the server loaded (ServerOptions::model_path), vLLM's `root`. Empty leaves it out. */
     std::string root;
     /* What the model can be asked for (tools, reasoning, images), as /server_info reports it.

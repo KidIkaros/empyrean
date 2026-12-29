@@ -828,7 +828,10 @@ class ContextResolver:
                 if not isinstance(row, dict):
                     continue
                 try:
-                    ctx = int(row.get("max_model_len") or 0)
+                    # sequence_capacity is the KV pool's per-sequence bound once loaded —
+                    # it can sit below max_model_len, and it is the number that actually
+                    # refuses prompts. Prefer it when the server reports it.
+                    ctx = int(row.get("sequence_capacity") or row.get("max_model_len") or 0)
                 except (TypeError, ValueError):
                     ctx = 0
                 ident = str(row.get("id") or "")
@@ -857,7 +860,7 @@ class Compactor:
     the memory proxy, so generated memory cannot recursively become new memory input."""
 
     def __init__(self, upstream, store, *, enabled=True, threshold_tokens=8192, batch_tokens=12000,
-                 authorization="", model=""):
+                 authorization="", model="", context_for=None):
         self.upstream = upstream
         self.store = store
         self.enabled = enabled
@@ -865,15 +868,40 @@ class Compactor:
         self.batch_tokens = batch_tokens
         self.authorization = authorization
         self.model = model
+        # Optional callable (model, authorization=...) -> the serving model's context
+        # length. Without it batch sizing is blind to the target's context and a small-ctx
+        # model answers the summarization call with a KV-cache 500 (observed live).
+        self.context_for = context_for
         self.lock = threading.Lock()
         self.running = set()
         self.errors = []
 
+    def _batch_cap(self, model, authorization):
+        """Largest transcript batch whose prompt still fits the serving context:
+        batch + COMPACT_PROMPT + the 700-token summary + template margin <= ctx."""
+        cap = self.batch_tokens
+        ctx = 0
+        if self.context_for is not None:
+            try:
+                ctx = int(self.context_for(model, authorization=authorization) or 0)
+            except Exception:
+                ctx = 0
+        if ctx <= 0:
+            return cap, True
+        if ctx < 4096:
+            # Too small to compact meaningfully — better to skip than 500 every pass.
+            return 0, False
+        return min(cap, max(1024, ctx - 2048)), True
+
     def maybe_submit(self, namespace, conversation, *, model="", authorization=""):
         if not self.enabled:
             return False
+        cap, fits = self._batch_cap(model, authorization)
+        if not fits:
+            return False
         rows, total = self.store.uncompacted_batch(
-            namespace, conversation, threshold_tokens=self.threshold_tokens, max_tokens=self.batch_tokens
+            namespace, conversation,
+            threshold_tokens=min(self.threshold_tokens, cap), max_tokens=cap,
         )
         if not rows:
             return False
@@ -1336,23 +1364,25 @@ def cmd_serve(args):
                       max_memory_tokens=args.max_memory_tokens,
                       context_tokens=args.context_tokens,
                       admin_key=args.admin_key or rad_env("MEMORY_ADMIN_KEY"))
+    resolver = ContextResolver(
+        upstream, args.context_tokens,
+        enabled=not args.no_auto_context,
+        authorization=load_radiance_authorization(),
+    )
     compactor = Compactor(
         upstream, store, enabled=not args.no_compact,
         threshold_tokens=args.compact_after_tokens,
         batch_tokens=args.compact_batch_tokens,
         authorization=load_radiance_authorization(),
         model=args.memory_model or "",
+        context_for=resolver.context_for,
     )
     server = MemoryProxyServer((host, port), ProxyHandler)
     server.memory_store = store
     server.memory_cfg = cfg
     server.memory_compactor = compactor
     server.memory_ops = {"lock": threading.Lock(), "counts": {}}
-    server.context_resolver = ContextResolver(
-        upstream, args.context_tokens,
-        enabled=not args.no_auto_context,
-        authorization=load_radiance_authorization(),
-    )
+    server.context_resolver = resolver
     print(f"rad-memory: archive {store.db_path}")
     print(f"rad-memory: serving http://{host}:{port} -> {args.upstream} (memory proxy; use this as the OpenAI base URL)")
     try:

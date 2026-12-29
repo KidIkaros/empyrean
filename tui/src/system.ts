@@ -13,6 +13,7 @@ import {
   type VallumSettings,
 } from "./config.ts"
 import { checkHfCli } from "./hf.ts"
+import { probeGpu } from "./init/probe.ts"
 import { findRadcoreBin, type RadcoreTelemetryPayload, runRadcoreTelemetry } from "./radcore.ts"
 
 const execFileAsync = promisify(execFile)
@@ -1470,12 +1471,17 @@ export function discoverPresets(): PresetItem[] {
     })
   }
 
-  /* every preset yaml in the deploy directory appears — adding one needs no code change */
+  /* every preset yaml in the deploy directory appears — adding one needs no code change.
+   * A preset whose container is absent AND not on removable media is another machine's
+   * sample (the checked-in deploy dir ships the author's paths): listing it as a model
+   * here would be a lie. Removable paths stay — an unmounted USB drive is expected. */
+  const removableRadPath = /^\/(mnt|media|run\/media)\//
   try {
     if (existsSync(PATHS.deployDir)) {
       for (const f of readdirSync(PATHS.deployDir).filter((f) => f.endsWith(".yaml") && f !== "fleet.yaml").sort()) {
         const parsed = parseSimplePresetYaml(join(PATHS.deployDir, f))
         if (!parsed.radPath) continue
+        if (!existsSync(parsed.radPath) && !removableRadPath.test(parsed.radPath)) continue
         addCandidate({
           radPath: parsed.radPath,
           yamlPath: join(PATHS.deployDir, f),
@@ -3547,24 +3553,70 @@ export function formatAuthTeaching(posture: AccessPosture | null): string {
   return `no key needed from ${zones.join(" + ")}; Bearer key required from other networks (tailnet/foreign)`
 }
 
+/* Tune files are named <arch>-x<N>-<GPU_Name_underscored>.tune and live in the deploy
+ * dir (cached) and <RADIANCE_HOME>/tune/ (runtime). Match on the detected card's name so
+ * doctor reports THIS machine's tuning state, not the repo author's. */
+function findTuneForGpu(model: string): string | null {
+  if (!model || model === "AMD GPU") return null
+  const underscored = model.trim().replace(/\s+/g, "_")
+  const candidates = new Set<string>([underscored])
+  const noAmd = underscored.replace(/^AMD_/, "")
+  if (noAmd !== underscored) candidates.add(noAmd)
+  const tail = underscored.split("_").slice(-3).join("_")
+  if (tail.length > 3) candidates.add(tail)
+  for (const dir of [PATHS.deployDir, join(PATHS.radianceHome, "tune")]) {
+    try {
+      if (!existsSync(dir)) continue
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith(".tune")) continue
+        for (const cand of candidates) {
+          if (f.includes(cand)) return join(dir, f)
+        }
+      }
+    } catch {
+      // unreadable dir — keep looking
+    }
+  }
+  return null
+}
+
+/* Telemetry's serverRunning can lag or miss a fleet started outside the TUI's pid/meta
+ * files. Ask the port itself: an empyrean-shaped /health answer means the fleet is up
+ * even when the watcher hasn't noticed (upstream report: own server flagged as
+ * "unknown process" competing for its own port). */
+async function probeFleetHealth(port: number): Promise<boolean> {
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) })
+    const j = (await resp.json().catch(() => null)) as { status?: string; models?: unknown } | null
+    if (!j || typeof j !== "object") return false
+    return j.status === "ok" || j.status === "loading" || j.status === "stopping" ||
+      (j.models !== undefined && typeof j.models === "object")
+  } catch {
+    return false
+  }
+}
+
 export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnapshot): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = []
 
-  // 1. Empyrean binaries & tune cache
+  // 1. Empyrean binaries & tune cache — keyed on THIS machine's GPU. The old check
+  // hard-coded the author's gfx1200 tune and reported PASS on every other card
+  // (upstream report §9): a gfx1030 host "had" a tune it never ran.
   const hasRadiances = existsSync(PATHS.radianceBin) && existsSync(PATHS.radConvertBin) && existsSync(PATHS.serveScript)
-  const tuneFile = join(PATHS.deployDir, "gfx1200-x1-AMD_Radeon_RX_9060_XT.tune")
-  const hasTune = existsSync(tuneFile)
+  const gpuFact = probeGpu()
+  const tuneHit = findTuneForGpu(gpuFact.model)
+  const tuneNote = tuneHit ? ` (${basename(tuneHit)})` : gpuFact.present ? ` (no tune for ${gpuFact.model})` : ""
   checks.push({
     id: "radiance-bins",
     category: "Empyrean Engine",
-    status: hasRadiances ? (hasTune ? "pass" : "warn") : "fail",
+    status: hasRadiances ? (!gpuFact.present || tuneHit ? "pass" : "warn") : "fail",
     summary: hasRadiances
-      ? `empyrean + rad-convert + rx9060xt-serve.sh present${hasTune ? " (gfx1200 tune cached)" : " (tune file missing)"}`
+      ? `empyrean + rad-convert + rx9060xt-serve.sh present${tuneNote || " (tune file missing)"}`
       : "Missing Empyrean binary or rx9060xt-serve.sh",
     fixHint: hasRadiances
-      ? hasTune
+      ? !gpuFact.present || tuneHit
         ? undefined
-        : `Run rad-tune or check ${PATHS.deployDir}`
+        : `Run rad-tune for ${gpuFact.model} — kernels run untuned until <RADIANCE_HOME>/tune/ has a matching file.`
       : `Rebuild Empyrean at ${PATHS.radianceRoot}`,
   })
 
@@ -3605,31 +3657,37 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
   checks.push({
     id: "model-drives",
     category: "Model Storage",
-    status: roots.length >= 2 ? "pass" : roots.length === 1 ? "warn" : "fail",
+    /* One root is a normal all-local install, not a warning — only zero roots (or
+     * presets whose containers are missing everywhere) deserves noise. */
+    status: roots.length >= 1 ? "pass" : "fail",
     summary: `${roots.length} model root(s) mounted (${tunedCount} presets, ${extraRadCount} extra .rad, ${sources.length} convert sources)`,
     fixHint:
-      roots.length >= 2
+      roots.length >= 1
         ? undefined
-        : "Mount your model SSD(s) or set RADIANCE_RAD_DIR / RADIANCE_MODEL_DIRS so presets and conversion sources are visible.",
+        : "No model roots found — set RADIANCE_RAD_DIR / RADIANCE_MODEL_DIRS or mount a drive with .rad containers.",
   })
 
   // 3. GPU VRAM & competing inference ports
   const usedGB = (tel.vramUsedBytes / 1024 ** 3).toFixed(2)
   const totalGB = (tel.vramTotalBytes / 1024 ** 3).toFixed(2)
   const [p8097, p8098, p8099] = await Promise.all([isPortListening(8097), isPortListening(8098), isPortListening(8099)])
+  /* A busy 8098 that answers /health with the fleet shape is our own server the
+   * telemetry missed — not a competitor. */
+  const fleetHealthOk = !tel.serverRunning && p8098 ? await probeFleetHealth(8098) : false
+  const fleetUp = tel.serverRunning || fleetHealthOk
   const competing: string[] = []
   if (p8097) competing.push("8097 (llama-router)")
   if (p8099) competing.push("8099 (rxinfer)")
-  if (p8098 && !tel.serverRunning) competing.push("8098 (unknown process)")
-  const vramHighIdle = !tel.serverRunning && tel.vramUsedBytes > 3.8 * 1024 ** 3
+  if (p8098 && !fleetUp) competing.push("8098 (unknown process)")
+  const vramHighIdle = !fleetUp && tel.vramUsedBytes > 3.8 * 1024 ** 3
   checks.push({
     id: "gpu-vram-ports",
     category: "GPU & Ports",
     status: competing.length > 0 || vramHighIdle ? "warn" : "pass",
-    summary: `AMD GPU VRAM ${usedGB}/${totalGB} GB · Port ${cfg.port || 8098} ${p8098 ? (tel.serverRunning ? "active (Empyrean)" : "busy") : "free"}${competing.length ? ` · Other active: ${competing.join(", ")}` : ""}`,
+    summary: `AMD GPU VRAM ${usedGB}/${totalGB} GB · Port ${cfg.port || 8098} ${p8098 ? (fleetUp ? "active (Empyrean)" : "busy") : "free"}${competing.length ? ` · Other active: ${competing.join(", ")}` : ""}`,
     fixHint:
       competing.length > 0
-        ? "Stop competing local servers (rxinfer stop / systemctl --user stop llama-router) before starting large 64K models like Qwen 3.8 27B or Qwen 4."
+        ? "Something else owns those ports — `ss -ltnp` shows the pids; stop them before starting large 64K+ models."
         : vramHighIdle
           ? "Check GPU processes with rocm-smi before launching a 14+ GB model."
           : undefined,
@@ -3680,9 +3738,11 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
   }
 
   // 3c. KV cache backing — the exact starvation that made long prompts OOM while
-  // the server reported healthy. Only assessable against a live server.
+  // the server reported healthy. Only assessable against a live server. fleetUp
+  // includes the /health probe result so a telemetry-missed fleet doesn't read
+  // as "not running" next to a busy port (upstream report §9 contradiction).
   {
-    if (tel.serverRunning && tel.liveStats && tel.liveStats.kvTokensTotal > 0) {
+    if (fleetUp && tel.liveStats && tel.liveStats.kvTokensTotal > 0) {
       const cap = assessKvCapacity(tel.liveStats, tel.loadedMaxCtx)
       checks.push({
         id: "kv-capacity",
@@ -3696,12 +3756,14 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
               ? "Concurrent full-length sessions will OOM. Consider i4r KV dtype or fewer max-num-seqs."
               : undefined,
       })
-    } else if (tel.serverRunning) {
+    } else if (fleetUp) {
       checks.push({
         id: "kv-capacity",
         category: "KV Cache Headroom",
         status: "warn",
-        summary: "server running but KV capacity stats unavailable — cannot verify backing",
+        summary: fleetHealthOk && !tel.serverRunning
+          ? "server answering /health but telemetry hasn't attached — KV capacity stats unavailable"
+          : "server running but KV capacity stats unavailable — cannot verify backing",
         fixHint: "Check /stats on the server; older empyrean builds may not expose kv_tokens_total.",
       })
     } else {
@@ -3748,13 +3810,13 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
   // Warn rather than fail — keyless LAN is a legitimate deliberate choice for a trusted
   // network, but it must never be invisible.
   {
-    const exposed = tel.serverRunning && tel.serverHost && tel.serverHost !== "127.0.0.1" && tel.serverHost !== "::1" && tel.serverHost !== "localhost"
+    const exposed = fleetUp && tel.serverHost && tel.serverHost !== "127.0.0.1" && tel.serverHost !== "::1" && tel.serverHost !== "localhost"
     const keyed = Boolean(resolveRadianceApiKey(cfg.apiKey))
     checks.push({
       id: "bind-auth",
       category: "Endpoint Exposure",
-      status: !tel.serverRunning ? "pass" : !exposed ? "pass" : keyed ? "pass" : "warn",
-      summary: !tel.serverRunning
+      status: !fleetUp ? "pass" : !exposed ? "pass" : keyed ? "pass" : "warn",
+      summary: !fleetUp
         ? "server not running — no endpoint exposed"
         : !exposed
           ? `bound to ${tel.serverHost || "loopback"} — not network-reachable`
