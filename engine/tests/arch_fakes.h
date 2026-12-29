@@ -372,9 +372,11 @@ extern "C" int rad_declare_logits(RadBuilder* b, rad_buf logits) {
     return RAD_OK;
 }
 
-/* Scored steps' hidden rows and head table, recorded for the tests. */
+/* Scored steps' hidden rows and head table, recorded for the tests. RAD_NULL_HANDLE
+ * table is legal — hidden-state-only readout on quantized-lm_head plugins
+ * (Builder::declare_scores accepts it; the fake must not be stricter than the core). */
 extern "C" int rad_declare_scores(RadBuilder* b, rad_buf hidden, rad_weight table) {
-    if (!b || !hidden || !table) return RAD_E_INVAL;
+    if (!b || !hidden) return RAD_E_INVAL;
     b->score_hidden = hidden;
     b->score_table = table;
     return RAD_OK;
