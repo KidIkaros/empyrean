@@ -1,7 +1,6 @@
-/* The vision-only extension, for Gemma 4 MoE and Inkling 2. The base container supplies the entire
- * decoder and drafter. The architecture's checkpoint maps are used only for the new encoder
- * weights, which are the checkpoint's bf16 tensors (an Inkling 2 tower's q and k rows permuted by
- * its row-piece maps). */
+/* The vision-only extension, for Gemma 4 MoE, Inkling 2, and Qwen 4 MoE. The base container
+ * supplies the entire decoder and drafter. The architecture's checkpoint maps (or a matching .rad
+ * donor container's `v.*` entries) supply the new encoder weights. */
 #include "iface.h"
 #include "format/checkpoint.h"
 #include "format/quantise.h"
@@ -27,10 +26,12 @@ namespace {
 
 bool vision_metadata(std::string_view k) {
     return (k.starts_with("vision_config.") && k != "vision_config._name_or_path") ||
-           k.starts_with("processor.image_processor.") ||
-           k.starts_with("processor.video_processor.") ||
+           k.starts_with("processor.") ||
+           k.starts_with("preprocessor.") ||
+           k.starts_with("video_preprocessor.") ||
            k == "vision_soft_tokens_per_image" || k == "image_token_id" ||
            k == "video_token_id" || k == "boi_token_id" || k == "eoi_token_id" ||
+           k == "vision_start_token_id" || k == "vision_end_token_id" ||
            k == "text_config.use_bidirectional_attention" || k == "use_bidirectional_attention";
 }
 
@@ -64,7 +65,8 @@ struct PendingOutput {
 
 struct VisionJob {
     RadWriter::Weight weight;
-    const RadFileEntry* base = nullptr;
+    const RadFile* src_rad = nullptr;
+    const RadFileEntry* src_entry = nullptr;
     const CkptWeight* vision = nullptr;
     int64_t index = -1;
 };
@@ -108,41 +110,99 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
     /* The families this tool extends, each with its tower's vision_config.model_type. */
     const std::string arch = base.str(h.arch_id);
     const bool inkling = arch == "inkling2";
-    const char* tower = inkling ? "inkling2_vision" : "gemma4_vision";
-    if ((arch != "gemma4" && !inkling) || *base.str(h.quant) ||
+    const bool qwen4 = arch == "qwen4exp";
+    const bool donor_is_rad = input.ends_with(".rad");
+    const char* tower = inkling ? "inkling2_vision"
+                                : (qwen4 ? "qwen4_moe_vision" : "gemma4_vision");
+    if ((arch != "gemma4" && !inkling && !qwen4) || *base.str(h.quant) ||
         *base.get_s("radiance.encoder", "") || !base.vocab()) {
-        RAD_ERR("--add-vision requires a text-only gemma4 MoE or inkling2 container with its "
-                "original vocab");
+        RAD_ERR("--add-vision requires a text-only gemma4 MoE, inkling2 or qwen4exp container "
+                "with its original vocab");
         return RAD_E_UNSUPPORTED;
     }
+
     Checkpoint ck;
-    if (!config_dir.empty()) ck.set_meta_dir(config_dir);
-    RAD_TRY(ck.open(input));
-    const MetaOwn& source = ck.meta();
-    /* Inkling 2 ships its experts NVFP4 and MXFP8 (the source states a quant); its tower is bf16
-     * all the same, which `provide` below insists on, weight by weight. */
-    if (ck.is_gguf() || source.arch != arch || (!source.quant.empty() && !inkling) ||
-        source.m.n_expert <= 0 ||
-        std::string_view(rad_meta_gets(&source.m, "vision_config.model_type", "")) != tower) {
-        RAD_ERR("--add-vision requires a %s safetensors source with %s config",
-                inkling ? "Inkling 2" : "Gemma 4 MoE", tower);
-        return RAD_E_UNSUPPORTED;
+    RadFile donor;
+    const RadModelMeta* source_m = nullptr;
+    std::string source_quant;
+    std::vector<std::string> donor_meta_keys;
+    std::vector<std::string> donor_meta_vals;
+    if (donor_is_rad) {
+        RAD_TRY(donor.open(input.c_str()));
+        const RadFileHeader& dh = donor.header();
+        const std::string darch = donor.str(dh.arch_id);
+        if (darch != arch ||
+            std::string_view(donor.get_s("vision_config.model_type", "")) != tower) {
+            RAD_ERR("--add-vision: donor .rad must have arch '%s' and vision_config.model_type '%s'",
+                    arch.c_str(), tower);
+            return RAD_E_UNSUPPORTED;
+        }
+        donor_meta_keys.reserve((size_t)donor.meta_count());
+        donor_meta_vals.reserve((size_t)donor.meta_count());
+        for (int64_t i = 0; i < donor.meta_count(); ++i) {
+            const RadFileKV& kv = donor.meta_at(i);
+            donor_meta_keys.emplace_back(donor.str(kv.key));
+            donor_meta_vals.emplace_back(meta_value(donor, kv));
+        }
+    } else {
+        if (!config_dir.empty()) ck.set_meta_dir(config_dir);
+        RAD_TRY(ck.open(input));
+        const MetaOwn& source = ck.meta();
+        /* Inkling 2 ships its experts NVFP4 and MXFP8 (the source states a quant); its tower is bf16
+         * all the same, which `provide` below insists on, weight by weight. */
+        if (ck.is_gguf() || source.arch != arch || (!source.quant.empty() && !inkling) ||
+            source.m.n_expert <= 0 ||
+            std::string_view(rad_meta_gets(&source.m, "vision_config.model_type", "")) != tower) {
+            RAD_ERR("--add-vision requires a %s safetensors source with %s config",
+                    inkling ? "Inkling 2" : (qwen4 ? "Qwen 4 MoE" : "Gemma 4 MoE"), tower);
+            return RAD_E_UNSUPPORTED;
+        }
+        source_m = &source.m;
+        source_quant = source.quant;
     }
 
     MetaOwn meta;
     meta.arch = base.str(h.arch_id);
     meta.name = base.str(h.model_name);
-    meta.m = source.m;
-    for (const auto& [key, expected] : std::initializer_list<std::pair<const char*, int64_t>>{
-             {"n_layers", source.m.n_layers}, {"n_embd", source.m.n_embd},
-             {"n_head", source.m.n_head}, {"n_head_kv", source.m.n_head_kv},
-             {"head_dim", source.m.head_dim}, {"n_ff", source.m.n_ff},
-             {"n_vocab", source.m.n_vocab}, {"n_expert", source.m.n_expert}}) {
+    if (source_m) meta.m = *source_m;
+    const auto read_base_i = [&](const char* key, int64_t* out_v) {
+        return base.get_i(key, out_v) && *out_v > 0;
+    };
+    for (const char* key : {"n_layers", "n_embd", "n_head", "n_head_kv",
+                            "head_dim", "n_ff", "n_vocab", "n_expert"}) {
         int64_t n = 0;
-        if (!base.get_i(key, &n) || n <= 0 || n != expected) {
-            RAD_ERR("--add-vision: base and source have different or missing '%s'", key);
+        if (!read_base_i(key, &n)) {
+            RAD_ERR("--add-vision: base is missing '%s'", key);
             return RAD_E_INVAL;
         }
+        int64_t expected = 0;
+        if (donor_is_rad) {
+            if (!donor.get_i(key, &expected) || expected != n) {
+                RAD_ERR("--add-vision: base and donor .rad have different or missing '%s'", key);
+                return RAD_E_INVAL;
+            }
+        } else {
+            if (std::strcmp(key, "n_layers") == 0) expected = source_m->n_layers;
+            else if (std::strcmp(key, "n_embd") == 0) expected = source_m->n_embd;
+            else if (std::strcmp(key, "n_head") == 0) expected = source_m->n_head;
+            else if (std::strcmp(key, "n_head_kv") == 0) expected = source_m->n_head_kv;
+            else if (std::strcmp(key, "head_dim") == 0) expected = source_m->head_dim;
+            else if (std::strcmp(key, "n_ff") == 0) expected = source_m->n_ff;
+            else if (std::strcmp(key, "n_vocab") == 0) expected = source_m->n_vocab;
+            else if (std::strcmp(key, "n_expert") == 0) expected = source_m->n_expert;
+            if (n != expected) {
+                RAD_ERR("--add-vision: base and source have different or missing '%s'", key);
+                return RAD_E_INVAL;
+            }
+        }
+        if (std::strcmp(key, "n_layers") == 0) meta.m.n_layers = (int32_t)n;
+        else if (std::strcmp(key, "n_embd") == 0) meta.m.n_embd = (int32_t)n;
+        else if (std::strcmp(key, "n_head") == 0) meta.m.n_head = (int32_t)n;
+        else if (std::strcmp(key, "n_head_kv") == 0) meta.m.n_head_kv = (int32_t)n;
+        else if (std::strcmp(key, "head_dim") == 0) meta.m.head_dim = (int32_t)n;
+        else if (std::strcmp(key, "n_ff") == 0) meta.m.n_ff = (int32_t)n;
+        else if (std::strcmp(key, "n_vocab") == 0) meta.m.n_vocab = (int32_t)n;
+        else if (std::strcmp(key, "n_expert") == 0) meta.m.n_expert = (int32_t)n;
     }
     /* Inkling 2's config states no trained context (the container holds 0); the declare below
      * only needs a positive one to size its buffers. */
@@ -163,18 +223,20 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
         }
         if (std::strcmp(key, "radiance.encoder")) meta.kv(key, meta_value(base, kv));
     }
+    const auto& src_keys = donor_is_rad ? donor_meta_keys : ck.meta().keys;
+    const auto& src_vals = donor_is_rad ? donor_meta_vals : ck.meta().vals;
     std::vector<size_t> added_meta;
-    for (size_t i = 0; i < source.keys.size(); ++i) {
-        const std::string& key = source.keys[i];
+    for (size_t i = 0; i < src_keys.size(); ++i) {
+        const std::string& key = src_keys[i];
         if (!vision_metadata(key)) continue;
         const char* old = meta.get(key);
-        if (old && source.vals[i] != old) {
+        if (old && src_vals[i] != old) {
             RAD_ERR("--add-vision: metadata '%s' differs between the base and vision source",
                     key.c_str());
             return RAD_E_INVAL;
         }
         if (!old) {
-            meta.kv(key, source.vals[i]);
+            meta.kv(key, src_vals[i]);
             added_meta.push_back(i);
         }
     }
@@ -210,10 +272,21 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
     ctx.scope = "";
 
     const auto stored = rad_container_sources(base);
+    const auto donor_stored = donor_is_rad ? rad_container_sources(donor) : WeightSourceFn{};
     const RadEncoding bf16 = rad_enc_plain(RAD_BF16);
     std::map<std::string, CkptWeight> vision;
     auto provide = [&](const std::string& name, const Program& p, WeightSource* ws) {
         if (!name.starts_with("v.")) return stored(name, p, ws);
+        if (donor_is_rad) {
+            const RadFileEntry* de = donor.find(name);
+            if (!de) return (int)RAD_E_NOTFOUND;
+            const RadEncoding denc = donor.encoding(*de);
+            if (!rad_enc_equal(&denc, &bf16)) {
+                RAD_ERR("--add-vision: donor '%s' must be BF16", name.c_str());
+                return (int)RAD_E_FORMAT;
+            }
+            return donor_stored(name, p, ws);
+        }
         auto it = vision.find(name);
         if (it == vision.end()) {
             CkptWeight cw;
@@ -266,7 +339,7 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
         }
         std::copy_n(e.shape, RAD_MAX_RANK, w.shape);
         w.layer = e.layer; w.expert = e.expert; w.slot = e.slot;
-        jobs.push_back({std::move(w), &e});
+        jobs.push_back({std::move(w), &base, &e});
     }
     for (size_t i = 1; i < prog.weights.size(); ++i) {
         const WeightInfo& w = prog.weights[i];
@@ -285,6 +358,30 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
             }
             continue;
         }
+        if (donor_is_rad) {
+            const RadFileEntry* de = donor.find(w.source);
+            const auto numel = [](const int64_t* s, uint32_t r) {
+                int64_t n = 1;
+                for (uint32_t k = 0; k < r; ++k) n *= s[k];
+                return n;
+            };
+            const bool shape_ok = de && w.enc_known &&
+                ((de->rank == w.decl.rank &&
+                  std::equal(de->shape, de->shape + de->rank, w.decl.shape)) ||
+                 (numel(de->shape, de->rank) == numel(w.decl.shape, w.decl.rank) &&
+                  w.decl.rank > 0 && de->rank > 0 && de->shape[0] == w.decl.shape[0]));
+            if (!shape_ok) {
+                RAD_ERR("--add-vision: donor missing or wrong shape for '%s'", w.source.c_str());
+                return de ? RAD_E_SHAPE : RAD_E_NOTFOUND;
+            }
+            const auto& g = w.decl.group;
+            RadWriter::Weight new_weight{w.source, donor.str(de->quantizer), donor.str(de->options),
+                                           donor.encoding(*de), de->rank};
+            std::copy_n(de->shape, RAD_MAX_RANK, new_weight.shape);
+            new_weight.layer = g.layer; new_weight.expert = g.expert; new_weight.slot = g.slot;
+            jobs.push_back({std::move(new_weight), &donor, de, nullptr});
+            continue;
+        }
         const auto it = vision.find(w.source);
         const CkptWeight* cw = it == vision.end() ? nullptr : &it->second;
         if (!cw || !w.enc_known || cw->rank != w.decl.rank ||
@@ -296,7 +393,7 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
         RadWriter::Weight new_weight{w.source, "", "", cw->enc, cw->rank};
         std::copy_n(cw->shape, RAD_MAX_RANK, new_weight.shape);
         new_weight.layer = g.layer; new_weight.expert = g.expert; new_weight.slot = g.slot;
-        jobs.push_back({std::move(new_weight), nullptr, cw});
+        jobs.push_back({std::move(new_weight), nullptr, nullptr, cw});
     }
     if (jobs.size() == (size_t)base.entry_count()) {
         RAD_ERR("--add-vision: the checkpoint has no vision weights the container lacks");
@@ -329,7 +426,17 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
         else if (kv.type == RAD_KV_F64) writer.meta_f(key, kv.v.f);
         else writer.meta_s(key, base.str(kv.v.s));
     }
-    for (size_t i : added_meta) writer.meta_s(source.keys[i], source.vals[i]);
+    for (size_t i : added_meta) {
+        if (donor_is_rad) {
+            const RadFileKV& kv = donor.meta_at((int64_t)i);
+            const char* k = donor.str(kv.key);
+            if (kv.type == RAD_P_INT) writer.meta_i(k, kv.v.i);
+            else if (kv.type == RAD_KV_F64) writer.meta_f(k, kv.v.f);
+            else writer.meta_s(k, donor.str(kv.v.s));
+        } else {
+            writer.meta_s(src_keys[i], src_vals[i]);
+        }
+    }
     writer.meta_s("radiance.encoder", prog.encoder_name);
     for (int64_t i = 0; i < base.profile_count(); ++i) {
         const RadFileProfile& p = base.profile()[i];
@@ -345,17 +452,18 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
     constexpr int64_t chunk = 4 << 20;
     std::vector<uint8_t> buf((size_t)chunk);
     for (const VisionJob& job : jobs) {
-        if (job.base) {
-            for (uint32_t k = 0; k < job.base->n_planes; ++k) {
-                const RadFilePlane& plane = base.plane(*job.base, (int)k);
+        if (job.src_rad && job.src_entry) {
+            const RadFile& src = *job.src_rad;
+            for (uint32_t k = 0; k < job.src_entry->n_planes; ++k) {
+                const RadFilePlane& plane = src.plane(*job.src_entry, (int)k);
                 if (writer.plane_bytes(job.index, (int)k) != (int64_t)plane.bytes)
                     return RAD_E_FORMAT;
                 for (int64_t off = 0; off < (int64_t)plane.bytes; off += chunk) {
                     const int64_t n = std::min(chunk, (int64_t)plane.bytes - off);
-                    RAD_TRY(base.read_at(buf.data(), n, plane.offset + off));
+                    RAD_TRY(src.read_at(buf.data(), n, plane.offset + off));
                     RAD_TRY(writer.write_plane(job.index, (int)k, off, buf.data(), n));
                 }
-                base.drop_range(plane.offset, plane.bytes);
+                src.drop_range(plane.offset, plane.bytes);
             }
         } else {
             const CkptWeight& cw = *job.vision;

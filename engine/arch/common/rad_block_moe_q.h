@@ -1996,7 +1996,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         !c.calib && rad_op_declared(b, "moe_gemm_q_gated")) {
         const Cohort& co = cohorts[0];
         const char* const dtype = edtype_of(co, 0);
-        if (dtype && !std::strcmp(dtype, "i8a8h")) {
+        /* served8 is "i8a8h" for BOTH plain rotated int8 (fmt 10) and IQR trellis (fmt 11) —
+         * the dtype string cannot tell them apart, but the fusion kernel reads only plain int8
+         * planes. Require fmt 10 exactly (the same test the CPU-tail binding above uses); trellis
+         * gate_up falls back to the unfused op_gu + gq_exp pair, which moe_gemm_iqr serves. */
+        if (dtype && !std::strcmp(dtype, "i8a8h") && co.s[0].f == 10) {
             const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
             const RadParam pg[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * wq[0]),
                                     RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),

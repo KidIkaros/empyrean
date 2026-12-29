@@ -1,0 +1,35 @@
+# museglimmer-30b-puli-u3.recipe -- Puli 1.5 (ternary-derived muse) computed-trellis IQR trunk
+# at u3, sized for full VRAM residency on a 16 GiB card. Derived from museglimmer-30b-iq4r-v4
+# with trunk codes dropped u4->u3 (tcq_gain 1.12->1.08 per the dflash u3 lines) and the
+# calibration refs stripped: puli's weights are already ternary-derived low-entropy, and the
+# first pass measures honest nearest-round trellis quality before committing to an
+# overnight-class calibration capture.
+#
+# Convert from the decoded puli bf16 tree and local DFlash2:
+#   rad-convert <puli-bf16> \
+#       --draft-model <Muse-Glimmer-30B-DFlash2> \
+#       --tokenizer <puli-bf16>/tokenizer.json \
+#       --chat-template <puli-bf16>/chat_template.jinja \
+#       --recipe data/recipes/museglimmer-30b-puli-u3.recipe \
+#       --set quantization_config.quant_method=compressed-tensors \
+#       -o puli-15-abliterated-u3-df2.rad
+#
+# Trunk u3 trellis everywhere: the sizing target is ~10.5 GiB of trunk so the dense model
+# stays VRAM-resident (unlike the u4 build's PCIe exile). Embedding/head/norms match no rule
+# and stay as converted (bf16); the head is where deep quant hurts most.
+
+blk.*.attn_q.weight       gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.attn_gate.weight    gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.attn_k.weight       gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=128  block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.attn_v.weight       gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=128  block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.attn_output.weight  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 group=128 scale=bf16 dyn=1 transform=fwht128 tcq_gain=1.08 damp=0.01
+blk.*.ffn_gate_up.weight  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=512  block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.ffn_down.weight     gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256  block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+
+dflash.fc.weight                          gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.attn_q.weight                 gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.attn_k.weight                 gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.attn_v.weight                 gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.attn_output.weight            gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.ffn_gate_up.weight            gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.ffn_down.weight               gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01

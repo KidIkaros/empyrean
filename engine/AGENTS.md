@@ -55,6 +55,12 @@
 - KV demand is worst-case `ctx × max-num-seqs` full sessions — the server provisions exactly
   that (135104 tokens for 2×64K).
 - `prefix-cache-save` without `prefix-cache-mib` saves nothing (server warns).
+- IOMMU: the CPU is Intel i5-14400F — `amd_iommu=off` on the old cmdline was a dead no-op,
+  so DMA translation stayed active (DMA-FQ groups; measured 10-21% prefill cost on
+  host-pooled MoEs). Fixed 2026-12-24 in /etc/default/grub: `intel_iommu=off` replaces it
+  (backup /etc/default/grub.bak-20261224). VERIFIED post-reboot same day: zero iommu_groups,
+  engine reports `iommu off`, FINDINGS clean (0 warnings), vision-probe eff 81 tok/s,
+  cold load 92s (was 155s). If VFIO/VM passthrough is ever needed, switch to `iommu=pt`.
 
 ## Prefix-cache persistence semantics (verified 2026-12-15 by kill -9 testing)
 
