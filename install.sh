@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${HOME}/.local"
 DRY_RUN=0
 SKIP_BUILD=0
+STRIP_BINS=0
 NO_SERVICE=0
 
 usage() {
@@ -19,9 +20,13 @@ Usage:
 Options:
   --dry-run        Print planned actions without making any changes
   --skip-build     Skip CMake/HIP engine build (useful if already built)
+  --strip          Strip debug symbols from the built engine binaries (smaller release)
   --no-service     Do not install or enable the systemd --user service
   --prefix <dir>   Install CLI launcher into <dir>/bin (default: ~/.local)
   -h, --help       Show this help
+
+Update: re-run ./install.sh from the repo (existing fleet.yaml and service are kept).
+Uninstall: remove the wrapper, desktop entry, and systemd unit listed at the end of a run.
 EOF
 }
 
@@ -29,6 +34,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
+    --strip) STRIP_BINS=1; shift ;;
     --no-service) NO_SERVICE=1; shift ;;
     --prefix) PREFIX="$2"; shift 2 ;;
     --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
@@ -117,13 +123,26 @@ detect_gfx() {
 GFX_TARGET="$(detect_gfx)"
 echo "  Detected GPU target : ${GFX_TARGET:-unknown (CMake auto-detect)}"
 
+# Disk-space check: the engine build is ~17 GB and model weights need real headroom.
+DISK_AVAIL_GIB=$(df -Pk "$REPO_ROOT" 2>/dev/null | awk 'NR==2 { printf "%d", $4 / 1024 / 1024 }' || true)
+if [[ -n "${DISK_AVAIL_GIB:-}" ]]; then
+  echo "  Free disk (repo)     : ${DISK_AVAIL_GIB} GiB"
+  if [[ "$SKIP_BUILD" -eq 0 && "$DISK_AVAIL_GIB" -lt 5 ]]; then
+    echo "ERROR: only ${DISK_AVAIL_GIB} GiB free at $REPO_ROOT — need at least 5 GiB for the engine build." >&2
+    exit 1
+  fi
+  if [[ "$SKIP_BUILD" -eq 0 && "$DISK_AVAIL_GIB" -lt 25 ]]; then
+    echo "WARN: only ${DISK_AVAIL_GIB} GiB free — the engine build is ~17 GB and model weights need more."
+  fi
+fi
+
 # 3. Build engine (HIP)
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   BUILD_DIR="$REPO_ROOT/engine/build"
   echo "==> Building Empyrean engine in $BUILD_DIR ..."
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  [dry-run] cmake -S $REPO_ROOT/engine -B $BUILD_DIR -G Ninja -DRADIANCE_HIP=ON ${GFX_TARGET:+-DCMAKE_HIP_ARCHITECTURES=$GFX_TARGET}"
-    echo "  [dry-run] cmake --build $BUILD_DIR --target radiance -j$(nproc)"
+    echo "  [dry-run] cmake --build $BUILD_DIR --target radiance rad-convert rad-tune rad-autotune rad-info -j$(nproc)"
   else
     CMAKE_ARGS=(-S "$REPO_ROOT/engine" -B "$BUILD_DIR" -G Ninja -DRADIANCE_HIP=ON)
     [[ -n "$GFX_TARGET" ]] && CMAKE_ARGS+=(-DCMAKE_HIP_ARCHITECTURES="$GFX_TARGET")
@@ -135,18 +154,33 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
       echo "  Using ROCm prefix     : $ROCM_PREFIX"
     fi
     cmake "${CMAKE_ARGS[@]}"
-    cmake --build "$BUILD_DIR" --target radiance -j"$(nproc)"
+    cmake --build "$BUILD_DIR" --target radiance rad-convert rad-tune rad-autotune rad-info -j"$(nproc)"
   fi
 else
   echo "==> Skipping engine build (--skip-build)"
 fi
 
+# 3b. Optional release strip: debug info is most of the ~370 MB per binary.
+if [[ "$STRIP_BINS" -eq 1 ]]; then
+  if command -v strip >/dev/null 2>&1; then
+    echo "==> Stripping engine binaries ..."
+    for bin in empyrean radiance rad-convert rad-tune rad-autotune rad-info; do
+      target="$REPO_ROOT/engine/build/bin/$bin"
+      if [[ -f "$target" ]]; then
+        run strip --strip-unneeded "$target"
+      fi
+    done
+  else
+    echo "WARN: --strip requested but 'strip' was not found; binaries left unstripped."
+  fi
+fi
+
 # 4. Install TUI / CLI dependencies
 echo "==> Installing operator CLI dependencies ..."
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "  [dry-run] npm --prefix $REPO_ROOT/tui install"
+  echo "  [dry-run] npm --prefix $REPO_ROOT/tui ci"
 else
-  npm --prefix "$REPO_ROOT/tui" install
+  npm --prefix "$REPO_ROOT/tui" ci --no-audit --no-fund
 fi
 
 # Native mesh/tunnel binary — the TUI warns "empyrean-mesh binary not found" when
@@ -174,7 +208,15 @@ else
   cat > "$WRAPPER" <<EOF
 #!/bin/sh
 # empyrean — Empyrean Studio & fleet CLI launcher
-exec node --no-warnings "$REPO_ROOT/tui/src/index.ts" "\$@"
+# Repo path baked at install time. If the checkout moves, re-run install.sh or set EMP_REPO_ROOT.
+REPO="\${EMP_REPO_ROOT:-$REPO_ROOT}"
+ENTRY="\$REPO/tui/src/index.ts"
+if [ ! -f "\$ENTRY" ]; then
+  echo "empyrean: CLI entry not found at \$ENTRY" >&2
+  echo "Re-run install.sh from the empyrean checkout, or set EMP_REPO_ROOT to it." >&2
+  exit 1
+fi
+exec node --no-warnings "\$ENTRY" "\$@"
 EOF
   chmod +x "$WRAPPER"
 fi
@@ -239,7 +281,14 @@ fi
 
 echo ""
 echo "Done! Quickstart:"
+echo "  empyrean init                              # guided onboarding wizard"
 echo "  empyrean                                   # open Empyrean Studio"
 echo "  empyrean doctor                            # verify GPU, IOMMU, swap, & ports"
 echo "  empyrean add <hf-org/repo-or-local-path>   # add, convert & auto-tune a model"
 echo "  curl -fsSL http://${HOST_SHORT}.local:8098/connect.sh | bash   # pair another workstation"
+echo ""
+echo "Update  : re-run ./install.sh (keeps fleet.yaml and the service)."
+echo "Uninstall: rm -f $WRAPPER $DESKTOP_FILE"
+echo "           systemctl --user disable --now empyrean-fleet.service 2>/dev/null || true"
+echo "           rm -f $UNIT_FILE && systemctl --user daemon-reload"
+echo "           (fleet.yaml and model files are never deleted by this installer)"

@@ -204,6 +204,16 @@ public:
     bool detach(const std::string& name, int wait_ms);
 
     Activity activity(const std::string& name) const;
+    /* One consistent copy of every model's view for status builders: one lock hold instead of
+     * one per model and per field. Formatting happens outside the lock. */
+    struct ModelView {
+        std::string    name;
+        Activity       activity;
+        std::string    capabilities;
+        std::map<std::string, int64_t> adapter_leases;
+        bool           virtual_id = false;
+    };
+    std::vector<ModelView> snapshot() const;
     /* The leases a model's name now holds under the name `name:adapter` (the tail a request put
      * after the colon). 0 when nothing runs under that suffix and 0 for a model that serves no
      * adapter of that name: the Front counts names, and an unasked name has none. */

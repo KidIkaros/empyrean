@@ -51,6 +51,7 @@ function CopyBtn({ text, label }: { text: string; label?: string }) {
   return (
     <button
       type="button"
+      data-sakuga="copy"
       title={label ?? "Copy"}
       aria-label={label ?? "Copy"}
       className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
@@ -142,6 +143,7 @@ function ThinkingBlock({ reasoning, active }: { reasoning: string; active: boole
     <div className="mb-2 overflow-hidden rounded-lg border border-border/70 bg-muted/25">
       <button
         type="button"
+        aria-expanded={open}
         onClick={() => setOpen(!open)}
         className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
       >
@@ -209,6 +211,16 @@ export function ChatPage({ initialModel }: { initialModel: string | null }) {
     () => models.find((m) => m.id === selectedModel),
     [models, selectedModel],
   )
+  const loadedOthers = useMemo(
+    () => models.filter((m) => m.id !== selectedModel && m.state === "resident"),
+    [models, selectedModel],
+  )
+  const otherActiveWork = useMemo(
+    () => models.reduce((a, m) => a + (m.id === selectedModel ? 0 : (m.in_flight ?? 0) + (m.waiting ?? 0)), 0),
+    [models, selectedModel],
+  )
+  const switchingAway = !!currentModel && currentModel.state !== "resident" && loadedOthers.length > 0
+  const switchBlocked = switchingAway && otherActiveWork > 0
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: streaming ? "auto" : "smooth", block: "end" })
@@ -242,6 +254,10 @@ export function ChatPage({ initialModel }: { initialModel: string | null }) {
     if (!prompt || streaming) return
     if (!selectedModel) {
       setGlobalError("Select a model first.")
+      return
+    }
+    if (switchBlocked) {
+      setGlobalError("Another model has active work. Wait for it to finish before switching models.")
       return
     }
     setGlobalError(null)
@@ -452,6 +468,7 @@ export function ChatPage({ initialModel }: { initialModel: string | null }) {
                 >
                   <button
                     type="button"
+                    aria-current={t.id === activeId ? "true" : undefined}
                     className="min-w-0 flex-1 truncate text-left"
                     onClick={() => {
                       setActiveId(t.id)
@@ -538,6 +555,24 @@ export function ChatPage({ initialModel }: { initialModel: string | null }) {
                 : ""}
               {tier === "usb" ? " · USB SSD cold load takes longer than NVMe" : ""}
             </span>
+          </div>
+        )}
+
+        {switchingAway && (
+          <div className={cn(
+            "border-b px-4 py-2 text-xs",
+            switchBlocked ? "border-warn/45 bg-warn/10 text-warn" : "border-border/70 bg-muted/40 text-muted-foreground",
+          )}>
+            <div className="font-medium">
+              {switchBlocked
+                ? `Wait for active work before switching to ${displayNameOf(currentModel!)}`
+                : `Sending will ask the fleet to load ${displayNameOf(currentModel!)}`}
+            </div>
+            <div className="mt-0.5 leading-relaxed">
+              {switchBlocked
+                ? `${otherActiveWork} request${otherActiveWork === 1 ? " is" : "s are"} in flight or waiting on another loaded model. Sending is paused so that work is not interrupted.`
+                : "Loaded models may stop to make room. Open chats and other apps using them can pause."}
+            </div>
           </div>
         )}
 
@@ -667,7 +702,7 @@ export function ChatPage({ initialModel }: { initialModel: string | null }) {
                 Stop
               </Button>
             ) : (
-              <Button type="submit" className="h-11 px-4" disabled={!input.trim() || !selectedModel}>
+              <Button type="submit" className="h-11 px-4" disabled={!input.trim() || !selectedModel || switchBlocked} title={switchBlocked ? "Wait for active requests on the loaded model to finish" : undefined}>
                 <Send className="size-4" />
                 Send
               </Button>

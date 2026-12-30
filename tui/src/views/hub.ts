@@ -179,7 +179,9 @@ export function renderHubView(
         id: "hub-mode-cycle",
         label: "m cycle",
         active: false,
-        onPress: () => handlers.onAction?.("hub-mode"),
+        onPress: () => {
+          handlers.onAction?.("hub-mode")
+        },
         disabled: false,
       })
     }

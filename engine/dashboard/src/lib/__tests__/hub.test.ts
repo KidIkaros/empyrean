@@ -7,6 +7,8 @@ import {
   pullCommandFor,
   searchHuggingFace,
   storageTierOf,
+  supportsHostKv,
+  VRAM_HEADROOM_FLOOR_GIB,
 } from "../hub"
 
 describe("storageTierOf", () => {
@@ -51,6 +53,32 @@ describe("estimateFit", () => {
   it("classifies huge dense BF16 as Stretch · Offload (never Too large)", () => {
     const res = estimateFit("org/model-120b-bf16", vram, host)
     expect(res.verdict).toBe("stretch")
+  })
+})
+
+describe("supportsHostKv", () => {
+  it("detects stream-capable architectures by plugin arch prefix", () => {
+    expect(supportsHostKv("qwen4exp")).toBe(true)
+    expect(supportsHostKv("qwen4")).toBe(true)
+    expect(supportsHostKv("glm5next")).toBe(true)
+    expect(supportsHostKv("ernie55")).toBe(true)
+    expect(supportsHostKv("hyv4flash")).toBe(true)
+    expect(supportsHostKv("raon1mini")).toBe(true)
+  })
+
+  it("falls back to family name hints when the arch is unknown", () => {
+    expect(supportsHostKv("org/qwen4-35b-a3b-disciplined-iq4r")).toBe(true)
+    expect(supportsHostKv("qwen3.8-flash-next")).toBe(true)
+    expect(supportsHostKv("org/glm-5.3-moe")).toBe(true)
+  })
+
+  it("rejects non-streaming architectures and empty input", () => {
+    expect(supportsHostKv("qwen35")).toBe(false)
+    expect(supportsHostKv("lfm3")).toBe(false)
+    expect(supportsHostKv("dense")).toBe(false)
+    expect(supportsHostKv("org/gemma-4-12b")).toBe(false)
+    expect(supportsHostKv(null)).toBe(false)
+    expect(supportsHostKv("")).toBe(false)
   })
 })
 
@@ -158,5 +186,15 @@ describe("estimateFit with measured bytes and arch truth", () => {
   it("measured oversize MoE beyond vram+host is the 3-tier verdict", () => {
     const fit = estimateFit("org/giant-moe", vram, host, 60 * 1024 ** 3, { isMoe: true })
     expect(fit.verdict).toBe("three_tier")
+  })
+
+  it("reserves the auto-tune VRAM headroom floor in the usable-VRAM budget", () => {
+    expect(VRAM_HEADROOM_FLOOR_GIB).toBe(1.5)
+    // 15.92 GiB card - 2.0 desktop - 1.5 headroom = 12.42 GiB usable.
+    // A 13 GiB dense model used to pass (13 <= 13.92) but cannot keep the floor.
+    const fit = estimateFit("org/dense-13gb", vram, host, 13 * 1024 ** 3, { isMoe: false })
+    expect(fit.verdict).toBe("stretch")
+    const fits = estimateFit("org/dense-12gb", vram, host, 12 * 1024 ** 3, { isMoe: false })
+    expect(fits.verdict).toBe("gpu")
   })
 })

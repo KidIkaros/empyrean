@@ -377,7 +377,7 @@ models:
 
   nanbeige-3b-iq8r-df2:
     model: /mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-rad/nanbeige-3b-iq8r-df2.rad
-    max-model-len: 131072
+    max-model-len: 196608
     max-num-seqs: 2
     kv-cache-dtype: i8
     metadata:

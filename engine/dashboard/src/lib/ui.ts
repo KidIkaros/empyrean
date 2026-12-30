@@ -30,10 +30,11 @@ export function setRange(s: number) { write("radiance.range", String(s)); range.
 export const useRange = () => useSyncExternalStore(range.subscribe, range.get)
 
 export type Tab = "performance" | "requests" | "sessions" | "details"
-export interface Route { model: string | null; tab: Tab; chat: boolean; chatModel: string | null; hub: boolean; settings: boolean; logs: boolean; access: boolean; setup: boolean }
+export interface Route { model: string | null; tab: Tab; chat: boolean; chatModel: string | null; hub: boolean; settings: boolean; logs: boolean; access: boolean; setup: boolean; data: boolean }
 const TABS: Tab[] = ["performance", "requests", "sessions", "details"]
-const emptyRoute: Route = { model: null, tab: "performance", chat: false, chatModel: null, hub: false, settings: false, logs: false, access: false, setup: false }
+const emptyRoute: Route = { model: null, tab: "performance", chat: false, chatModel: null, hub: false, settings: false, logs: false, access: false, setup: false, data: false }
 function parse(): Route {
+  if (location.hash.startsWith("#/data")) return { ...emptyRoute, data: true }
   if (location.hash.startsWith("#/setup")) return { ...emptyRoute, setup: true }
   if (location.hash.startsWith("#/settings")) return { ...emptyRoute, settings: true }
   if (location.hash.startsWith("#/logs")) return { ...emptyRoute, logs: true }
@@ -57,3 +58,9 @@ export const settingsHref = "#/settings"
 export const logsHref = "#/logs"
 export const accessHref = "#/access"
 export const setupHref = "#/setup"
+export const dataCenterHref = "#/data"
+export const hubJobsHref = "#/hub?tab=installs"
+/** Short label for the command palette shortcut, matching the host OS. */
+export function paletteShortcut(): string {
+  return typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K"
+}

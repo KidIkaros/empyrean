@@ -6,11 +6,14 @@ import { cn } from "@/lib/utils"
 import { displayNameOf, type NamedModel } from "../lib/names"
 import { loadingFraction, loadingText, type LoadProgressLike } from "../lib/progress"
 
-export function Kpi({ label, value, unit, detail, hint, className }: { label: string; value: ReactNode; unit?: string; detail?: ReactNode; hint?: string; className?: string }) {
+export function Kpi({ label, value, unit, detail, hint, icon, className }: { label: string; value: ReactNode; unit?: string; detail?: ReactNode; hint?: string; icon?: ReactNode; className?: string }) {
   return (
-    <div className={cn("flex min-w-0 flex-col gap-1 rounded-xl border bg-card px-4 py-3.5", className)}>
-      <span className="truncate text-xs font-medium text-muted-foreground" title={hint}>{label}</span>
-      <span className="num flex items-baseline gap-1 text-2xl leading-none font-semibold tracking-tight">
+    <div className={cn("kpi-card dash-card flex min-w-0 flex-col gap-1.5 rounded-xl bg-card px-4 py-3.5 ring-1 ring-foreground/10", className)}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs leading-snug font-medium text-muted-foreground" title={hint}>{label}</span>
+        {icon && <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary [&_svg]:size-3.5">{icon}</span>}
+      </div>
+      <span className="num flex items-baseline gap-1 text-[1.7rem] leading-none font-semibold tracking-tight">
         <span>{value}</span>
         {unit && <span className="text-sm font-normal text-muted-foreground">{unit}</span>}
       </span>
@@ -21,11 +24,11 @@ export function Kpi({ label, value, unit, detail, hint, className }: { label: st
 
 export function Panel({ title, description, action, children, className, flush }: { title?: ReactNode; description?: ReactNode; action?: ReactNode; children: ReactNode; className?: string; flush?: boolean }) {
   return (
-    <Card className={cn("min-w-0 gap-3 py-4 shadow-none", className)}>
+    <Card className={cn("min-w-0 gap-3 py-4", className)}>
       {(title || action) && (
         <CardHeader className="px-4">
-          <CardTitle className="text-sm font-medium">{title}</CardTitle>
-          {description && <CardDescription className="text-xs">{description}</CardDescription>}
+          <CardTitle className="text-sm font-semibold tracking-tight">{title}</CardTitle>
+          {description && <CardDescription className="text-xs leading-relaxed">{description}</CardDescription>}
           {action && <CardAction>{action}</CardAction>}
         </CardHeader>
       )}

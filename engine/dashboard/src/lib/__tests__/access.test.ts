@@ -84,14 +84,19 @@ describe("snippets", () => {
     expect(open.some((s) => s.label === "client env")).toBe(false)  /* keyless deployments have no key shape to teach */
   })
 
-  it("the openai url carries /v1, the anthropic one does not, and hermes uses /v1 with active alias", () => {
+  it("the openai url carries /v1, the anthropic one does not, and hermes uses a canonical-id placeholder", () => {
     const ss = snippets("http://192.168.1.40:8098", base)
     expect(ss.find((s) => s.label === "Pair workstation (1-cmd)")!.cmd).toBe("curl -fsSL http://192.168.1.40:8098/connect.sh | bash")
     expect(ss.find((s) => s.label === "Empyrean CLI connect")!.cmd).toBe("empyrean connect http://192.168.1.40:8098")
     expect(ss.find((s) => s.label === "OpenAI base URL")!.cmd).toBe("http://192.168.1.40:8098/v1")
     expect(ss.find((s) => s.label === "Anthropic base URL")!.cmd).toBe("http://192.168.1.40:8098")
     expect(ss.find((s) => s.label === "Hermes (omh)")!.cmd).toContain("http://192.168.1.40:8098/v1")
-    expect(ss.find((s) => s.label === "Hermes (omh)")!.cmd).toContain("-m active")
+    expect(ss.find((s) => s.label === "Hermes (omh)")!.cmd).toContain("-m <model-id>")
+  })
+
+  it("no client snippet tells the operator to use the removed active alias", () => {
+    const ss = snippets("http://192.168.1.40:8098", base)
+    expect(ss.some((s) => /\bactive\b/.test(s.cmd))).toBe(false)
   })
 
   it("adds mDNS .local endpoint when hostname is present on network reach", () => {

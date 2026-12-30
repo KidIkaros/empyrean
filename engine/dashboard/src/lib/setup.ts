@@ -128,6 +128,20 @@ export function pickPreferredBaseUrl(report: SetupReport): string {
   return `${location.origin}/v1`
 }
 
+/* Canonical model ids the setup page may wire a harness to. The fleet publishes canonical
+ * ids only — no role aliases — so the choices come straight from the installed list. */
+export function modelChoicesFor(models: Array<{ id: string }>): string[] {
+  return Array.from(new Set(models.map((m) => m.id).filter((id) => id.length > 0)))
+}
+
+/* Keep the operator's pick when the fleet still serves it; otherwise fall back to the
+ * first installed model, or the empty string when the fleet has none. */
+export function pickDefaultModel(report: SetupReport | null, requested: string): string {
+  const ids = report ? modelChoicesFor(report.installed_models) : []
+  if (requested && ids.includes(requested)) return requested
+  return ids[0] ?? ""
+}
+
 export function tierBadgeClass(tierId: string): string {
   if (tierId === "workstation" || tierId === "enthusiast")
     return "border-ok/40 bg-ok/10 text-ok"

@@ -78,6 +78,7 @@ rad_add_tool(rad-kbench    rad_kbench.cpp)
 target_sources(rad-kbench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kbench_timer.cpp)
 rad_add_tool(rad-tune     rad_tune.cpp)
 rad_add_tool(rad-autotune rad_autotune.cpp)
+rad_add_tool(rad-membw    rad_membw.cpp)
 
 # GBNF mask engine acceptance run: tests/gbnf_test.cpp's differential and latency suite against a
 # real tokenizer.json and chat template. It loads no plugin, and is not installed because it
@@ -114,7 +115,7 @@ endif()
 
 # rad-schemas matters most in an installed prefix: it needs only the four exports every kernel
 # plugin has, so it can debug an out-of-tree plugin the engine cannot load.
-install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-autotune rad-schemas rad-tokcheck rad-yaml
+install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-autotune rad-membw rad-schemas rad-tokcheck rad-yaml
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # rad-chatparse: the reply parser's acceptance run against a checkpoint's real tokenizer and chat

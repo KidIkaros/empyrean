@@ -372,6 +372,9 @@ TEST(every_field_the_page_reads_is_one_the_routes_emit) {
     REQUIRE(page.status == 200 && has(page.body, "<div id=\"root\">"));
     const json stats = d.get("/stats");
     const json sessions = d.get("/sessions");
+    History history;
+    history.model_sample("dash", stats, 1.0, stats.dump());
+    const json history_body = json::parse(history.model_body("dash", 0));
     const std::map<std::string, const json*> objects = {
         { "stats", &stats },
         { "requests", &stats["requests"][0] },
@@ -380,6 +383,7 @@ TEST(every_field_the_page_reads_is_one_the_routes_emit) {
         { "tiers", &stats["experts"]["tiers"][0] },
         { "sessions", &sessions },
         { "session", &sessions["sessions"][0] },
+        { "history", &history_body },
     };
     std::map<std::string, std::set<std::string>> reads;
     for (const char* const* r = kPageReads; *r; ++r) {
@@ -394,6 +398,34 @@ TEST(every_field_the_page_reads_is_one_the_routes_emit) {
         CHECK(it != objects.end());
         if (it != objects.end()) each_field_is_emitted(names, *it->second, object.c_str());
     }
+}
+
+/* /history has two bodies over one interface: a model's carries `requests`, the fleet's omits it.
+ * Every other field the page reads of HistoryBody must be present in both. */
+TEST(the_history_bodies_carry_every_field_the_page_reads) {
+    History history;
+    json stats = json::object();
+    stats["model"] = "dash";
+    stats["uptime_s"] = 1;
+    history.model_sample("dash", stats, 1.0, stats.dump());
+    json fleet = json::object();
+    fleet["version"] = "v";
+    fleet["uptime_s"] = 1;
+    fleet["models"] = json::array();
+    history.fleet_sample(fleet, 1.0, fleet.dump());
+    const json model_body = json::parse(history.model_body("dash", 0));
+    const json fleet_body = json::parse(history.fleet_body(0));
+    std::set<std::string> names;
+    for (const char* const* r = kPageReads; *r; ++r) {
+        const std::string e = *r;
+        if (e.rfind("history.", 0) == 0) names.insert(e.substr(8));
+    }
+    CHECK(names.count("t") == 1 && names.count("c") == 1 && names.count("live") == 1);
+    each_field_is_emitted(names, model_body, "history");
+    std::set<std::string> fleet_names = names;
+    fleet_names.erase("requests");
+    each_field_is_emitted(fleet_names, fleet_body, "history");
+    CHECK(!fleet_body.contains("requests"));
 }
 
 /* The charts draw what the process samples (History), which reads /stats by field name as the page

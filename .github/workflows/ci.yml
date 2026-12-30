@@ -1,0 +1,93 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: install
+        working-directory: tui
+        run: npm ci --no-audit --no-fund
+
+      - name: typecheck
+        working-directory: tui
+        run: npx --yes -p typescript@5.9 tsc --noEmit
+
+      - name: test
+        working-directory: tui
+        run: npm test
+        env:
+          RADTUI_NO_RADCORE: "1"
+
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: install
+        working-directory: engine/dashboard
+        run: npm ci --no-audit --no-fund
+
+      - name: lint
+        working-directory: engine/dashboard
+        run: npm run lint
+
+      - name: test
+        working-directory: engine/dashboard
+        run: npm test
+
+      - name: build
+        working-directory: engine/dashboard
+        run: npm run build
+
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build clang python3
+
+      - name: build (host backend)
+        working-directory: engine
+        run: ./build.sh --no-hip
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: 4
+
+      - name: test
+        working-directory: engine/build
+        run: ctest --output-on-failure -j2
+
+      - name: rad-hillclimb selftest
+        working-directory: engine
+        run: python3 scripts/rad-hillclimb --selftest
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck operational scripts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning install.sh
+          shellcheck -S warning engine/scripts/*.sh

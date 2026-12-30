@@ -304,32 +304,44 @@ History::Row History::fleet_row(const json& f) {
 /* ------------------------------------------------------------------ the ring */
 
 void History::Series::push(double at, const Row& row) {
-    if (t.empty()) t.assign((size_t)kRows, 0.0);
-    const size_t i = head;
-    /* Kept as it is written out, to the millisecond: a page asks for what came after the last
-     * time it was given, and a time kept finer than it was sent would be later than itself. */
-    t[i] = std::round(at * 1000.0) / 1000.0;
-    for (auto& [k, col] : c) col[i] = std::numeric_limits<float>::quiet_NaN();
+    const double rounded = std::round(at * 1000.0) / 1000.0;
+    const size_t old_n = t.size();
+    t.push_back(rounded);
+    for (auto& [k, col] : c) col.push_back(std::numeric_limits<float>::quiet_NaN());
     for (const auto& [k, v] : row) {
         auto it = c.find(k);
-        if (it == c.end())
-            it = c.emplace(k, std::vector<float>((size_t)kRows, std::numeric_limits<float>::quiet_NaN())).first;
-        it->second[i] = (float)v;
+        if (it == c.end()) {
+            it = c.emplace(k, std::vector<float>(old_n + 1, std::numeric_limits<float>::quiet_NaN())).first;
+        }
+        it->second.back() = (float)v;
     }
-    head = (head + 1) % (size_t)kRows;
-    if (n < (size_t)kRows) ++n;
+    /* Keep only the hour, measured from the newest row. */
+    const double latest = t.back();
+    const double cutoff = latest - (double)kKeepS;
+    while (!t.empty() && t.front() <= cutoff) {
+        t.erase(t.begin());
+        for (auto& [k, col] : c) col.erase(col.begin());
+    }
+    /* Older than the recent window, average adjacent rows until they are ~1 Hz apart. The
+     * recent window stays at full rate so live charts keep their 200 ms detail. */
+    const double recent = latest - (double)kRecentS;
+    while (t.size() > 2 && t[1] <= recent && t[1] - t[0] < 0.9) {
+        t.erase(t.begin());
+        for (auto& [k, col] : c) {
+            const float a = col[0], b = col[1];
+            const bool fa = std::isfinite(a), fb = std::isfinite(b);
+            col[0] = fa && fb ? (a + b) * 0.5f : (fa ? a : (fb ? b : a));
+            col.erase(col.begin() + 1);
+        }
+    }
 }
 
 void History::Series::write(json& out, double since) const {
     json times = json::array();
     json cols = json::object();
     std::vector<size_t> at;
-    const size_t first = (head + (size_t)kRows - n) % (size_t)kRows;
-    /* The ring holds the hour at its fastest rate, so at one row a second it holds more than the
-     * hour: only what is within kKeepS of the latest row is given. */
-    const double oldest = n ? t[(head + (size_t)kRows - 1) % (size_t)kRows] - (double)kKeepS : 0.0;
-    for (size_t k = 0; k < n; ++k) {
-        const size_t i = (first + k) % (size_t)kRows;
+    const double oldest = t.empty() ? 0.0 : t.back() - (double)kKeepS;
+    for (size_t i = 0; i < t.size(); ++i) {
         if (t[i] > since && t[i] > oldest) at.push_back(i);
     }
     for (size_t i : at) times.push_back(t[i]);

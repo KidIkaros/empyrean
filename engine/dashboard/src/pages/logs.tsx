@@ -7,6 +7,7 @@ import { Panel } from "@/components/bits"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { api } from "@/lib/api"
+import { pollBackoff } from "@/lib/fetched"
 import { fClock } from "@/lib/format"
 import {
   CATEGORIES,
@@ -44,7 +45,7 @@ export function Logs() {
   const scrollBoxRef = useRef<HTMLDivElement>(null)
   const copyTimerRef = useRef<number | null>(null)
 
-  const fetchBatch = useCallback((reset = false) => {
+  const fetchBatch = useCallback((reset = false): Promise<boolean> => {
     if (reset) sinceRef.current = 0
     return api<LogsBody>(`admin/logs?since=${sinceRef.current}&tail=${TAIL_SIZE}`)
       .then((d) => {
@@ -52,21 +53,29 @@ export function Logs() {
         setError(null)
         if (reset) setLines(d.entries.slice(-BUFFER_CAP))
         else if (d.entries.length) setLines((have) => mergeLines(have, d.entries, BUFFER_CAP))
+        return true
       })
-      .catch((e: unknown) => { setError(e instanceof Error ? e.message : String(e)) })
+      .catch((e: unknown) => { setError(e instanceof Error ? e.message : String(e)); return false })
   }, [])
 
   useEffect(() => {
     let alive = true
+    let timer: number | undefined
+    let failures = 0
     const poll = () => {
-      if (document.hidden || !alive) return
-      void fetchBatch(false)
+      if (!alive) return
+      if (document.hidden) { timer = window.setTimeout(poll, 2000); return }
+      void fetchBatch(false).then((ok) => {
+        if (!alive) return
+        failures = ok ? 0 : failures + 1
+        window.clearTimeout(timer)
+        timer = window.setTimeout(poll, ok ? 2000 : pollBackoff(2000, failures))
+      })
     }
     poll()
-    const timer = window.setInterval(poll, 2000)
     return () => {
       alive = false
-      window.clearInterval(timer)
+      window.clearTimeout(timer)
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
     }
   }, [fetchBatch])
@@ -216,6 +225,7 @@ export function Logs() {
         <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-card px-3 py-2 text-xs">
           <button
             type="button"
+            aria-pressed={category === "alerts"}
             onClick={() => setCategory(category === "alerts" ? "all" : "alerts")}
             className={cn(
               "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium transition-colors",
@@ -228,6 +238,7 @@ export function Logs() {
           </button>
           <button
             type="button"
+            aria-pressed={category === "alerts"}
             onClick={() => setCategory(category === "alerts" ? "all" : "alerts")}
             className={cn(
               "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium transition-colors",
@@ -339,10 +350,16 @@ export function Logs() {
         )}
       </div>
 
+      {error && lines.length > 0 && (
+        <div className="rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn">
+          Showing the last log lines — refresh failed: {error}. Retrying with backoff…
+        </div>
+      )}
+
       {/* Log Stream */}
       <Panel flush className="min-h-0 flex-1">
-        {error ? (
-          <div className="px-4 py-6 text-sm text-destructive">{error}</div>
+        {error && lines.length === 0 ? (
+          <div className="px-4 py-6 text-sm text-destructive">Could not load logs: {error}</div>
         ) : shown.length === 0 ? (
           <div className="flex flex-col items-start gap-2 px-4 py-6 text-sm text-muted-foreground">
             <span>

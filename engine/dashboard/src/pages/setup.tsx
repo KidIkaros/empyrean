@@ -21,7 +21,10 @@ import { Panel } from "@/components/bits"
 import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { api } from "@/lib/api"
+import { pollBackoff } from "@/lib/fetched"
 import {
+  modelChoicesFor,
+  pickDefaultModel,
   pickPreferredBaseUrl,
   readinessPercent,
   tierBadgeClass,
@@ -43,6 +46,7 @@ function CopyTextButton({ text, label = "Copy" }: { text: string; label?: string
     <Button
       size="sm"
       variant="ghost"
+      data-sakuga="copy"
       className="h-7 shrink-0 px-2 text-xs"
       onClick={() => {
         void navigator.clipboard?.writeText(text).then(() => {
@@ -62,7 +66,7 @@ export function SetupPage() {
   const [error, setError] = useState<string | null>(null)
   const [selectedHarnesses, setSelectedHarnesses] = useState<string[]>([])
   const [pickedUrl, setPickedUrl] = useState("")
-  const [pickedModel, setPickedModel] = useState("active")
+  const [pickedModel, setPickedModel] = useState("")
   const [localAux, setLocalAux] = useState(false)
   const [wireBusy, setWireBusy] = useState(false)
   const [wireResult, setWireResult] = useState<WireResult | null>(null)
@@ -71,25 +75,43 @@ export function SetupPage() {
   const [smokeBusy, setSmokeBusy] = useState(false)
   const [smokeRes, setSmokeRes] = useState<{ ok: boolean; text: string } | null>(null)
 
-  const refresh = useCallback(() => {
-    api<SetupReport>("admin/setup")
-      .then((d) => {
-        setData(d)
-        setError(null)
-        setSelectedHarnesses((prev) =>
-          prev.length > 0
-            ? prev
-            : d.harnesses.filter((h) => h.detected && h.auto_wire).map((h) => h.id),
-        )
-        setPickedUrl((prev) => prev || pickPreferredBaseUrl(d))
-      })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+  const refresh = useCallback(async () => {
+    try {
+      const d = await api<SetupReport>("admin/setup")
+      setData(d)
+      setError(null)
+      setSelectedHarnesses((prev) =>
+        prev.length > 0
+          ? prev
+          : d.harnesses.filter((h) => h.detected && h.auto_wire).map((h) => h.id),
+      )
+      setPickedUrl((prev) => prev || pickPreferredBaseUrl(d))
+      setPickedModel((prev) => pickDefaultModel(d, prev))
+      return true
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e))
+      return false
+    }
   }, [])
 
   useEffect(() => {
-    refresh()
-    const t = window.setInterval(() => { if (!document.hidden) refresh() }, 10000)
-    return () => window.clearInterval(t)
+    let alive = true
+    let timer: number | undefined
+    let failures = 0
+    const tick = () => {
+      if (document.hidden) {
+        timer = window.setTimeout(tick, 10000)
+        return
+      }
+      void refresh().then((ok) => {
+        if (!alive) return
+        failures = ok ? 0 : failures + 1
+        window.clearTimeout(timer)
+        timer = window.setTimeout(tick, ok ? 10000 : pollBackoff(10000, failures))
+      })
+    }
+    tick()
+    return () => { alive = false; window.clearTimeout(timer) }
   }, [refresh])
 
   const urlChoices = useMemo(() => {
@@ -104,9 +126,8 @@ export function SetupPage() {
   }, [data])
 
   const modelChoices = useMemo(() => {
-    if (!data) return ["active"]
-    const ids = ["active", "flagship", "fast", ...data.installed_models.map((m) => m.id)]
-    return Array.from(new Set(ids))
+    if (!data) return []
+    return modelChoicesFor(data.installed_models)
   }, [data])
 
   const toggleHarness = (id: string) => {
@@ -117,6 +138,17 @@ export function SetupPage() {
 
   const runWire = async (dryRun: boolean) => {
     if (!selectedHarnesses.length) return
+    const model = pickDefaultModel(data, pickedModel)
+    if (!model) {
+      setWireResult({
+        ok: false,
+        dry_run: dryRun,
+        base_url: pickedUrl,
+        model: "",
+        results: [{ id: "wire", ok: false, message: "No models installed — add a model before wiring harnesses." }],
+      })
+      return
+    }
     setWireBusy(true)
     setWireResult(null)
     try {
@@ -126,7 +158,7 @@ export function SetupPage() {
         body: JSON.stringify({
           harnesses: selectedHarnesses,
           base_url: pickedUrl || `${location.origin}/v1`,
-          model: pickedModel || "active",
+          model,
           local_aux: localAux,
           dry_run: dryRun,
         }),
@@ -138,7 +170,7 @@ export function SetupPage() {
         ok: false,
         dry_run: dryRun,
         base_url: pickedUrl,
-        model: pickedModel,
+        model,
         results: [{ id: "wire", ok: false, message: e instanceof Error ? e.message : String(e) }],
       })
     } finally {
@@ -177,10 +209,11 @@ export function SetupPage() {
     if (!data) return
     setSmokeBusy(true)
     setSmokeRes(null)
-    const fastCandidate =
-      data.installed_models.find((m) => m.role === "fast")?.id ??
-      data.installed_models[0]?.id ??
-      "active"
+    const fastCandidate = data.installed_models[0]?.id
+    if (!fastCandidate) {
+      setSmokeRes({ ok: false, text: "No models installed — add a model before running the GPU smoke test." })
+      return
+    }
     const t0 = performance.now()
     try {
       const resp = await fetch("/v1/chat/completions", {
@@ -223,7 +256,7 @@ export function SetupPage() {
     }
   }
 
-  if (error) {
+  if (error && !data) {
     return (
       <div className="p-6 text-sm text-bad">
         Could not load setup diagnostics: {error}
@@ -262,7 +295,7 @@ export function SetupPage() {
           <span className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium ${tierBadgeClass(data.hardware.tier_id)}`}>
             {data.hardware.tier}
           </span>
-          <Button size="sm" variant="outline" onClick={refresh}>
+          <Button size="sm" variant="outline" onClick={() => void refresh()}>
             <RefreshCw className="size-3.5" />
             Rescan
           </Button>
@@ -311,6 +344,25 @@ export function SetupPage() {
           </div>
         </div>
       </Panel>
+
+      {error && (
+        <div className="rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn">
+          Showing the last setup scan — refresh failed: {error}. Retrying with backoff…
+        </div>
+      )}
+
+      {/* First-run guidance when the starter fleet only has the placeholder entry */}
+      {data.installed_models.length === 0 && (
+        <div className="rounded-lg border border-primary/30 bg-primary/5 px-3 py-2.5 text-xs">
+          <div className="font-medium text-foreground">First run: no models installed yet</div>
+          <p className="mt-1 text-muted-foreground">
+            The starter fleet only lists the placeholder entry. Add your first model with{" "}
+            <code className="font-mono text-foreground">empyrean init</code> (guided onboarding) or{" "}
+            <code className="font-mono text-foreground">empyrean add &lt;hf-repo-or-path&gt;</code>, or open the{" "}
+            <a className="underline underline-offset-2" href={hubHref}>Model Hub</a>.
+          </p>
+        </div>
+      )}
 
       {/* Notices */}
       {data.notices.length > 0 && (
@@ -522,11 +574,16 @@ export function SetupPage() {
               <select
                 value={pickedModel}
                 onChange={(e) => setPickedModel(e.target.value)}
+                disabled={modelChoices.length === 0}
                 className="h-8 rounded-md border border-input bg-background px-2 font-mono text-xs"
               >
-                {modelChoices.map((id) => (
-                  <option key={id} value={id}>{id}</option>
-                ))}
+                {modelChoices.length === 0 ? (
+                  <option value="">No models installed</option>
+                ) : (
+                  modelChoices.map((id) => (
+                    <option key={id} value={id}>{id}</option>
+                  ))
+                )}
               </select>
             </label>
             <label className="flex items-center gap-1.5 text-muted-foreground">
@@ -646,7 +703,13 @@ export function SetupPage() {
       {/* Step 4: Live Verification & Complete */}
       <Panel title="4. Verify & Complete" description="Run a real prompt through your GPU to verify everything end-to-end">
         <div className="flex flex-wrap items-center gap-3">
-          <Button size="sm" variant="outline" disabled={smokeBusy} onClick={() => void runSmokeTest()}>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={smokeBusy || data.installed_models.length === 0}
+            title={data.installed_models.length === 0 ? "Install a model first — see First run above" : undefined}
+            onClick={() => void runSmokeTest()}
+          >
             {smokeBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Zap className="size-3.5" />}
             Run Live GPU Test
           </Button>

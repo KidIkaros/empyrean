@@ -25,7 +25,7 @@ fleet_yaml_path() {
 # empyrean config home first, radiance as the pre-rebrand fallback.
 for secrets in "$HOME/.config/empyrean/fleet.env" "$HOME/.config/radiance/fleet.env"; do
   if [[ -f "$secrets" ]]; then
-    # shellcheck disable=SC1091
+    # shellcheck disable=SC1090,SC1091
     source "$secrets"
     break
   fi

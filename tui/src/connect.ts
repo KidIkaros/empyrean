@@ -129,6 +129,14 @@ interface ModelListItem {
   context_length?: number
 }
 
+/* Canonical model choice: an explicit request wins, else the first advertised model.
+ * Never invents a role alias such as `active` — a fresh fleet has none. */
+export function chooseConnectModel(ids: string[], requested: string): string {
+  const wanted = requested.trim()
+  if (wanted) return wanted
+  return ids.find((id) => id.trim().length > 0) ?? ""
+}
+
 export async function runConnectCommand(args: string[]): Promise<number> {
   let rawUrl = ""
   let requestedModel = ""
@@ -147,7 +155,7 @@ export async function runConnectCommand(args: string[]): Promise<number> {
       dryRun = true
     } else if (a === "-h" || a === "--help") {
       console.log(
-        "Usage: empyrean connect <url> [--model active] [--local-aux] [--dry-run]\n" +
+        "Usage: empyrean connect <url> [--model ID] [--local-aux] [--dry-run]\n" +
           "Examples:\n" +
           "  empyrean connect http://domain.local:8098\n" +
           "  empyrean connect http://192.168.1.200:8098 --local-aux\n" +
@@ -160,7 +168,7 @@ export async function runConnectCommand(args: string[]): Promise<number> {
   }
 
   if (!rawUrl) {
-    console.error("Usage: empyrean connect <url> [--model active] [--local-aux] [--dry-run]")
+    console.error("Usage: empyrean connect <url> [--model ID] [--local-aux] [--dry-run]")
     return 1
   }
 
@@ -194,10 +202,12 @@ export async function runConnectCommand(args: string[]): Promise<number> {
   }
 
   const ids = items.map((m) => m.id).filter((x): x is string => Boolean(x))
-  const chosenModel =
-    requestedModel ||
-    (ids.includes("active") ? "active" : ids[0] ?? "active")
-  const auxModel = ids.includes("fast") ? "fast" : chosenModel
+  const chosenModel = chooseConnectModel(ids, requestedModel)
+  if (!chosenModel) {
+    console.error("No models are advertised by this endpoint — add a model or pass --model ID.")
+    return 1
+  }
+  const auxModel = chosenModel
 
   const targets = [join(homedir(), ".hermes")]
   const omhDir = join(homedir(), ".hermes", "profiles", "omh-tui")
@@ -242,5 +252,6 @@ export async function runConnectCommand(args: string[]): Promise<number> {
   console.log(`OpenAI Base URL   : ${ep.apiBaseUrl}`)
   console.log(`Anthropic Base URL: ${ep.rootUrl}`)
   console.log(`Default Model     : ${chosenModel}`)
+  if (!requestedModel && ids[0]) console.log(`  (wired to first listed model; pass --model ID to pick another)`)
   return 0
 }

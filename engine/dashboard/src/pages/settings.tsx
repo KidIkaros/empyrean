@@ -1,7 +1,7 @@
 // Settings and Diagnostics: Power-user tuning sliders, Alpha Telemetry (Tester #1),
 // memory sidecar status, server facts, session action log, and raw fleet JSON.
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Activity, Check, Copy, Download, Loader2, RotateCcw, Send, ShieldCheck, SlidersHorizontal, Trash2 } from "lucide-react"
+import { Activity, Check, Copy, Database, Download, Loader2, RotateCcw, Send, ShieldCheck, SlidersHorizontal, Trash2 } from "lucide-react"
 import { Panel } from "@/components/bits"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -10,7 +10,7 @@ import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { actionLog, useActionVersion } from "@/lib/actions"
 import { api } from "@/lib/api"
-import { useFetched } from "@/lib/fetched"
+import { pollBackoff, useFetched } from "@/lib/fetched"
 import { fBytes, fClock, fDur } from "@/lib/format"
 import {
   diffModelDraft,
@@ -25,6 +25,7 @@ import {
   type TelemetrySummary,
 } from "@/lib/settings"
 import { fleet as fleetScope, useScope } from "@/lib/store"
+import { dataCenterHref } from "@/lib/ui"
 
 export function Settings() {
   const scope = useScope(fleetScope)
@@ -34,9 +35,12 @@ export function Settings() {
 
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h1 className="text-xl font-semibold tracking-tight">Settings &amp; Diagnostics</h1>
-        <span className="text-xs text-muted-foreground">Live hot-reload · source fleet.yaml persistence · local alpha telemetry</span>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-baseline gap-2">
+          <h1 className="text-xl font-semibold tracking-tight">Settings &amp; Diagnostics</h1>
+          <span className="text-xs text-muted-foreground">Live hot-reload · source fleet.yaml persistence · local alpha telemetry</span>
+        </div>
+        <Button size="sm" variant="outline" render={<a href={dataCenterHref} />}><Database className="size-3.5" />Open Data Center</Button>
       </div>
 
       <PowerUserSettingsPanel />
@@ -183,22 +187,34 @@ function PowerUserSettingsPanel() {
   const [ttlSliderMin, setTtlSliderMin] = useState(0)
   const [copiedId, setCopiedId] = useState<string | null>(null)
 
-  const refresh = useCallback(() => {
-    api<FleetSettingsData>("admin/settings")
-      .then((d) => {
-        setData(d)
-        setError(null)
-        setTtlSliderMin(ttlStringToMinutes(d.default_ttl ?? "0"))
-      })
-      .catch((e: unknown) => {
-        setError(e instanceof Error ? e.message : String(e))
-      })
+  const refresh = useCallback(async () => {
+    try {
+      const d = await api<FleetSettingsData>("admin/settings")
+      setData(d)
+      setError(null)
+      setTtlSliderMin(ttlStringToMinutes(d.default_ttl ?? "0"))
+      return true
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e))
+      return false
+    }
   }, [])
 
   useEffect(() => {
-    refresh()
-    const timer = window.setInterval(() => { if (!document.hidden) refresh() }, 30000)
-    return () => window.clearInterval(timer)
+    let alive = true
+    let timer: number | undefined
+    let failures = 0
+    const tick = () => {
+      if (document.hidden) { timer = window.setTimeout(tick, 30000); return }
+      void refresh().then((ok) => {
+        if (!alive) return
+        failures = ok ? 0 : failures + 1
+        window.clearTimeout(timer)
+        timer = window.setTimeout(tick, ok ? 30000 : pollBackoff(30000, failures))
+      })
+    }
+    tick()
+    return () => { alive = false; window.clearTimeout(timer) }
   }, [refresh])
 
   const models = data?.models ?? []
@@ -239,7 +255,7 @@ function PowerUserSettingsPanel() {
       })
       const persisted = res.persisted_source ? " · saved to source fleet.yaml" : ""
       setStatus({ ok: true, msg: `Hot-reloaded: ${label}${persisted}` })
-      refresh()
+      void refresh()
     } catch (e) {
       setStatus({ ok: false, msg: e instanceof Error ? e.message : String(e) })
     } finally {
@@ -265,7 +281,11 @@ function PowerUserSettingsPanel() {
         </span>
       }
     >
-      {error && <div className="mb-3 text-xs text-bad">Could not load settings: {error}</div>}
+      {error && (
+        <div className="mb-3 text-xs text-bad">
+          {data ? `Showing the last settings — refresh failed: ${error}. Retrying with backoff…` : `Could not load settings: ${error}`}
+        </div>
+      )}
       {!data && !error && <div className="text-sm text-muted-foreground">Loading fleet settings…</div>}
       {data && (
         <div className="flex flex-col gap-5 text-sm">
@@ -584,9 +604,9 @@ function PowerUserSettingsPanel() {
           {data.virtuals && data.virtuals.length > 0 && (
             <div className="flex flex-col gap-2 border-t pt-4">
               <div>
-                <div className="font-medium">Role aliases (virtual pools)</div>
+                <div className="font-medium">Virtual pools</div>
                 <div className="text-xs text-muted-foreground">
-                  Point Hermes or Skygyard at <span className="font-mono">active</span> to reuse whatever model is already warm in VRAM without triggering a cold swap.
+                  These ids come from <span className="font-mono">fleet.yaml</span>. Fresh fleets have no role aliases — use a concrete model id from the fleet, or one of these pool ids when present, to reuse a warm model without a cold swap.
                 </div>
               </div>
               <div className="flex flex-col divide-y rounded-lg border">
@@ -633,20 +653,34 @@ function AlphaTelemetryPanel() {
   const [confirmClear, setConfirmClear] = useState(false)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
 
-  const refresh = useCallback(() => {
-    api<TelemetrySummary>("admin/telemetry")
-      .then((d) => {
-        setData(d)
-        setIntervalDraft(d.config.sample_interval_s)
-        setError(null)
-      })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+  const refresh = useCallback(async () => {
+    try {
+      const d = await api<TelemetrySummary>("admin/telemetry")
+      setData(d)
+      setIntervalDraft(d.config.sample_interval_s)
+      setError(null)
+      return true
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e))
+      return false
+    }
   }, [])
 
   useEffect(() => {
-    refresh()
-    const timer = window.setInterval(() => { if (!document.hidden) refresh() }, 15000)
-    return () => window.clearInterval(timer)
+    let alive = true
+    let timer: number | undefined
+    let failures = 0
+    const tick = () => {
+      if (document.hidden) { timer = window.setTimeout(tick, 15000); return }
+      void refresh().then((ok) => {
+        if (!alive) return
+        failures = ok ? 0 : failures + 1
+        window.clearTimeout(timer)
+        timer = window.setTimeout(tick, ok ? 15000 : pollBackoff(15000, failures))
+      })
+    }
+    tick()
+    return () => { alive = false; window.clearTimeout(timer) }
   }, [refresh])
 
   const postTelemetry = async (payload: Record<string, unknown>, okMsg: string) => {
@@ -658,8 +692,8 @@ function AlphaTelemetryPanel() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       })
-      setMsg({ ok: true, text: okMsg })
-      refresh()
+                          setMsg({ ok: true, text: okMsg })
+      void refresh()
     } catch (e) {
       setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) })
     } finally {
@@ -699,7 +733,11 @@ function AlphaTelemetryPanel() {
         ) : null
       }
     >
-      {error && <div className="mb-3 text-xs text-bad">Could not load telemetry: {error}</div>}
+      {error && (
+        <div className="mb-3 text-xs text-bad">
+          {data ? `Showing the last telemetry snapshot — refresh failed: ${error}. Retrying with backoff…` : `Could not load telemetry: ${error}`}
+        </div>
+      )}
       {!data && !error && <div className="text-sm text-muted-foreground">Loading telemetry summary…</div>}
       {data && (
         <div className="flex flex-col gap-4 text-sm">

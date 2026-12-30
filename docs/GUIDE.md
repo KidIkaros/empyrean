@@ -19,6 +19,7 @@ Welcome to **Empyrean** — local AI inference for AMD GPUs with one unified eng
 git clone https://github.com/KidIkaros/empyrean.git
 cd empyrean
 ./install.sh          # detects GPU gfx target, builds engine, installs CLI & systemd service
+empyrean init         # guided onboarding wizard (chapters; resumable with --resume)
 empyrean              # opens Empyrean Studio in your browser/app window
 empyrean doctor       # checks GPU, ROCm, IOMMU, swap, ports, and harness cache hygiene
 ```
@@ -37,7 +38,7 @@ Shows every configured model, live residency state (`cold`, `loading`, `resident
 ![Empyrean Studio Fleet Overview](assets/screenshots/studio-fleet.png)
 
 ### Onboarding & Setup (`#/setup`)
-Your single-screen setup and health hub, also available in the terminal via `empyrean setup`:
+Your single-screen setup and health hub, also available in the terminal via `empyrean setup` or the chaptered onboarding wizard `empyrean init`:
 
 1. **Hardware & Live Monitor** — live GPU model/arch/VRAM/thermals/clocks, CPU threads, RAM/swap, free disk, `/dev/kfd`, and ROCm readiness, plus an automatic hardware tier badge (`Entry 8–12 GiB` / `Sweet Spot 16 GiB` / `Enthusiast 24–32 GiB` / `Workstation 48+ GiB`).
 2. **Recommendations (Settings & Models)** — recommends `defaults.ttl: 0` (Never auto-unload), KV cache dtype, target context window, and tier-matched starter models. One click applies recommended defaults and mirrors them back to your source `fleet.yaml`.
@@ -63,7 +64,7 @@ Tune your fleet live without restarting the server:
 ![Empyrean Studio Power-User Sliders & Alpha Telemetry](assets/screenshots/studio-settings.png)
 
 ### Chat Playground (`#/chat`)
-Stream directly against any fleet model or role alias with live TTFT / `tok/s` readouts, thinking-block folding, sampling controls, and copyable Hermes/`curl` snippets.
+Stream directly against any fleet model with live TTFT / `tok/s` readouts, thinking-block folding, sampling controls, and copyable Hermes/`curl` snippets.
 
 ![Empyrean Studio Chat Playground](assets/screenshots/studio-chat.png)
 
@@ -89,13 +90,13 @@ sudo ufw allow from 100.64.0.0/10 to any port 8098 proto tcp
 
 Then on the second workstation run:
 ```bash
-curl -fsSL http://<server-hostname>.local:8098/connect.sh | bash -s -- --model active
+curl -fsSL http://<server-hostname>.local:8098/connect.sh | bash -s -- --model <model-id>
 ```
 
 ### Second workstation anywhere over Tailscale (HTTPS)
 If you expose Empyrean via `tailscale serve` (e.g. `https://<node>.ts.net:8443 → http://127.0.0.1:8098`):
 ```bash
-curl -fsSL https://<node>.ts.net:8443/connect.sh | bash -s -- --model active
+curl -fsSL https://<node>.ts.net:8443/connect.sh | bash -s -- --model <model-id>
 ```
 
 What `/connect.sh` does (verified end-to-end against Hermes Agent v1.0.8):
@@ -104,10 +105,10 @@ What `/connect.sh` does (verified end-to-end against Hermes Agent v1.0.8):
 3. Uses blank-line-safe, comment-preserving YAML surgery to write `providers.empyrean` and `model.provider: custom:empyrean` (no plugin required!) in `~/.hermes/config.yaml` and `~/.hermes/profiles/omh-tui/config.yaml`.
 4. Strips stale `:8098` / `:8443` entries from `context_length_cache.yaml` so Hermes immediately discovers updated context lengths (e.g., `196608` on `qwen4-35b-a3b-disciplined-i4r`).
 
-### Role aliases (avoid accidental cold swaps)
-- **`active`** — routes to whichever model is already warm in VRAM (never triggers a cold swap).
-- **`flagship`** — prefers your strongest coding/reasoning model.
-- **`fast`** — lightweight daily/auxiliary model for compression, titles, and quick checks.
+### Canonical model ids
+
+The fleet publishes canonical model ids only — no role aliases. Omit `--model` to
+wire the first model the server lists, or pass the exact id from `curl /v1/models`.
 
 ---
 
@@ -152,9 +153,10 @@ empyrean prompt convert --live          # print the conversion prompt + live mac
 | `empyrean start \| stop \| restart` | Manage the `empyrean-fleet` systemd service |
 | `empyrean status [--json]` | Live residents, VRAM, URLs, and fleet summary |
 | `empyrean doctor [--json]` | Diagnose GPU, ROCm, IOMMU, swap, ports, and caches |
+| `empyrean init [--resume] [--yes]` | Guided onboarding wizard (resumable; `--yes` non-interactive) |
 | `empyrean setup [--json] [--wire] [--apply] [--dry-run]` | Hardware tier, recommendations, harness auto-wiring |
 | `empyrean telemetry [report\|on\|off\|note\|export\|clear]` | Inspect, annotate, export, or toggle alpha telemetry |
-| `empyrean connect <url> [--model active] [--local-aux]` | Pair local Hermes/OMH to any Empyrean endpoint |
+| `empyrean connect <url> [--model <id>] [--local-aux]` | Pair local Hermes/OMH to any Empyrean endpoint |
 | `empyrean models \| load <id> \| unload <id>` | Scan drives and manage resident models |
 | `empyrean add <repo\|path> [--plan-only]` | Pre-flight, download/convert, and auto-tune |
 | `empyrean tune <id>` / `empyrean tune --all [--dry-run]` | Measured tuning and upward `ctx-expand` |

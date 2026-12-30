@@ -88,6 +88,11 @@
 
 ## Keyring management surface (the keys subview, added with the engine keyring)
 
+> CURRENT POSTURE: keys are retired in production (operator directive 2026-12-19; see
+> `engine/AGENTS.md` "KEYS RETIRED"). Do not mint keys in production. This surface stays in
+> the tree as dormant machinery and the documented root-of-trust recovery path if a keyed bind
+> ever returns; do not delete it.
+
 - Explicit keys are minted SERVER-SIDE through `/admin/keys` — the TUI never invents
   key material locally. The pre-keyring impromptu generation (`rad-` + 8 random bytes
   written into config) is gone and must never return: 64 bits of client-side entropy
@@ -263,8 +268,8 @@
   /home/ikaaros/.local/bin/radcore (keep the radcore.pre-vrl1 backup pattern), then
   runuser -l ikaaros -c "XDG_RUNTIME_DIR=/run/user/$(id -u ikaaros) systemctl --user
   restart radcore-tunnel.service". Same Ubuntu/glibc as the workstation — no cross-build.
-- radcore currently builds with PATH deps on the local vallum-protocol checkout —
-  revert to git deps before publishing (documented in radcore/Cargo.toml).
+- radcore uses the git dependency on vallum-protocol, pinned by Cargo.lock (the old
+  PATH-deps note is historical — never reintroduce path deps; a fresh clone must build).
 
 ## Operational naming (the empyrean rebrand, completed 2026-12-18)
 

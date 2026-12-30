@@ -32,6 +32,7 @@ Python 3, and Node.js ≥ 20.
 git clone https://github.com/KidIkaros/empyrean.git
 cd empyrean
 ./install.sh          # detects your gfx target, builds engine, installs CLI & systemd service
+empyrean init         # guided onboarding wizard (chapters; --resume, --yes for scripts)
 empyrean              # opens Empyrean Studio in your browser/app window
 empyrean setup        # hardware tier, recommendations, and local harness wiring
 empyrean doctor       # verifies GPU, IOMMU, swap, ports, and harness cache hygiene
@@ -69,19 +70,20 @@ in your way. Models are declared in `~/.config/empyrean/fleet.yaml` (see
 `engine/deploy/examples/fleet.example.yaml` for a clean starter template):
 
 ```sh
-# Use the stable `active` role alias to reuse whichever model is already warm in VRAM:
+# List the canonical model ids your fleet serves:
+curl -s http://127.0.0.1:8098/v1/models
+
+# Send a request to one exact model id:
 curl http://127.0.0.1:8098/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model": "active", "messages": [{"role": "user", "content": "hello"}]}'
+  -d '{"model": "<model-id>", "messages": [{"role": "user", "content": "hello"}]}'
 ```
 
-### role aliases (no accidental cold swaps)
+### canonical model ids
 
-Virtual pools let every harness target a role instead of a brittle quant filename:
-
-- **`active`** — routes to whichever model is already resident in VRAM (never triggers a cold swap).
-- **`flagship`** — prefers your strongest reasoning/coding model (e.g., 128K MoE or dense flagship).
-- **`fast`** — quick daily / auxiliary model for lightweight tasks and context compression.
+The fleet publishes canonical model ids only. There is no role-alias layer: every
+harness and client names the exact model it wants, so the served model is never a
+surprise.
 
 ### pair another workstation on your LAN in one command
 
@@ -94,7 +96,7 @@ curl -fsSL http://<host>.local:8098/connect.sh | bash
 Or if the `empyrean` CLI is installed on the client:
 
 ```sh
-empyrean connect http://<host>.local:8098 [--model active] [--local-aux]
+empyrean connect http://<host>.local:8098 [--model <model-id>] [--local-aux]
 ```
 
 Both discover live `/v1/models` context windows (`max_model_len`, `context_length`,

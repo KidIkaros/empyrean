@@ -129,6 +129,7 @@ Harness, AI driver & remote access:
   empyrean omh [opts]                   Launch Hermes against the fleet
   empyrean tunnel status|serve|connect  Optional mesh tunnel controls
   empyrean telemetry [report|on|off|note|export|clear]  Local alpha-tester telemetry
+  empyrean init [--resume] [--yes]     Guided onboarding wizard (resumable; --yes non-interactive)
   empyrean setup [--json] [--wire] [--apply] [--dry-run]  Onboarding, recommendations & harness wiring
   empyrean --legacy-tui                 Open the legacy terminal UI (deprecated)
   empyrean --version                    Version`
@@ -140,20 +141,19 @@ export function formatGuideText(): string {
 ====================================================================
 
 1. The fleet is infrastructure now
+   empyrean init                       Guided onboarding wizard (resumable: --resume)
    empyrean start | stop | restart     Lifecycle — systemd-owned, self-healing
    empyrean status                     Residents, VRAM, queues, tunnel — the truth at a glance
    empyrean doctor                     When something smells wrong, start here
    journalctl --user -u empyrean-fleet -f   The live deep view
 
-2. Your models — role aliases & dynamic loading
+2. Your models — canonical ids & dynamic loading
    empyrean models                       Scan drives for .rad containers and convertible weights
    empyrean fleet choose <model-id>      THE model switch: pin your choice, retire the rest
    empyrean load <model-id>              Load a model dynamically (swaps cleanly, no forced pin)
    empyrean unload <model-id>            Unload a model and free its VRAM
-   Role aliases (virtual pools):
-     • active    — routes to whatever model is already resident (never triggers a cold swap)
-     • flagship  — best reasoning/coding model (e.g. qwen4-35b-a3b-disciplined-i4r, 128K)
-     • fast      — quick daily / auxiliary model (e.g. gemma4-e4b / lfm3-coder)
+   The fleet publishes canonical model ids only — requests name the exact id
+   (list them with: curl http://127.0.0.1:8098/v1/models). There are no role aliases.
 
 3. Defaults that prevent surprises
    • defaults.ttl: 0 — models stay warm until you unload or swap them.
@@ -170,7 +170,7 @@ export function formatGuideText(): string {
 
 5. Harness & remote machines (one-command pairing)
    empyrean url                        Endpoint wiring info
-   empyrean connect http://<host>:8098 [--model active] [--local-aux]
+   empyrean connect http://<host>:8098 [--model ID] [--local-aux]
                                        Pairs Hermes/OMH and clears stale context caches
    On another workstation without empyrean installed:
      curl -fsSL http://<host>.local:8098/connect.sh | bash
@@ -440,7 +440,7 @@ export async function cmdStatus(cfg: RadTuiUserConfig, asJson: boolean, fullPin 
       ? tel
       : {
           ...tel,
-          tunnelPublicLine: formatShortVallumPin(tel.tunnelPublicLine),
+          tunnelPublicLine: formatShortVallumPin(tel.tunnelPublicLine ?? ""),
           tunnelPublicPinTruncated: Boolean(tel.tunnelPublicLine && tel.tunnelPublicLine.length > 44),
         }
     console.log(JSON.stringify({ telemetry: outTel, endpoints: info }, null, 2))
@@ -1671,10 +1671,29 @@ async function cmdSetup(cfg: RadTuiUserConfig, args: string[]): Promise<number> 
       console.log("Applied recommended defaults (TTL = Never, Alpha Telemetry = ON) and marked setup complete.")
     }
     if (doWire) {
+      let wireModel = ""
+      try {
+        const mresp = await fetch(`${baseUrl}/v1/models`)
+        if (!mresp.ok) {
+          console.error(`Could not list models from ${baseUrl}/v1/models (HTTP ${mresp.status}).`)
+          return 1
+        }
+        const body = await mresp.json() as { data?: Array<{ id?: string }> }
+        wireModel = Array.isArray(body.data)
+          ? (body.data.find((m) => typeof m?.id === "string" && m.id.length > 0)?.id ?? "")
+          : ""
+      } catch (e) {
+        console.error(`Could not reach ${baseUrl}/v1/models: ${e instanceof Error ? e.message : String(e)}`)
+        return 1
+      }
+      if (!wireModel) {
+        console.error("No models are configured in the fleet — add a model before wiring harnesses.")
+        return 1
+      }
       const resp = await fetch(`${baseUrl}/admin/setup/wire`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dry_run: dryRun, model: "active" }),
+        body: JSON.stringify({ dry_run: dryRun, model: wireModel }),
       })
       if (!resp.ok) {
         console.error(`Failed wiring harnesses (${resp.status}): ${await resp.text()}`)

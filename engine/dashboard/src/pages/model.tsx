@@ -1,6 +1,7 @@
 // One model: what it is and how it is doing, in four views.
 import { Empty, StateBadge } from "@/components/bits"
 import { ModelActions } from "@/components/model-actions"
+import { AutoTuneButton } from "@/components/tune-action"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { MessageSquare } from "lucide-react"
@@ -65,15 +66,26 @@ export function ModelPage({ id, tab, model, readonly = false }: { id: string; ta
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6">
       <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          <h1 className="text-xl font-semibold tracking-tight">{model ? displayNameOf(model) : id}</h1>
-          {model && hasOwnName(model) && <span className="num text-sm text-muted-foreground">{model.id}</span>}
-          <StateBadge state={model?.state} doing={model?.doing} progress={model?.load_progress} elapsed={model?.state === "loading" ? loadElapsed(model.id) : null} />
-          {model && !readonly && <ModelActions model={model} />}
-          {model && <Button size="xs" variant="default" render={<a href={chatHref(model.id)} />}><MessageSquare className="size-3" />Chat with this model</Button>}
-          <span className="text-sm text-muted-foreground">
-            {[model?.file, where, model?.state === "resident" && model.vram_bytes_per_card ? fBytes(model.vram_bytes_per_card) + " per accelerator" : null, s?.uptime_s ? "up " + fDur(s.uptime_s) : null].filter(Boolean).join(" · ")}
-          </span>
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <h1 className="text-xl font-semibold tracking-tight">{model ? displayNameOf(model) : id}</h1>
+              {model && hasOwnName(model) && <span className="num text-sm text-muted-foreground">{model.id}</span>}
+              <StateBadge state={model?.state} doing={model?.doing} progress={model?.load_progress} elapsed={model?.state === "loading" ? loadElapsed(model.id) : null} />
+            </div>
+            {model && (
+              <div className="mt-1.5 truncate text-xs text-muted-foreground">
+                {[model.file, where, model.state === "resident" && model.vram_bytes_per_card ? fBytes(model.vram_bytes_per_card) + " per accelerator" : null, s?.uptime_s ? "up " + fDur(s.uptime_s) : null].filter(Boolean).join(" · ")}
+              </div>
+            )}
+          </div>
+          {model && (
+            <div className="flex flex-wrap items-center gap-1.5 lg:shrink-0 lg:justify-end">
+              <Button size="xs" variant="default" render={<a href={chatHref(model.id)} />}><MessageSquare className="size-3" />Chat with this model</Button>
+              {!readonly && <ModelActions model={model} hideChat />}
+              {!readonly && <AutoTuneButton model={model} />}
+            </div>
+          )}
         </div>
         {model?.error && <div className="rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-sm">{model.error}</div>}
         <div className="flex flex-wrap items-center justify-between gap-3">

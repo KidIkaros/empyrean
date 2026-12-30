@@ -65,25 +65,7 @@ models:
   #   metadata:
   #     display_name: My Flagship Model
   #     role: moe
-  #
-  # Stable role aliases (virtual pools) — uncomment once real models are added above:
-  # active:
-  #   pool: [my-flagship]
-  #   metadata:
-  #     display_name: Active Resident (no-swap alias)
-  #     role: alias
-  #
-  # flagship:
-  #   pool: [my-flagship]
-  #   metadata:
-  #     display_name: Flagship Reasoning & Coding
-  #     role: alias
-  #
-  # fast:
-  #   pool: [my-fast-model]
-  #   metadata:
-  #     display_name: Fast Daily / Auxiliary
-  #     role: alias
+
 
 # groups:
 #   # Uncomment once you have two or more GPU-resident models — an exclusive group

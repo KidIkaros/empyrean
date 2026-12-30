@@ -1,13 +1,16 @@
 // The page's copy of what the process remembers. One Scope per subject (the fleet, or a model):
-// it loads the server's hour once, then asks five times a second for what came after its last sample and
-// appends it. Views read a scope through useScope and redraw when its version moves.
+// it loads the server's hour once, then asks for what came after its last sample and appends it.
+// Busy subjects poll five times a second; idle ones drop to once a second. Views read a scope
+// through useScope and redraw when its version moves.
 import { useSyncExternalStore } from "react"
 import { HttpError, api, withModel, type FinishedRequest, type Fleet, type HistoryBody, type Stats } from "./api"
+import { BUSY_POLL_MS, pollCadenceFor } from "./cadence"
 
 const KEEP_S = 3600
 // The server samples five times a second while a page asks (once a second otherwise), so each
 // answer carries the rows since the last one and the live object.
-const POLL_MS = 200
+// On repeated failures slow down instead of hammering a down server (up to 5 s).
+const MAX_BACKOFF_MS = 5000
 
 export class Series {
   t: number[] = []
@@ -58,11 +61,17 @@ export class Scope<Live> {
   /** True once the server said this subject is not for this client (403): asking again is pointless. */
   refused = false
   version = 0
+  /** Timestamp (ms) of the last successful poll, or null before the first answer. */
+  lastOk: number | null = null
+  /** True when the last poll failed after data was loaded — the view is showing the last answer. */
+  get stale(): boolean { return this.loaded && this.error !== null }
   private path: string
   private subs = new Set<Listener>()
   private timer: number | undefined
   private busy = false
   private users = 0
+  private failures = 0
+  private delay = BUSY_POLL_MS
 
   constructor(path: string) { this.path = path }
 
@@ -74,15 +83,28 @@ export class Scope<Live> {
   getVersion = () => this.version
 
   private start() {
-    void this.poll()
-    this.timer = window.setInterval(() => { if (!document.hidden) void this.poll() }, POLL_MS)
     document.addEventListener("visibilitychange", this.onVisible)
+    void this.poll()
   }
   private stop() {
-    window.clearInterval(this.timer)
+    window.clearTimeout(this.timer)
     document.removeEventListener("visibilitychange", this.onVisible)
   }
-  private onVisible = () => { if (!document.hidden) void this.poll() }
+  private onVisible = () => {
+    if (document.hidden) return
+    this.failures = 0
+    this.delay = pollCadenceFor(this.live)
+    window.clearTimeout(this.timer)
+    void this.poll()
+  }
+  private schedule() {
+    window.clearTimeout(this.timer)
+    if (this.users === 0 || this.refused) return
+    this.timer = window.setTimeout(() => {
+      if (document.hidden) { this.schedule(); return }
+      void this.poll()
+    }, this.delay)
+  }
 
   private async poll() {
     if (this.busy || this.refused) return
@@ -100,13 +122,22 @@ export class Scope<Live> {
       this.live = b.live
       this.loaded = true
       this.error = null
+      this.lastOk = Date.now()
+      this.failures = 0
+      this.delay = pollCadenceFor(this.live)
     } catch (e) {
       this.error = e instanceof Error ? e.message : String(e)
       if (e instanceof HttpError && e.status === 403) this.refused = true
+      else {
+        ++this.failures
+        const base = this.live ? pollCadenceFor(this.live) : BUSY_POLL_MS
+        this.delay = Math.min(MAX_BACKOFF_MS, base * 2 ** Math.min(this.failures, 5))
+      }
     } finally {
       this.busy = false
       ++this.version
       this.subs.forEach((f) => f())
+      this.schedule()
     }
   }
 }

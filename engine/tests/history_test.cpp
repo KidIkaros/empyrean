@@ -298,6 +298,23 @@ TEST(a_value_a_sample_did_not_yield_is_null_and_an_empty_column_is_left_out) {
     CHECK(!j["c"].contains("lkAr"));                 /* no link counters in these objects */
 }
 
+TEST(old_rows_downsample_to_one_per_second_while_the_recent_window_stays_fast) {
+    History h;
+    for (int i = 0; i < 1200; ++i)
+        h.model_sample("m", stats(7, 100 + i, 2.2e9 + 2e7 * i, 10), 1000.0 + i * 0.2);
+    const json all = h.model_since("m", 0);
+    const int rows = (int)all["t"].size();
+    /* 240 s at 5 Hz is 1200 samples; the last kRecentS keep 5 Hz, the rest collapse to ~1 Hz. */
+    CHECK(rows > History::kRecentS * 5);
+    CHECK(rows < 800);
+    /* Every row is still inside the hour and timestamps are ordered. */
+    const json& t = all["t"];
+    CHECK(t[0].get<double>() >= t[(size_t)rows - 1].get<double>() - History::kKeepS);
+    for (int i = 1; i < rows; ++i) CHECK(t[i - 1].get<double>() < t[i].get<double>());
+    /* The newest window still has 200 ms spacing. */
+    CHECK(t[rows - 1].get<double>() - t[rows - 2].get<double>() < 0.25);
+}
+
 TEST(a_model_s_rows_carry_its_own_cards_figures_from_the_latest_fleet_sample) {
     /* /history?model= answers callers the fleet's routes refuse, so a model's rows carry what its
      * cards report, and only its cards'. */

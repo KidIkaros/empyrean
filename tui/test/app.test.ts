@@ -526,6 +526,7 @@ test("Home shows live /stats, Share shows OpenAI/Anthropic/Dashboard URLs, Docto
   }
 
   assert.ok(formatHelpText().includes("empyrean doctor"))
+  assert.ok(formatHelpText().includes("empyrean init"))
   assert.ok(formatHelpText().includes("empyrean omh"))
   assert.ok(formatHelpText().includes("empyrean watch"))
   assert.ok(formatHelpText().includes("empyrean restart"))

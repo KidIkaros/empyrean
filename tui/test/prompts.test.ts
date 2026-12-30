@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 
@@ -154,30 +155,36 @@ test("empyrean convert --list-recipes names real stock recipes", async () => {
 
 test("empyrean convert forwards args to the rad-convert binary verbatim", async () => {
   const logPath = "/tmp/radtui-test-isolation/prompts-convert.log"
+  const outDir = mkdtempSync(join(tmpdir(), "radtui-convert-"))
+  const outPath = join(outDir, "out.rad")
   process.env.RADTUI_STUB_LOG = logPath
   try {
     const { result } = await captureConsole(() =>
-      dispatchCliSubcommand(["convert", "model.safetensors", "-o", "out.rad", "--max-seqs", "2"], { ...DEFAULT_USER_CONFIG, port: 1 }),
+      dispatchCliSubcommand(["convert", "model.safetensors", "-o", outPath, "--max-seqs", "2"], { ...DEFAULT_USER_CONFIG, port: 1 }),
     )
     assert.equal(result.exitCode, 0)
     const log = readFileSync(logPath, "utf8")
     assert.ok(
-      log.includes("convert model.safetensors -o out.rad --max-seqs 2"),
+      log.includes(`convert model.safetensors -o ${outPath} --max-seqs 2`),
       `the exact argv must reach the binary:\n${log}`,
     )
   } finally {
     delete process.env.RADTUI_STUB_LOG
+    rmSync(outDir, { recursive: true, force: true })
   }
 })
 
 test("empyrean convert surfaces the binary's failure honestly", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "radtui-convert-"))
+  const outPath = join(outDir, "out.rad")
   process.env.RADTUI_STUB_CONVERT_FAIL = "1"
   try {
     const { result } = await captureConsole(() =>
-      dispatchCliSubcommand(["convert", "x.safetensors", "-o", "out.rad"], { ...DEFAULT_USER_CONFIG, port: 1 }),
+      dispatchCliSubcommand(["convert", "x.safetensors", "-o", outPath], { ...DEFAULT_USER_CONFIG, port: 1 }),
     )
     assert.equal(result.exitCode, 1, "the binary's exit code propagates")
   } finally {
     delete process.env.RADTUI_STUB_CONVERT_FAIL
+    rmSync(outDir, { recursive: true, force: true })
   }
 })

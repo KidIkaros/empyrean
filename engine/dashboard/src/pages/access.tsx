@@ -13,6 +13,7 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
   return (
     <button
       type="button"
+      data-sakuga="copy"
       aria-label={label ? `Copy ${label}` : "Copy"}
       className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       onClick={() => {
@@ -79,9 +80,9 @@ export function Access() {
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-4 p-4 md:p-6">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">Network &amp; Sharing</h1>
+        <h1 className="text-xl font-semibold tracking-tight">Connect &amp; API</h1>
         <p className="text-sm text-muted-foreground">
-          Keyless OpenAI &amp; Anthropic endpoints for your workstations, LAN, and Tailscale tailnet.
+          Keyless OpenAI and Anthropic endpoints for your workstations, LAN, and Tailscale tailnet. Copy a client setup and use your fleet from any app.
         </p>
       </div>
 
@@ -119,6 +120,7 @@ export function Access() {
             <button
               key={e.url}
               type="button"
+              aria-pressed={i === picked}
               onClick={() => {
                 setPicked(i)
                 setProbe(null)

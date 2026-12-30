@@ -39,6 +39,7 @@ RECIPES_DIR = os.path.join(RADIANCE_ROOT, "data", "recipes")
 LIBRARY = "/mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-rad"
 SRC_DIR = "/mnt/usb-ATA_SPCC_Solid_State_0123456789ABCDE-0:0-part2/radiance-src"
 FAST_DIR = os.path.expanduser("~/.local/share/empyrean/fast")
+RAD_MEMBW = os.path.join(BUILD, "bin", "rad-membw")
 STATE_DIR = os.path.expanduser("~/.cache/empyrean/rx9060xt")
 DEPLOY_DIR = os.path.join(RADIANCE_ROOT, "deploy", "rx9060xt")
 
@@ -318,6 +319,170 @@ MACHINE = {
     "library_speed_mbs": 266,      # usb hdd measured — cold-load cost per GiB
     "hot_speed_mbs": 4900,         # nvme measured
 }
+
+# Auto-tune truths shared with rad-hillclimb. The outlook in a plan describes what a
+# measured tune will test, using the same defaults and gates as the harness.
+BANDWIDTH_FALLBACK_GBS = 320.0     # spec sheet fallback, labelled in the plan
+DEPTH_BENCH_TOKENS = 8192
+DEPTH_BENCH_SAMPLES = 2
+DEPTH_TOLERANCE_PCT = 5
+VRAM_HEADROOM_FLOOR_MIB = 1536
+KV_RESIDENT_RING_TOKENS = 32768    # engine floor for a streamed KV ring
+KV_STREAM_ARCH_PREFIXES = ("glm5next", "ernie55", "hyv4flash", "qwen4exp", "raon1mini")
+KV_STREAM_NAME_HINTS = ("glm5", "glm-5", "ernie5", "ernie-5", "hyv4", "raon",
+                        "qwen4-35b", "qwen-4-35b", "qwen3.8-flash-next", "qwen3.8-next-flash")
+
+
+def _bandwidth_cache_path():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "radiance", "memory-bandwidth.json")
+
+
+def _read_bandwidth_cache():
+    try:
+        with open(_bandwidth_cache_path()) as f:
+            d = json.load(f)
+        bw = float(d.get("bandwidth_gbs") or 0)
+        if bw > 0:
+            name = d.get("device_name")
+            source = d.get("source") or "measured device copy"
+            if name and "(" not in source:
+                source += f" ({name})"
+            return {"bandwidth_gbs": round(bw, 1), "source": source, "measured": True}
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _write_bandwidth_cache(bw, data):
+    try:
+        p = _bandwidth_cache_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = f"{p}.tmp-{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump({"bandwidth_gbs": round(float(bw), 2),
+                       "device_name": data.get("device_name"), "arch": data.get("arch"),
+                       "source": "measured device copy", "ts": time.time()}, f)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _fleet_busy():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8098/health", timeout=1) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+        models = body.get("models") if isinstance(body, dict) else None
+        if isinstance(models, dict):
+            aliases = {"active", "flagship", "fast"}
+            return any(st and st != "cold" for mid, st in models.items() if mid not in aliases)
+    except Exception:
+        pass
+    return False
+
+
+def memory_bandwidth_outlook():
+    """Measured device-copy bandwidth from cache, else a fresh probed measurement while
+    the fleet is idle, else the labelled spec fallback. Never disturbs a serving model."""
+    cached = _read_bandwidth_cache()
+    if cached:
+        return cached
+    if (not _fleet_busy()) and os.path.isfile(RAD_MEMBW) and os.access(RAD_MEMBW, os.X_OK):
+        try:
+            r = subprocess.run([RAD_MEMBW, "--json"], capture_output=True, text=True, timeout=40)
+            lines = (r.stdout or "").strip().splitlines()
+            data = json.loads(lines[-1]) if lines else {}
+            if r.returncode == 0 and data.get("ok") and data.get("bandwidth_gbs"):
+                bw = float(data["bandwidth_gbs"])
+                _write_bandwidth_cache(bw, data)
+                source = "measured device copy" + (f" ({data['device_name']})" if data.get("device_name") else "")
+                return {"bandwidth_gbs": round(bw, 1), "source": source, "measured": True}
+        except Exception:
+            pass
+    return {"bandwidth_gbs": BANDWIDTH_FALLBACK_GBS,
+            "source": "spec sheet fallback, labelled", "measured": False}
+
+
+def _rad_arch(path):
+    if os.path.isfile(RAD_INFO) and os.access(RAD_INFO, os.X_OK):
+        try:
+            r = subprocess.run([RAD_INFO, path], capture_output=True, text=True, timeout=15)
+            m = re.search(r"^\s+architecture\s+(\S+)", r.stdout or "", re.M)
+            if m:
+                return m.group(1).strip()
+        except Exception:
+            pass
+    return None
+
+
+def supports_host_kv(arch, hint=""):
+    """True when the architecture declares a streamed KV path (kv_stream_ok), either
+    from the container/config truth or, when that is unknown, a family name hint."""
+    a = (arch or "").strip().lower()
+    if a:
+        if a in ("qwen4", "qwen4_moe"):
+            a = "qwen4exp"
+        return any(a.startswith(p) for p in KV_STREAM_ARCH_PREFIXES)
+    h = (hint or "").lower()
+    return any(k in h for k in KV_STREAM_NAME_HINTS)
+
+
+def tuning_outlook(size_bytes=None, arch=None, hint="", is_moe=None):
+    """Projected auto-tune plan for Model Hub: measured bandwidth, working-context
+    depth check, VRAM headroom floor, host-KV eligibility, and a bandwith ceiling for
+    dense GPU-resident models. Numbers are ceilings, clearly labelled."""
+    bw = memory_bandwidth_outlook()
+    gb = (size_bytes / 1e9) if size_bytes else 0.0
+    kv_ok = supports_host_kv(arch, hint)
+    host_kv = {
+        "available": kv_ok,
+        "ring_tokens": KV_RESIDENT_RING_TOKENS if kv_ok else None,
+        "lever": "host-kv" if kv_ok else None,
+        "note": (
+            f"Stream-capable architecture: auto-tune tests host-KV offload (kv-resident: {KV_RESIDENT_RING_TOKENS}) "
+            "to free VRAM for experts/context. Labeled quality; outputs can change slightly."
+            if kv_ok else
+            "Not available: this architecture does not declare a streamed KV path."
+        ),
+    }
+    usable_gb = (MACHINE["vram_total_mib"] - MACHINE["vram_desktop_mib"] - VRAM_HEADROOM_FLOOR_MIB / 1024) / 1024
+    projected = None
+    projected_note = None
+    if gb > 0 and bw:
+        if is_moe is False and gb <= usable_gb:
+            projected = round(bw["bandwidth_gbs"] / gb, 1)
+            projected_note = (f"Memory-bandwidth ceiling for {gb:.1f} GB dense weights at "
+                              f"{bw['bandwidth_gbs']:.0f} GB/s: ~{projected:.0f} tok/s; speculation can go higher, "
+                              "and the tuner measures the real value.")
+        elif is_moe:
+            projected_note = ("MoE decode depends on active expert bytes; auto-tune measures it at short "
+                              "and working context depth.")
+        else:
+            projected_note = ("Weights exceed the VRAM budget with headroom; auto-tune measures tiered "
+                              "decode honestly.")
+    else:
+        projected_note = "Decode is measured by auto-tune; no numeric projection for this target."
+    checks = [
+        f"Bandwidth: {bw['bandwidth_gbs']:.0f} GB/s — {bw['source']}.",
+        f"Depth benchmark: decode at {DEPTH_BENCH_TOKENS} tokens, {DEPTH_BENCH_SAMPLES} samples; "
+        f"reject regressions over {DEPTH_TOLERANCE_PCT}%.",
+        f"VRAM headroom gate: keep at least {VRAM_HEADROOM_FLOOR_MIB} MiB free while loaded.",
+        (f"Host-KV lever: test kv-resident {KV_RESIDENT_RING_TOKENS} (labeled quality)." if kv_ok
+         else "Host-KV lever: skipped — no streamed KV path in this architecture."),
+    ]
+    return {
+        "bandwidth_gbs": bw["bandwidth_gbs"] if bw else None,
+        "bandwidth_source": bw["source"] if bw else "unavailable",
+        "bandwidth_measured": bool(bw and bw.get("measured")),
+        "depth_tokens": DEPTH_BENCH_TOKENS,
+        "depth_samples": DEPTH_BENCH_SAMPLES,
+        "depth_regression_guard_pct": DEPTH_TOLERANCE_PCT,
+        "vram_headroom_floor_mib": VRAM_HEADROOM_FLOOR_MIB,
+        "host_kv": host_kv,
+        "projected_decode_tps": projected,
+        "projected_note": projected_note,
+        "checks": checks,
+    }
 
 # engine-generation format refusals, from docs/ARCHITECTURES.md 2026-12:
 # legacy 1.x block-fp8, MXFP4 trunk, M2XFP4 and ParoQuant are refused at startup.
@@ -1132,6 +1297,7 @@ def main():
                 "summary": f"Local GGUF ({r.get('gguf_arch') or 'unknown'} ftype {r.get('gguf_ftype')}). Prefer original safetensors or a prebuilt .rad container.",
                 "prebuilt_rads": [], "recipes": [], "selected_recipe": None,
                 "recommended_action": "search-rad", "est_cold_load_s": None, "est_tps_note": None,
+                "tuning_outlook": tuning_outlook(None, arch=r.get("gguf_arch"), hint=args.target),
                 "next_steps": ["Search for a prebuilt .rad container on Hugging Face", "Or provide the original safetensors repo to convert cleanly"],
             })
             return 0
@@ -1183,6 +1349,8 @@ def main():
         is_moe = bool(MODEL_FAMILIES[fam]["moe"]) if fam and fam in MODEL_FAMILIES else None
         has_vis = any(k in name.lower() for k in ("vl", "vision", "gemma4", "gemma-4", "muse"))
         can_inst = v in INSTALLABLE_VERDICTS
+        container_arch = _rad_arch(r["path"])
+        outlook = tuning_outlook(sz, arch=container_arch, hint=name, is_moe=is_moe)
         if args.json:
             sec = scan_supply_chain(rad_path=r["path"])
             emit_json({
@@ -1199,6 +1367,7 @@ def main():
                 "recommended_action": "register-and-tune" if can_inst else "blocked",
                 "est_cold_load_s": cold_s,
                 "est_tps_note": "Will be measured honestly by rad-hillclimb (no guesswork)." if v in ("ALL-GPU", "HYBRID-RAM") else lines[0],
+                "tuning_outlook": outlook,
                 "next_steps": ["Register into fleet.yaml (unpinned) with auto-wired tier config and run measured rad-hillclimb"],
             })
             return 0
@@ -1206,6 +1375,8 @@ def main():
         say(f"  tier: [{TIER_LABELS.get(v, v)}] ({sz / 1e9:.1f} GB, ~{cold_s:.0f}s cold load on {'USB' if is_usb else 'NVMe'})")
         for ln in lines:
             say(f"  {ln}")
+        for chk in outlook["checks"]:
+            say(f"  tuning: {chk}")
         if args.go:
             return register_and_finish(r["path"], fam, verdict=v)
         say("to register & tune:  empyrean add {} --go --tune".format(r["path"]))
@@ -1258,6 +1429,7 @@ def main():
                 pv = pick[2]
                 can_inst = pv in INSTALLABLE_VERDICTS
                 cold_s = round(pick[1] / (MACHINE["library_speed_mbs"] * 1024 * 1024), 1)
+                outlook = tuning_outlook(pick[1], arch=None, hint=f"{pick[0]} {r['repo']}", is_moe=is_moe)
                 emit_json({
                     "ok": True, "target": args.target, "kind": "hf-repo", "arch": fam,
                     "is_moe": is_moe, "has_vision": has_vis,
@@ -1274,6 +1446,7 @@ def main():
                     "est_cold_load_s": cold_s,
                     "est_tps_note": (f"~{cold_s:.0f}s cold load on USB SSD; real tok/s measured after hillclimb."
                                      if pv in ("ALL-GPU", "HYBRID-RAM") else rad_items[0]["notes"][0]),
+                    "tuning_outlook": outlook,
                     "next_steps": (["Download prebuilt .rad -> auto-wire tier config (unpinned) -> run rad-tune + rad-hillclimb"]
                                    if can_inst else rad_items[0]["notes"]),
                 })
@@ -1311,6 +1484,8 @@ def main():
                     + " or it will spill onto PCIe (~8-12 tok/s)."
                 )
             sec = scan_supply_chain(files=files, config=config, repo=r["repo"])
+            outlook = tuning_outlook(None, arch=mtype or (archs[0] if archs else None),
+                                     hint=r["repo"], is_moe=is_moe)
             if args.json:
                 emit_json({
                     "ok": True, "target": args.target, "kind": "hf-repo",
@@ -1328,6 +1503,7 @@ def main():
                     "recommended_action": "convert-and-tune" if chosen else "needs-recipe",
                     "est_cold_load_s": None,
                     "est_tps_note": warnings[0] if warnings else "Fit-scored recipe selected; real speed measured after conversion.",
+                    "tuning_outlook": outlook,
                     "next_steps": (["Download safetensors -> verify shards -> convert with " + os.path.basename(chosen[0]) + " -> register & tune"]
                                    if chosen else ["No calibration-free recipe in data/recipes yet."]),
                 })
@@ -1371,6 +1547,7 @@ def main():
                     "summary": "GGUF-only repo. Prefer original safetensors or a prebuilt .rad repo.",
                     "prebuilt_rads": [], "recipes": [], "selected_recipe": None,
                     "recommended_action": "search-rad", "est_cold_load_s": None, "est_tps_note": None,
+                    "tuning_outlook": tuning_outlook(None, hint=args.target),
                     "next_steps": ["Search Hugging Face for a prebuilt .rad container or original safetensors."],
                 })
                 return 0

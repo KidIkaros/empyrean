@@ -32,8 +32,10 @@ namespace server {
 class History {
 public:
     static constexpr int kKeepS = 3600;      /* seconds of samples kept */
-    /* Rows a ring holds: the hour at the five rows a second a watched page is given. */
-    static constexpr int kRows = kKeepS * 5;
+    /* Recent rows keep the five-a-second cadence a watched page is given; older rows are
+     * collapsed to one row a second. kRows is the worst-case row count after compaction. */
+    static constexpr int kRecentS = 120;
+    static constexpr int kRows = kRecentS * 5 + (kKeepS - kRecentS);
     static constexpr int kRequests = 500;    /* finished requests kept for a model */
 
     /* One sample of a model from its /stats object (`body` its text), `t` in unix seconds. */
@@ -70,11 +72,11 @@ public:
     static Row fleet_row(const json& fleet);
 
 private:
-    /* A ring of rows in columns. */
+    /* A ring of rows in columns. Rows older than kRecentS are averaged down to ~1 Hz, so the
+     * hour stays while the five-a-second copy of it does not. */
     struct Series {
         std::vector<double> t;
         std::map<std::string, std::vector<float>> c;
-        size_t head = 0, n = 0;
         void push(double at, const Row& row);
         void write(json& out, double since) const;
     };

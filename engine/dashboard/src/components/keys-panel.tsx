@@ -36,7 +36,8 @@ function CopyKeyButton({ text }: { text: string }) {
   return (
     <button
       type="button"
-      aria-label="Copy key"
+      data-sakuga="copy"
+      aria-label={done ? "Copied" : "Copy key"}
       className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       onClick={() => {
         const finish = () => { setDone(true); window.setTimeout(() => setDone(false), 1200) }
@@ -247,6 +248,7 @@ export function KeysPanel() {
                   <button
                     key={s}
                     type="button"
+                    aria-pressed={mintScope === s}
                     onClick={() => setMintScope(s)}
                     className={cn(
                       "rounded-md border px-3 py-1.5 text-xs transition-colors",

@@ -548,6 +548,38 @@ Front::Activity Front::activity(const std::string& name) const {
     return a;
 }
 
+std::vector<Front::ModelView> Front::snapshot() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<ModelView> out;
+    out.reserve(entries_.size());
+    for (auto& p : entries_) {
+        if (p->removed) continue;
+        ModelView v;
+        v.name = p->name;
+        const Entry* x = routed_locked(p.get());
+        if (!x) x = p.get();
+        v.activity.state = x->state;
+        v.activity.leases = x->leases;
+        v.activity.waiting = x->waiting > 0
+            ? x->waiting
+            : (x->state != State::Open && x->wait_grace_ns > rad_mono_ns() ? 1 : 0);
+        v.activity.last_used_ns = x->last_used_ns;
+        v.activity.uses = x->uses;
+        v.activity.waits = x->waits;
+        v.activity.wait_s = x->wait_s;
+        v.activity.wait_le = x->wait_le;
+        if (!p->members.empty()) {
+            v.virtual_id = true;
+            v.capabilities = pool_caps_locked(p.get(), x);
+        } else {
+            v.capabilities = x ? x->card_caps() : std::string();
+        }
+        v.adapter_leases = p->adapter_leases;
+        out.push_back(std::move(v));
+    }
+    return out;
+}
+
 std::vector<std::string> Front::names() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<std::string> v;

@@ -1209,7 +1209,7 @@ const GENERIC_ALIAS_ROLES = new Set(["default", "coding", "fast", "vision", "moe
 
 /** The user's own short name for a fleet entry: first non-role alias, else the entry id.
  * qwen38/gemma4/qwen4-df2 all resolve from production fleet.yaml exactly this way. */
-export function canonicalFleetShortId(entry: FleetYamlEntry): string {
+export function canonicalFleetShortId(entry: Pick<FleetYamlEntry, "aliases" | "id">): string {
   const meaningful = entry.aliases.filter((a) => !GENERIC_ALIAS_ROLES.has(a.toLowerCase()))
   return meaningful[0] ?? entry.aliases[0] ?? entry.id
 }
@@ -1547,8 +1547,8 @@ export function discoverPresets(): PresetItem[] {
     const base = basename(input.radPath, ".rad")
     const familyTokens = [base.replace(/^(qwen|gemma|inkling|ling|lfm|glm|deepseek|ernie).*/i, "$1").toLowerCase()]
     const bench = matchBench([
-      `radiance-${canonicalFleetShortId(fleetMatch ?? { aliases: [], id: base } as FleetYamlEntry)}-tuned`,
-      `radiance-${canonicalFleetShortId(fleetMatch ?? { aliases: [], id: base } as FleetYamlEntry)}`,
+      `radiance-${canonicalFleetShortId(fleetMatch ?? { aliases: [], id: base })}-tuned`,
+      `radiance-${canonicalFleetShortId(fleetMatch ?? { aliases: [], id: base })}`,
       ...familyTokens.map((t) => `radiance-${t}`),
     ])
     const drive = input.drive
@@ -3596,6 +3596,220 @@ async function probeFleetHealth(port: number): Promise<boolean> {
   }
 }
 
+/* Doctor checks live in small named builders so the orchestration in runDoctorChecks stays
+ * a flat list of checks. Each keeps the exact status/summary/fix wording the doctor contract
+ * and its tests depend on. */
+export function doctorFleetConfig(fleetRaw: string, fleetEntries: FleetYamlEntry[]): DoctorCheck {
+  if (!fleetRaw || fleetEntries.length === 0) {
+    return {
+      id: "fleet-config",
+      category: "Fleet Config",
+      status: "warn",
+      summary: fleetRaw ? "fleet.yaml present but no parseable model entries" : "no fleet.yaml — hot-swap fleet mode unavailable",
+      fixHint: `Check ${PATHS.fleetYaml}`,
+    }
+  }
+  const health = analyzeFleetConfigHealth(fleetRaw, fleetEntries, existsSync)
+  const problems: string[] = []
+  if (health.missingIds.length > 0) problems.push(`${health.missingIds.length}/${health.entryCount} model files missing (${health.missingIds.join(", ")})`)
+  if (health.deadPrefixEntries > 0) problems.push(`${health.deadPrefixEntries} entr${health.deadPrefixEntries === 1 ? "y" : "ies"} with prefix-cache-save but no prefix-cache-mib — saves nothing`)
+  if (health.hardcodedMounts > 0) problems.push(`${health.hardcodedMounts} hardcoded /mnt path${health.hardcodedMounts === 1 ? "" : "s"}`)
+  return {
+    id: "fleet-config",
+    category: "Fleet Config",
+    status: health.missingIds.length > 0 ? "fail" : problems.length > 0 ? "warn" : "pass",
+    summary: problems.length > 0
+      ? problems.join(" · ")
+      : `${health.entryCount} fleet entries, all model files present`,
+    fixHint: health.missingIds.length > 0
+      ? "Mount the model drive or fix the paths — empyrean --check does NOT verify model files exist, so the server dies cryptically ~30s into startup otherwise."
+      : health.deadPrefixEntries > 0
+        ? "Add prefix-cache-mib: <size> next to prefix-cache-save, or drop the dead key (autotune emits this — see Phase 2 fix)."
+        : health.hardcodedMounts > 0
+          ? "Prefer ${RADIANCE_RAD_DIR} over absolute /mnt paths — they break when the drive mounts elsewhere or not at all."
+          : undefined,
+  }
+}
+
+export function doctorKvCapacity(fleetUp: boolean, fleetHealthOk: boolean, tel: TelemetrySnapshot): DoctorCheck {
+  if (fleetUp && tel.liveStats && tel.liveStats.kvTokensTotal > 0) {
+    const cap = assessKvCapacity(tel.liveStats, tel.loadedMaxCtx)
+    return {
+      id: "kv-capacity",
+      category: "KV Cache Headroom",
+      status: cap.severity === "starved" ? "fail" : cap.severity === "tight" ? "warn" : "pass",
+      summary: cap.message || "KV capacity unknown",
+      fixHint:
+        cap.severity === "starved"
+          ? "Long prompts will hard-fail OOM at request time. Shrink KV footprint (kv-cache-dtype i4r, vision-tower-placement: ram), free VRAM, or lower max-model-len — then restart."
+          : cap.severity === "tight"
+            ? "Concurrent full-length sessions will OOM. Consider i4r KV dtype or fewer max-num-seqs."
+            : undefined,
+    }
+  }
+  if (fleetUp && !tel.loadedModelId) {
+    return {
+      id: "kv-capacity",
+      category: "KV Cache Headroom",
+      status: "pass",
+      summary: "no model loaded — KV backing is checked once a model is resident",
+    }
+  }
+  if (fleetUp) {
+    return {
+      id: "kv-capacity",
+      category: "KV Cache Headroom",
+      status: "warn",
+      summary: fleetHealthOk && !tel.serverRunning
+        ? "server answering /health but telemetry hasn't attached — KV capacity stats unavailable"
+        : "server running but KV capacity stats unavailable — cannot verify backing",
+      fixHint: "Check /stats on the server; older empyrean builds may not expose kv_tokens_total.",
+    }
+  }
+  return {
+    id: "kv-capacity",
+    category: "KV Cache Headroom",
+    status: "pass",
+    summary: "server not running — backing is assessed live in the Models tab when serving",
+  }
+}
+
+export function doctorKvCalibration(tel: TelemetrySnapshot, entries: FleetYamlEntry[]): DoctorCheck | null {
+  const loaded = tel.loadedModelId
+  const entry = entries.find((e) => e.id === loaded || e.aliases.includes(loaded))
+  if (tel.serverRunning && entry && entry.autotuneKvTokens > 0 && tel.liveStats && tel.liveStats.kvTokensTotal > 0) {
+    const drift = assessKvDrift(tel.liveStats.kvTokensTotal, entry.autotuneKvTokens)
+    return {
+      id: "kv-calibration",
+      category: "Autotune Calibration",
+      status: drift.severity === "drift" ? "warn" : "pass",
+      summary: `${entry.id}: ${drift.message}`,
+      fixHint:
+        drift.severity === "drift"
+          ? "Report the measured/predicted pair — it recalibrates kv_pool_mib for this architecture. The prediction lives in fleet.yaml metadata (autotune-kv-tokens)."
+          : undefined,
+    }
+  }
+  if (tel.serverRunning && entry && entry.autotuneKvTokens === 0) {
+    return {
+      id: "kv-calibration",
+      category: "Autotune Calibration",
+      status: "pass",
+      summary: `${entry.id}: no autotune prediction recorded — re-run rad-autotune --apply to enable drift tracking`,
+    }
+  }
+  return null
+}
+
+export function doctorEndpointExposure(fleetUp: boolean, tel: TelemetrySnapshot, cfg: RadTuiUserConfig): DoctorCheck {
+  const exposed = fleetUp && tel.serverHost && tel.serverHost !== "127.0.0.1" && tel.serverHost !== "::1" && tel.serverHost !== "localhost"
+  const keyed = Boolean(resolveRadianceApiKey(cfg.apiKey))
+  return {
+    id: "bind-auth",
+    category: "Endpoint Exposure",
+    status: !fleetUp ? "pass" : !exposed ? "pass" : keyed ? "pass" : "warn",
+    summary: !fleetUp
+      ? "server not running — no endpoint exposed"
+      : !exposed
+        ? `bound to ${tel.serverHost || "loopback"} — not network-reachable`
+        : keyed
+          ? `bound to ${tel.serverHost} with an API password set`
+          : `bound to ${tel.serverHost} with NO API password — anyone who can reach it can use the GPU and read/inject conversations`,
+    fixHint:
+      exposed && !keyed
+        ? "Set a password: press k in the Share tab (or RADIANCE_API_KEY) and restart — clients then need the key. Deliberate keyless LAN use is fine on a trusted network; just know it is open."
+        : undefined,
+  }
+}
+
+export function doctorMemlock(): DoctorCheck {
+  let memlockDesc = "unknown"
+  let memlockOk = true
+  try {
+    const limits = readFileSync("/proc/self/limits", "utf8")
+    const line = limits.split("\n").find((l) => l.startsWith("Max locked memory"))
+    if (line) {
+      const parts = line.replace("Max locked memory", "").trim().split(/\s+/)
+      const soft = parts[0] ?? "unknown"
+      memlockDesc = soft
+      if (soft !== "unlimited" && Number(soft) < 1024 * 1024 * 1024) {
+        memlockOk = false
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    id: "rlimit-memlock",
+    category: "Pinned RAM Limit",
+    status: memlockOk ? "pass" : "warn",
+    summary: `Max locked memory (RLIMIT_MEMLOCK): ${memlockDesc}`,
+    fixHint: memlockOk ? undefined : "Low memlock limit can restrict pinned host RAM for MoE offloading (ulimit -l unlimited).",
+  }
+}
+
+export async function doctorNetworkFirewall(cfg: RadTuiUserConfig, tel: TelemetrySnapshot): Promise<DoctorCheck> {
+  let ufwNote = "firewall status unknown"
+  let ufwWarn = false
+  try {
+    const { stdout } = await execFileAsync("ufw", ["status"], { timeout: 800 })
+    if (/inactive/i.test(stdout)) {
+      ufwNote = "ufw inactive"
+    } else if (stdout.includes(String(cfg.port))) {
+      ufwNote = `ufw allows port ${cfg.port}`
+    } else {
+      ufwNote = `ufw active (port ${cfg.port} not listed)`
+      ufwWarn = true
+    }
+  } catch {
+    ufwNote = "ufw requires sudo to inspect"
+    ufwWarn = cfg.bindMode !== "localhost"
+  }
+  const subnet = deriveLanSubnet(tel.lanIp)
+  const fwHint =
+    cfg.bindMode === "lan"
+      ? `If remote PC times out on port ${cfg.port}, run: sudo ufw allow from ${subnet} to any port ${cfg.port} proto tcp`
+      : `If remote clients time out on port ${cfg.port}, run: sudo ufw allow in on tailscale0 to any port ${cfg.port} proto tcp`
+  return {
+    id: "network-tailscale",
+    category: "LAN & Tailscale Firewall",
+    status: tel.tailscaleOnline && !ufwWarn ? "pass" : "warn",
+    summary: `LAN ${tel.lanIp} · ${tel.tailscaleOnline ? `Tailscale online (${tel.tailscaleHost} · ${tel.tailscaleIp}, ${tel.tailscalePeers.filter((p) => p.online).length} peers online)` : "Tailscale offline"} · ${ufwNote}`,
+    fixHint:
+      !tel.tailscaleOnline && cfg.bindMode === "tailnet"
+        ? "Run 'tailscale up' to connect your second workstation (or switch to Home LAN)."
+        : ufwWarn
+          ? fwHint
+          : undefined,
+  }
+}
+
+export async function doctorOmhHermes(cfg: RadTuiUserConfig): Promise<DoctorCheck> {
+  const [hasOmh, hasHermes] = await Promise.all([whichBin("omh"), whichBin("hermes")])
+  const profileDir = cfg.omhProfileDir || PATHS.omhProfileDir
+  const hasOmhProfile = existsSync(join(profileDir, "config.yaml"))
+  let reasoningHighWarn = false
+  if (hasOmhProfile) {
+    try {
+      const yaml = readFileSync(join(profileDir, "config.yaml"), "utf8")
+      reasoningHighWarn = /^\s*reasoning_effort:\s*high\b/m.test(yaml)
+    } catch {
+      // ignore
+    }
+  }
+  return {
+    id: "omh-hermes",
+    category: "OMH & Hermes",
+    status: !hasHermes ? "fail" : hasOmh && hasOmhProfile ? (reasoningHighWarn ? "warn" : "pass") : "warn",
+    summary: `omh: ${hasOmh ? "installed" : "missing"}, hermes: ${hasHermes ? "installed" : "missing"}, profile omh-tui: ${hasOmhProfile ? "ready" : "missing"}${reasoningHighWarn ? " (default reasoning_effort=high)" : ""}`,
+    fixHint: !hasHermes
+      ? "Install hermes CLI before running 'empyrean omh'."
+      : reasoningHighWarn
+        ? "Note: omh-tui defaults to reasoning_effort=high; 'empyrean omh' automatically passes '--reasoning medium' when serving Qwen 3.8 27B."
+        : undefined,
+  }
+}
+
 export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnapshot): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = []
 
@@ -3693,10 +3907,7 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
           : undefined,
   })
 
-  // 3b. Fleet config health — the failure modes that actually broke production:
-  // model files that don't exist (unmounted drive → cryptic death 30s into start),
-  // prefix-cache-save without prefix-cache-mib (server itself warns it saves nothing),
-  // and hardcoded /mnt paths that break when the drive mounts elsewhere.
+  // 3b. Fleet config health — model files, dead prefix-cache keys, hardcoded mounts.
   {
     let fleetRaw = ""
     try {
@@ -3704,216 +3915,29 @@ export async function runDoctorChecks(cfg: RadTuiUserConfig, tel: TelemetrySnaps
     } catch {
       // ignore
     }
-    const fleetEntries = parseFleetYamlModels(PATHS.fleetYaml)
-    if (!fleetRaw || fleetEntries.length === 0) {
-      checks.push({
-        id: "fleet-config",
-        category: "Fleet Config",
-        status: "warn",
-        summary: fleetRaw ? "fleet.yaml present but no parseable model entries" : "no fleet.yaml — hot-swap fleet mode unavailable",
-        fixHint: `Check ${PATHS.fleetYaml}`,
-      })
-    } else {
-      const health = analyzeFleetConfigHealth(fleetRaw, fleetEntries, existsSync)
-      const problems: string[] = []
-      if (health.missingIds.length > 0) problems.push(`${health.missingIds.length}/${health.entryCount} model files missing (${health.missingIds.join(", ")})`)
-      if (health.deadPrefixEntries > 0) problems.push(`${health.deadPrefixEntries} entr${health.deadPrefixEntries === 1 ? "y" : "ies"} with prefix-cache-save but no prefix-cache-mib — saves nothing`)
-      if (health.hardcodedMounts > 0) problems.push(`${health.hardcodedMounts} hardcoded /mnt path${health.hardcodedMounts === 1 ? "" : "s"}`)
-      checks.push({
-        id: "fleet-config",
-        category: "Fleet Config",
-        status: health.missingIds.length > 0 ? "fail" : problems.length > 0 ? "warn" : "pass",
-        summary: problems.length > 0
-          ? problems.join(" · ")
-          : `${health.entryCount} fleet entries, all model files present`,
-        fixHint: health.missingIds.length > 0
-          ? "Mount the model drive or fix the paths — empyrean --check does NOT verify model files exist, so the server dies cryptically ~30s into startup otherwise."
-          : health.deadPrefixEntries > 0
-            ? "Add prefix-cache-mib: <size> next to prefix-cache-save, or drop the dead key (autotune emits this — see Phase 2 fix)."
-            : health.hardcodedMounts > 0
-              ? "Prefer ${RADIANCE_RAD_DIR} over absolute /mnt paths — they break when the drive mounts elsewhere or not at all."
-              : undefined,
-      })
-    }
+    checks.push(doctorFleetConfig(fleetRaw, parseFleetYamlModels(PATHS.fleetYaml)))
   }
 
-  // 3c. KV cache backing — the exact starvation that made long prompts OOM while
-  // the server reported healthy. Only assessable against a live server. fleetUp
-  // includes the /health probe result so a telemetry-missed fleet doesn't read
-  // as "not running" next to a busy port (upstream report §9 contradiction).
+  // 3c. KV cache backing against a live server (or the /health probe that found it).
+  checks.push(doctorKvCapacity(fleetUp, fleetHealthOk, tel))
+
+  // 3d. Autotune calibration drift between the recorded prediction and live KV capacity.
   {
-    if (fleetUp && tel.liveStats && tel.liveStats.kvTokensTotal > 0) {
-      const cap = assessKvCapacity(tel.liveStats, tel.loadedMaxCtx)
-      checks.push({
-        id: "kv-capacity",
-        category: "KV Cache Headroom",
-        status: cap.severity === "starved" ? "fail" : cap.severity === "tight" ? "warn" : "pass",
-        summary: cap.message || "KV capacity unknown",
-        fixHint:
-          cap.severity === "starved"
-            ? "Long prompts will hard-fail OOM at request time. Shrink KV footprint (kv-cache-dtype i4r, vision-tower-placement: ram), free VRAM, or lower max-model-len — then restart."
-            : cap.severity === "tight"
-              ? "Concurrent full-length sessions will OOM. Consider i4r KV dtype or fewer max-num-seqs."
-              : undefined,
-      })
-    } else if (fleetUp) {
-      checks.push({
-        id: "kv-capacity",
-        category: "KV Cache Headroom",
-        status: "warn",
-        summary: fleetHealthOk && !tel.serverRunning
-          ? "server answering /health but telemetry hasn't attached — KV capacity stats unavailable"
-          : "server running but KV capacity stats unavailable — cannot verify backing",
-        fixHint: "Check /stats on the server; older empyrean builds may not expose kv_tokens_total.",
-      })
-    } else {
-      checks.push({
-        id: "kv-capacity",
-        category: "KV Cache Headroom",
-        status: "pass",
-        summary: "server not running — backing is assessed live in the Models tab when serving",
-      })
-    }
+    const calibration = doctorKvCalibration(tel, parseFleetYamlModels(PATHS.fleetYaml))
+    if (calibration) checks.push(calibration)
   }
 
-  // 3d. Autotune calibration drift — closes the loop on the estimator. Compares the
-  // prediction autotune recorded in fleet metadata at apply time against what the
-  // running server actually provisioned. Large persistent drift means the memory
-  // model is miscalibrated for the loaded architecture.
-  {
-    const entries = parseFleetYamlModels(PATHS.fleetYaml)
-    const loaded = tel.loadedModelId
-    const entry = entries.find((e) => e.id === loaded || e.aliases.includes(loaded))
-    if (tel.serverRunning && entry && entry.autotuneKvTokens > 0 && tel.liveStats && tel.liveStats.kvTokensTotal > 0) {
-      const drift = assessKvDrift(tel.liveStats.kvTokensTotal, entry.autotuneKvTokens)
-      checks.push({
-        id: "kv-calibration",
-        category: "Autotune Calibration",
-        status: drift.severity === "drift" ? "warn" : "pass",
-        summary: `${entry.id}: ${drift.message}`,
-        fixHint:
-          drift.severity === "drift"
-            ? "Report the measured/predicted pair — it recalibrates kv_pool_mib for this architecture. The prediction lives in fleet.yaml metadata (autotune-kv-tokens)."
-            : undefined,
-      })
-    } else if (tel.serverRunning && entry && entry.autotuneKvTokens === 0) {
-      checks.push({
-        id: "kv-calibration",
-        category: "Autotune Calibration",
-        status: "pass",
-        summary: `${entry.id}: no autotune prediction recorded — re-run rad-autotune --apply to enable drift tracking`,
-      })
-    }
-  }
-
-  // 3b. Exposure posture: a non-loopback bind without an API password is an open endpoint.
-  // Warn rather than fail — keyless LAN is a legitimate deliberate choice for a trusted
-  // network, but it must never be invisible.
-  {
-    const exposed = fleetUp && tel.serverHost && tel.serverHost !== "127.0.0.1" && tel.serverHost !== "::1" && tel.serverHost !== "localhost"
-    const keyed = Boolean(resolveRadianceApiKey(cfg.apiKey))
-    checks.push({
-      id: "bind-auth",
-      category: "Endpoint Exposure",
-      status: !fleetUp ? "pass" : !exposed ? "pass" : keyed ? "pass" : "warn",
-      summary: !fleetUp
-        ? "server not running — no endpoint exposed"
-        : !exposed
-          ? `bound to ${tel.serverHost || "loopback"} — not network-reachable`
-          : keyed
-            ? `bound to ${tel.serverHost} with an API password set`
-            : `bound to ${tel.serverHost} with NO API password — anyone who can reach it can use the GPU and read/inject conversations`,
-      fixHint:
-        exposed && !keyed
-          ? "Set a password: press k in the Share tab (or RADIANCE_API_KEY) and restart — clients then need the key. Deliberate keyless LAN use is fine on a trusted network; just know it is open."
-          : undefined,
-    })
-  }
+  // 3e. Exposure posture: a non-loopback bind without an API password is open.
+  checks.push(doctorEndpointExposure(fleetUp, tel, cfg))
 
   // 4. RLIMIT_MEMLOCK
-  let memlockDesc = "unknown"
-  let memlockOk = true
-  try {
-    const limits = readFileSync("/proc/self/limits", "utf8")
-    const line = limits.split("\n").find((l) => l.startsWith("Max locked memory"))
-    if (line) {
-      const parts = line.replace("Max locked memory", "").trim().split(/\s+/)
-      const soft = parts[0] ?? "unknown"
-      memlockDesc = soft
-      if (soft !== "unlimited" && Number(soft) < 1024 * 1024 * 1024) {
-        memlockOk = false
-      }
-    }
-  } catch {
-    // ignore
-  }
-  checks.push({
-    id: "rlimit-memlock",
-    category: "Pinned RAM Limit",
-    status: memlockOk ? "pass" : "warn",
-    summary: `Max locked memory (RLIMIT_MEMLOCK): ${memlockDesc}`,
-    fixHint: memlockOk ? undefined : "Low memlock limit can restrict pinned host RAM for MoE offloading (ulimit -l unlimited).",
-  })
+  checks.push(doctorMemlock())
 
   // 5. Tailscale & UFW firewall readiness
-  let ufwNote = "firewall status unknown"
-  let ufwWarn = false
-  try {
-    const { stdout } = await execFileAsync("ufw", ["status"], { timeout: 800 })
-    if (/inactive/i.test(stdout)) {
-      ufwNote = "ufw inactive"
-    } else if (stdout.includes(String(cfg.port))) {
-      ufwNote = `ufw allows port ${cfg.port}`
-    } else {
-      ufwNote = `ufw active (port ${cfg.port} not listed)`
-      ufwWarn = true
-    }
-  } catch {
-    ufwNote = "ufw requires sudo to inspect"
-    ufwWarn = cfg.bindMode !== "localhost"
-  }
-  const subnet = deriveLanSubnet(tel.lanIp)
-  const fwHint =
-    cfg.bindMode === "lan"
-      ? `If remote PC times out on port ${cfg.port}, run: sudo ufw allow from ${subnet} to any port ${cfg.port} proto tcp`
-      : `If remote clients time out on port ${cfg.port}, run: sudo ufw allow in on tailscale0 to any port ${cfg.port} proto tcp`
-  checks.push({
-    id: "network-tailscale",
-    category: "LAN & Tailscale Firewall",
-    status: tel.tailscaleOnline && !ufwWarn ? "pass" : "warn",
-    summary: `LAN ${tel.lanIp} · ${tel.tailscaleOnline ? `Tailscale online (${tel.tailscaleHost} · ${tel.tailscaleIp}, ${tel.tailscalePeers.filter((p) => p.online).length} peers online)` : "Tailscale offline"} · ${ufwNote}`,
-    fixHint:
-      !tel.tailscaleOnline && cfg.bindMode === "tailnet"
-        ? "Run 'tailscale up' to connect your second workstation (or switch to Home LAN)."
-        : ufwWarn
-          ? fwHint
-          : undefined,
-  })
+  checks.push(await doctorNetworkFirewall(cfg, tel))
 
   // 6. OMH & Hermes integration
-  const [hasOmh, hasHermes] = await Promise.all([whichBin("omh"), whichBin("hermes")])
-  const profileDir = cfg.omhProfileDir || PATHS.omhProfileDir
-  const hasOmhProfile = existsSync(join(profileDir, "config.yaml"))
-  let reasoningHighWarn = false
-  if (hasOmhProfile) {
-    try {
-      const yaml = readFileSync(join(profileDir, "config.yaml"), "utf8")
-      reasoningHighWarn = /^\s*reasoning_effort:\s*high\b/m.test(yaml)
-    } catch {
-      // ignore
-    }
-  }
-  checks.push({
-    id: "omh-hermes",
-    category: "OMH & Hermes",
-    status: !hasHermes ? "fail" : hasOmh && hasOmhProfile ? (reasoningHighWarn ? "warn" : "pass") : "warn",
-    summary: `omh: ${hasOmh ? "installed" : "missing"}, hermes: ${hasHermes ? "installed" : "missing"}, profile omh-tui: ${hasOmhProfile ? "ready" : "missing"}${reasoningHighWarn ? " (default reasoning_effort=high)" : ""}`,
-    fixHint: !hasHermes
-      ? "Install hermes CLI before running 'empyrean omh'."
-      : reasoningHighWarn
-        ? "Note: omh-tui defaults to reasoning_effort=high; 'empyrean omh' automatically passes '--reasoning medium' when serving Qwen 3.8 27B."
-        : undefined,
-  })
+  checks.push(await doctorOmhHermes(cfg))
 
   // 7. Vercel Labs portless
   const hasPortless = existsSync(PATHS.portlessBin)

@@ -603,6 +603,14 @@ struct FleetStatusMetadataTestAccess {
             fleet.front_.add(e.name, e.aliases, cfg.load_timeout_ms, false, {}, false,
                              e.cfg.max_ctx, false, {}, {}, e.metadata);
         const json st = fleet.status(false);
+        /* Wire contract: every top-level and model field the dashboard's api.ts reads for
+         * /admin/fleet must stay present under its declared name. */
+        for (const char* k : { "version", "uptime_s", "models", "cards", "groups", "host", "warm_up" })
+            CHECK(st.contains(k));
+        for (const char* k : { "budget_bytes", "copies_bytes", "held_bytes" })
+            CHECK(st["host"].contains(k));
+        for (const char* k : { "queued", "loading", "drive_only_bytes" })
+            CHECK(st["warm_up"].contains(k));
         REQUIRE(st.contains("models"));
         const json& models = st["models"];
         REQUIRE_EQ(models.size(), size_t(2));
@@ -613,6 +621,9 @@ struct FleetStatusMetadataTestAccess {
         };
         const json* q = by_id("q");
         REQUIRE(q != nullptr);
+        for (const char* k : { "id", "state", "in_flight", "waiting", "priority", "pinned", "tp",
+                               "parks", "restores", "loads", "unloads" })
+            CHECK(q->contains(k));
         REQUIRE(q->contains("metadata"));
         CHECK_EQ((*q)["metadata"]["display_name"].get<std::string>(), "Qwen 27B");
         CHECK_EQ((*q)["metadata"]["role"].get<std::string>(), "primary");

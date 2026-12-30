@@ -26,6 +26,10 @@
 
 ## The keyring — api credentials are scoped, revocable, server-generated (added 2026-12-18)
 
+> CURRENT POSTURE (2026-12-19): KEYS RETIRED — production is fully keyless. See "KEYS RETIRED"
+> below. This section and "Keyring production posture" describe the dormant machinery; do not
+> reactivate it in production without an operator directive.
+
 - `rad-<64hex>` keys with operator/service scopes live in `<state>/keyring.json` (0600);
   at rest only domain-separated SHA3-256 digests (`"radiance-keyring/v1" ‖ key`). The
   static config api-key bootstraps in ONCE as a revocable operator key named `bootstrap`,
@@ -150,7 +154,9 @@ and the systemd unit passes `--host 0.0.0.0` explicitly. Clients on the LAN conf
 the machine's LAN address directly. The keyless admit is PEER-scoped in the transport
 (socket peer, never the attributed one) — since 2026-12-20 the home subnet is inside
 it (see the trusted-subnet section); tailnet-direct, docker bridges and every other
-network stay keyed, exactly what the keyring is for.
+network stay keyed, exactly what the keyring is for. (Superseded for the tailnet on 2026-12-20:
+`100.64.0.0/10` joined the keyless subnets — see "Trusted-subnet keyless posture" below;
+docker bridges and every other network stay keyed.)
 The mesh ingress binds loopback always, whatever the operator port binds (hardcoded
 in http.cpp — tunnel traffic is local by the time the bridge hands it over).
 
@@ -445,7 +451,10 @@ which is how the box's own LAN address passes). Production carries `192.168.1.0/
 - STARTUP-TIME, same as loopback-keyless: OperatorView is constructor-built, so changing
   the list needs a fleet restart; reload does not move it.
 
-## Agent operations key (added 2026-12-18)
+## Agent operations key (added 2026-12-18 — dormant since KEYS RETIRED 2026-12-19)
+
+> CURRENT POSTURE: production is keyless; agent sessions reach the fleet through loopback/LAN.
+> This section documents the dormant keyring workflow if keys are ever restored.
 
 - `~/.config/empyrean/devin-test.env` (0600, sourceable) holds the `devin-test` operator
   key — the credential agent sessions use for fleet operations. Source it instead of

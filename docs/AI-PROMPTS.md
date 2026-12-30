@@ -39,7 +39,7 @@ You are driving **Empyrean**, a local AMD ROCm/HIP AI inference engine, fleet ma
 ### Mental Model & Control Authority
 - **One process, one port**: `empyrean-fleet.service` serves all configured models on `http://127.0.0.1:8098` (keyless on loopback and configured `server.keyless-subnet` ranges).
 - **Single control authority**: All state lives in the Fleet API (`:8098`) and `fleet.yaml`. Use the `empyrean` CLI or `/admin/*` HTTP endpoints; never spawn a second server on `:8098`.
-- **Canonical IDs & virtual pools**: Use canonical model IDs for control actions (`POST /admin/models/<id>/choose`, `load`, `unload`, `park`, `pin`, `unpin`). Use the `active` virtual pool for inference requests that should reuse whichever model is already resident without triggering a cold swap.
+- **Canonical IDs & virtual pools**: Use canonical model IDs for control actions (`POST /admin/models/<id>/choose`, `load`, `unload`, `park`, `pin`, `unpin`). Fresh fleets have no role aliases. To reuse whichever model is already resident without a cold swap, read its canonical id from `empyrean status --json` or `/admin/fleet` and name that id in the request. Only use a virtual pool id from `fleet.yaml` when your fleet defines one.
 - **Containers**: Models serve from `.rad` containers built by `rad-convert` using `.recipe` files (`engine/data/recipes/`). Inspect any container with `rad-info <model.rad>`.
 
 ### Inspect First (Always Read-Only Before Acting)
@@ -103,8 +103,8 @@ Once installed and `empyrean-fleet.service` is active:
 3. If I want a second machine connected:
    - Show the exact `ufw` rule needed for port `8098/tcp` on LAN/Tailscale subnets.
    - Give me the one-liner for the client machine:
-     `curl -fsSL http://<hostname>.local:8098/connect.sh | bash -s -- --model active`
-     (or `empyrean connect <url> --model active`).
+     `curl -fsSL http://<hostname>.local:8098/connect.sh | bash -s -- --model <canonical-id>`
+     (or `empyrean connect <url> --model <canonical-id>`). List ids with `/v1/models`.
 
 ### Step 4 — End-to-End Proof
 Run `empyrean test` (if a model is configured) or `empyrean status --json` and confirm `/health`, `/v1/models`, and Studio (`http://127.0.0.1:8098/`) are healthy. Do not silently edit GRUB, sudoers, or firewall rules without showing me the exact commands first.
@@ -144,7 +144,7 @@ Help me find, pre-flight, and install a model into **Empyrean**: `<MODEL_NAME_OR
    ```sh
    ./engine/build/bin/empyrean --check --config <fleet.yaml>
    ```
-4. If the model belongs in the `active` virtual pool (and is a GPU chat model), ask whether to add its canonical ID to `active.pool` and `groups.gpu0-exclusive`.
+4. If the fleet defines a virtual pool and the model belongs in it (and is a GPU chat model), ask whether to add its canonical ID to that `pool:` and `groups.gpu0-exclusive`. Do not assume role aliases such as `active` or `fast` exist; a fresh fleet has none.
 
 ### Step 3 — Verify Live
 1. Reload cleanly (`empyrean fleet reload` or `POST /admin/reload`) and verify the card appears in `GET /v1/models` with the expected `max_model_len`.
@@ -259,8 +259,8 @@ Run these first without disrupting any resident model:
 ### Step 2 — Safe Operations Cheat Sheet
 - **Deliberately switch the active model** (retires any pinned exclusive-group resident gracefully and pins the new choice):
   `curl -s -X POST http://127.0.0.1:8098/admin/models/<canonical-id>/choose`
-  *(Never call `choose` on a virtual pool like `active` — it returns `409`; choose a concrete member ID.)*
-- **Use whichever model is already warm** (zero risk of cold swap): send inference requests with `"model": "active"`.
+  *(Never call `choose` on a virtual pool — it returns `409`; choose a concrete member ID. Fresh fleets have no role aliases, so use the resident model's canonical id from `empyrean status --json` or `/admin/fleet`.)*
+- **Use whichever model is already warm** (zero risk of cold swap): read the resident model from `empyrean status` or `GET /admin/fleet`, then name its canonical id in the `model` field. The fleet has no role aliases.
 - **Unload / free VRAM before gaming or heavy GPU work**:
   `empyrean unload <canonical-id>` (or `POST /admin/models/<id>/unload`; if pinned, unpin/park first or stop the fleet with `empyrean stop` so prefix cache saves cleanly).
 - **Reload after editing `fleet.yaml`**: validate with `--check` first, then `empyrean fleet reload` (or `POST /admin/reload`).
@@ -269,7 +269,7 @@ Run these first without disrupting any resident model:
 - **Security audit a model**: `empyrean audit <canonical-id> --pack quick` (zero-dependency) or `--pack agent` (garak).
 
 ### Step 3 — Diagnose Common Symptoms by Exact Signal
-- **`503 pinned_conflict`**: Another model in the same exclusive group is pinned. The refused model stays `cold` (healthy). Remedy: switch deliberately via `POST /admin/models/<id>/choose` or query `active`.
+- **`503 pinned_conflict`**: Another model in the same exclusive group is pinned. The refused model stays `cold` (healthy). Remedy: switch deliberately via `POST /admin/models/<id>/choose` or unload the pinned resident.
 - **`503 insufficient_memory`**: Requested model's pinned host RAM + active residents would breach `memory.host-floor-mib`. Remedy: unload existing resident or close RAM-heavy desktop apps; never remove the host floor blindly.
 - **`400 context_length_exceeded`**: Pre-flight refusal carrying `n_prompt_tokens` and `n_ctx`. Compact conversation history below `n_ctx` (or switch to a higher-context model).
 - **Slow/silent wait on first turn**: Cold loads take ~15–90s depending on NVMe vs USB (`O_DIRECT`); streaming requests emit `: loading model <id> (reading weights X of Y)` SSE keepalive comments every ~10s.

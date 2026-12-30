@@ -48,7 +48,8 @@ def digest():
 # The interfaces of dashboard/src/lib/api.ts that describe a route's object, and the name the
 # engine's test knows each object by.
 READS = [("Stats", "stats"), ("RunningRequest", "requests"), ("DraftPosition", "draft_positions"),
-         ("Experts", "experts"), ("ExpertTier", "tiers"), ("Sessions", "sessions"), ("Session", "session")]
+         ("Experts", "experts"), ("ExpertTier", "tiers"), ("Sessions", "sessions"), ("Session", "session"),
+         ("HistoryBody", "history")]
 
 
 def reads():
@@ -56,7 +57,11 @@ def reads():
     src = open(os.path.join(DASH, "src", "lib", "api.ts"), encoding="utf-8").read()
     out = []
     for iface, obj in READS:
-        at = src.index("export interface %s {" % iface)
+        at = src.find("export interface %s {" % iface)
+        if at < 0:
+            at = src.find("export interface %s<" % iface)
+        if at < 0:
+            raise SystemExit("api.ts has no interface %s" % iface)
         i = src.index("{", at) + 1
         depth, word, start = 0, "", True
         while depth >= 0:

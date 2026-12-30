@@ -20,6 +20,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { actionLog, pendingActionFor, runFleetAction, useActionVersion, type FleetAction } from "@/lib/actions"
 import type { FleetModel } from "@/lib/api"
+import { modelActionState } from "@/lib/model-actions"
 import { fBytes, fDur } from "@/lib/format"
 import { displayNameOf, hasOwnName } from "@/lib/names"
 import { chatHref } from "@/lib/ui"
@@ -27,13 +28,12 @@ import { chatHref } from "@/lib/ui"
 /** What the buttons of one model are right now, and the confirmation the destructive ones pass
  * through. Rendered compactly; onClick propagation stops here so a row click still navigates.
  * Default action is unpinned `load` so the fleet swaps dynamically instead of pinning models. */
-export function ModelActions({ model, compact = false }: { model: FleetModel; compact?: boolean }) {
+export function ModelActions({ model, compact = false, hideChat = false }: { model: FleetModel; compact?: boolean; hideChat?: boolean }) {
   useActionVersion()
   const [confirming, setConfirming] = useState<"park" | "unload" | null>(null)
   const [error, setError] = useState<string | null>(null)
   const pending = pendingActionFor(model.id, model)
-  const busy = pending !== null || !!model.doing
-  const inflight = model.in_flight ?? 0
+  const { busy, inflight, canLoad, canPark, pinned, canUnload, canPin, loadLabel } = modelActionState(model, pending)
 
   const fire = (action: FleetAction) => {
     setError(null)
@@ -47,12 +47,6 @@ export function ModelActions({ model, compact = false }: { model: FleetModel; co
   }
 
   const state = model.state
-  const canLoad = !busy && (state === "cold" || state === "failed" || state === "parked")
-  const canPark = !busy && state === "resident"
-  const pinned = !!model.pinned
-  const canUnload = !busy && (state === "resident" || state === "parked") && !pinned
-  const canPin = !busy && !pinned && (state === "resident" || state === "cold" || state === "parked")
-  const loadLabel = state === "parked" ? "Restore" : "Load"
 
   if (model.adapter) return null
 
@@ -65,7 +59,7 @@ export function ModelActions({ model, compact = false }: { model: FleetModel; co
           <TooltipContent>Load this model dynamically (unpinned — swaps out cleanly when you use another)</TooltipContent>
         </Tooltip>
       )}
-      {!compact && (
+      {!compact && !hideChat && (
         <Button size="xs" variant="ghost" render={<a href={chatHref(model.id)} />}>
           <MessageSquare className="size-3" />
           Chat

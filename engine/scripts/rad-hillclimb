@@ -76,11 +76,19 @@ RADIANCE_BIN = _EMPYREAN_BIN if os.path.isfile(_EMPYREAN_BIN) and os.access(_EMP
 RAD_INFO = os.path.join(REPO, "build/bin/rad-info")
 RAD_AUTOTUNE = os.path.join(REPO, "build/bin/rad-autotune")
 RAD_TUNE = os.path.join(REPO, "build/bin/rad-tune")
+RAD_MEMBW = os.path.join(REPO, "build/bin/rad-membw")
 RADIANCE_HOME = os.path.join(REPO, "build/radiance_home")
 DEPLOY_DIR = os.path.join(REPO, "deploy/rx9060xt")
 
 MIB = 1024.0 * 1024.0
 GIB = 1024.0 ** 3
+DEFAULT_BANDWIDTH_GBS = 320.0
+DEFAULT_DEPTH_TOKENS = 8192
+DEFAULT_DEPTH_SAMPLES = 2
+DEFAULT_MIN_VRAM_HEADROOM_MIB = 1536.0
+DEPTH_DECODE_TOLERANCE = 0.05
+# Architectures whose engine plugin declares a streamed KV path (kv_stream_ok).
+KV_STREAM_ARCH_PREFIXES = ("glm5next", "ernie55", "hyv4flash", "qwen4exp", "raon1mini")
 
 # keys the hillclimb owns and may write into fleet.yaml — measured performance keys only.
 # everything else (aliases, metadata, reasoning maps, prefix-cache-save) is hand territory.
@@ -153,6 +161,12 @@ def bench_metrics(br):
         "ttft_ms": br.ttft_ms,
         "ttft_samples": br.ttft_samples,
         "draft_accept_rate": br.draft_accept_rate,
+        "depth_decode_tps": br.depth_decode_tps,
+        "depth_samples": br.depth_samples,
+        "depth_ctx_tokens": br.depth_ctx_tokens,
+        "depth_prompt_tokens": br.depth_prompt_tokens,
+        "depth_error": br.depth_error,
+        "vram_headroom_mib": br.vram_headroom_mib,
         "wall_s": br.wall_s,
         "error": br.error,
     }
@@ -451,6 +465,16 @@ GATE_PROMPT = (
     "of a task better suited to each. Answer in plain prose."
 )
 
+# Varied prose for the depth probe: repeated filler would inflate n-gram acceptance and
+# tokenize unlike real agent context.
+DEPTH_FILLER_PARAS = (
+    "The archive catalogues provincial railway timetables from 1887 to 1931, with marginalia on freight tariffs, seasonal variations in passenger volume, and the occasional sketch of a stationmaster's dog. Entries are chronological within each regional division, cross-referenced by junction and water tower. ",
+    "A separate binder holds the correspondence of the harbour board, mostly disputes over dredging schedules and the cost of replacing the northern breakwater after the storm of 1904. The letters are terse, handwritten, and occasionally annotated in pencil by a second reader. ",
+    "Appendix four lists insured cargo values for coastal shipping, grouped by commodity: salt, timber, roofing slate, and once, memorably, a consignment of circus equipment whose valuation the committee plainly did not believe. ",
+    "The meteorological logbook records barometric pressure thrice daily, with margins given over to remarks on cloud formations and the unreliability of the backup thermometer during frosts. Several pages are water-stained beyond recovery. ",
+    "Finally there is a shelf of surveyor's notebooks, dense with elevation figures and triangulation sketches of the high moor, the handwriting degenerating week by week as the weather worsened and the whisky ration ran low. ",
+)
+
 PREFILL_LEN = 4096
 
 
@@ -477,15 +501,27 @@ class BenchResult:
     gate_logprob_status: str = "off"
     decode_texts: list = field(default_factory=list)  # sample bodies for coherence checks
     kv_tokens_total: int = 0
+    depth_decode_tps: float = 0.0    # median decode at working context depth
+    depth_samples: list = field(default_factory=list)
+    depth_ctx_tokens: int = 0
+    depth_prompt_tokens: int = 0
+    depth_error: str = ""
+    vram_headroom_mib: float | None = None  # free VRAM while this config is loaded
     error: str = ""
 
     def summary(self):
         acc = f", accept-rate {self.draft_accept_rate:.2f}" if self.draft_accept_rate else ""
+        depth = ""
+        if self.depth_decode_tps > 0:
+            depth = f", depth@{self.depth_ctx_tokens} {self.depth_decode_tps:.1f} tok/s"
+        elif self.depth_error:
+            depth = ", depth probe failed"
+        head = "" if self.vram_headroom_mib is None else f", VRAM free {self.vram_headroom_mib:.0f} MiB"
         return (f"decode {self.decode_tps:.1f} tok/s (n={len(self.decode_samples)}), "
-                f"prefill {self.prefill_tps:.0f} tok/s, ttft {self.ttft_ms:.0f} ms{acc}")
+                f"prefill {self.prefill_tps:.0f} tok/s, ttft {self.ttft_ms:.0f} ms{acc}{depth}{head}")
 
 def bench_server(srv, model_name, samples=6, decode_tokens=192, prefill_len=PREFILL_LEN,
-                 keep_outputs=False):
+                 keep_outputs=False, depth_tokens=0, depth_samples=DEFAULT_DEPTH_SAMPLES):
     """The measurement protocol. Every request carries a fresh nonce so the prefix cache
     can never contaminate a measurement. Numbers come from the server's own timings:
     predicted_per_second is decode, prompt_per_second is prefill."""
@@ -578,6 +614,40 @@ def bench_server(srv, model_name, samples=6, decode_tokens=192, prefill_len=PREF
         if pps:
             res.prefill_samples.append(pps)
 
+    # Depth probe: decode speed at a realistic working context, with fresh nonces and
+    # varied prose. A model that wins at short context can lose at 8K+ when attention
+    # reads the KV cache. This probe is part of every candidate, so the verdict can
+    # reject depth regressions the short probe would miss.
+    if depth_tokens and depth_samples:
+        chars = int(depth_tokens * 4.5)
+        parts, pi = [], 0
+        while sum(len(p) for p in parts) < chars:
+            parts.append(DEPTH_FILLER_PARAS[pi % len(DEPTH_FILLER_PARAS)])
+            pi += 1
+        doc = "".join(parts)[:chars]
+        res.depth_ctx_tokens = int(depth_tokens)
+        try:
+            for i in range(max(1, int(depth_samples))):
+                nonce = hashlib.sha256(f"depth-{time.time()}-{i}".encode()).hexdigest()[:12]
+                r = srv.request({"model": model_name, "messages": [
+                    {"role": "system", "content": f"depth {nonce}"},
+                    {"role": "user", "content": doc + "\n\nSummarize the text above in one short sentence."}],
+                    "max_tokens": 32, "temperature": 0, "ignore_eos": True}, timeout=600)
+                t = r.get("timings", {})
+                tps = t.get("predicted_per_second")
+                if tps:
+                    res.depth_samples.append(tps)
+                pt = (r.get("usage") or {}).get("prompt_tokens") or t.get("prompt_n") or 0
+                if pt:
+                    res.depth_prompt_tokens = max(res.depth_prompt_tokens, int(pt))
+        except Exception as e:
+            res.depth_error = str(e)[:200]
+        if res.depth_samples:
+            res.depth_decode_tps = statistics.median(res.depth_samples)
+
+    # Headroom while this candidate is loaded, measured before the server stops.
+    res.vram_headroom_mib = vram_free_mib()
+
     if res.decode_samples:
         res.decode_tps = statistics.median(res.decode_samples)
     if res.prefill_samples:
@@ -640,6 +710,18 @@ def vram_used_mib():
         except (OSError, ValueError):
             continue
     return total / MIB if total else None
+
+def vram_free_mib():
+    total = used = 0
+    for base in sorted(_glob_cards()):
+        try:
+            with open(os.path.join(base, "device/mem_info_vram_total")) as f:
+                total += int(f.read().strip())
+            with open(os.path.join(base, "device/mem_info_vram_used")) as f:
+                used += int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+    return (total - used) / MIB if total else None
 
 def _glob_cards():
     base = "/sys/class/drm"
@@ -721,7 +803,11 @@ def check_gpu_exclusive(fleet_port=8098, hillclimb_port=None, unload_fleet=False
             body = json.loads(r.read().decode("utf-8", "replace"))
             models_map = body.get("models") if isinstance(body, dict) else None
             if isinstance(models_map, dict):
-                active = [mid for mid, st in models_map.items() if st and st != "cold"]
+                # /health also lists fleet route aliases (active, flagship, fast) with the
+                # state of their backing model; they are not model ids and cannot be unloaded.
+                fleet_aliases = {"active", "flagship", "fast"}
+                active = [mid for mid, st in models_map.items()
+                          if st and st != "cold" and mid not in fleet_aliases]
                 if not active:
                     print(f"  fleet on :{fleet_port} is idle (all models cold) — safe to measure on :{hillclimb_port or 8123}")
                 elif unload_fleet:
@@ -791,6 +877,36 @@ def measure_storage_speed(path, probe_mib=256):
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
     return None
+
+def measure_memory_bandwidth_gbs(timeout=90):
+    """Measured device-to-device copy bandwidth in GB/s (rad-membw), or (None, why)."""
+    if not (os.path.isfile(RAD_MEMBW) and os.access(RAD_MEMBW, os.X_OK)):
+        return None, "rad-membw binary not found"
+    try:
+        r = subprocess.run([RAD_MEMBW, "--json"], capture_output=True, text=True, timeout=timeout)
+        lines = (r.stdout or "").strip().splitlines()
+        data = json.loads(lines[-1]) if lines else {}
+    except Exception as e:
+        return None, f"rad-membw error: {str(e)[:160]}"
+    if r.returncode != 0 or not data.get("ok") or not data.get("bandwidth_gbs"):
+        why = data.get("error") or (r.stderr or "").strip()[:160] or f"exit {r.returncode}"
+        return None, why
+    bw = float(data["bandwidth_gbs"])
+    # Share the measurement with rad-prep / Model Hub so their projections use the
+    # same number without running a second copy while the GPU is busy.
+    cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                         "radiance", "memory-bandwidth.json")
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        tmp = f"{cache}.tmp-{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump({"bandwidth_gbs": bw, "device_name": data.get("device_name"),
+                       "arch": data.get("arch"), "source": "measured device copy",
+                       "ts": time.time()}, f)
+        os.replace(tmp, cache)
+    except OSError:
+        pass
+    return bw, data
 
 # --------------------------------------------------------------------------- ceilings
 
@@ -935,6 +1051,28 @@ def _prefix_cache_mutations(facts, cfg):
     mib = 512 if facts.n_expert > 1 else 2048
     return [(f"prefix-cache-mib={mib}", {"prefix-cache-mib": mib})]
 
+def arch_supports_kv_stream(facts):
+    arch = str(facts.arch or "").lower()
+    return any(arch.startswith(p) for p in KV_STREAM_ARCH_PREFIXES)
+
+def _host_kv_mutations(facts, cfg):
+    """Host-authoritative KV with a VRAM ring. Only architectures whose plugin declares
+    kv_stream_ok have a streamed path; dense attention ignores the key. The engine
+    never carves a ring below 32K tokens, and a ring covering the whole context does
+    not stream, so a context at or under the ring has nothing to gain."""
+    try:
+        cur = int(cfg.get("kv-resident", 0) or 0)
+    except (TypeError, ValueError):
+        cur = 0
+    try:
+        ctx = int(cfg.get("max-model-len", 0) or 0)
+    except (TypeError, ValueError):
+        ctx = 0
+    ring = 32768
+    if cur == ring or (ctx and ctx <= ring):
+        return []
+    return [(f"kv-resident={ring}", {"kv-resident": ring})]
+
 
 LEVER_LADDER = [
     Lever("vision-tower-ram", "decode", "lossless",
@@ -950,6 +1088,11 @@ LEVER_LADDER = [
           lambda f, c: bool(_ctx_expand_mutations(f, c)),
           _ctx_expand_mutations,
           "expand max-model-len toward n_ctx_train when VRAM headroom lets full-session KV fit with <3% decode regression"),
+    Lever("host-kv", "decode", "labeled",
+          lambda f, c: arch_supports_kv_stream(f) and bool(_host_kv_mutations(f, c)),
+          _host_kv_mutations,
+          "host-KV offload: keep the KV mirror in pinned host RAM with a 32K-token VRAM ring; "
+          "frees VRAM for experts/context. Only stream-capable architectures; LOSSY-labeled, divergence is reported"),
     Lever("expert-pin-top-sweep", "decode", "lossless",
           lambda f, c: f.n_expert > 1 and str(c.get("placement", "")) == "expert_tiered",
           _expert_pin_top_sweep,
@@ -1067,12 +1210,50 @@ def diagnose_smell_test(facts: ContainerFacts, cfg: dict, bench: BenchResult,
 
 # --------------------------------------------------------------------------- verdicts
 
+def _gate_verdict(ctl_before, cand, ctl_after, base_ok, base_why, detail,
+                  min_vram_headroom_mib, depth_tolerance):
+    """Apply the two safety gates to a candidate verdict: free VRAM while loaded must
+    stay at or above the floor, and depth-decode must not regress by more than the
+    tolerance. Both gates use only measurements present on all three runs."""
+    headroom = cand.vram_headroom_mib
+    headroom_ok = not (min_vram_headroom_mib and min_vram_headroom_mib > 0
+                       and headroom is not None and headroom < min_vram_headroom_mib)
+    if headroom is not None:
+        detail["vram_headroom_mib"] = round(headroom, 1)
+        detail["min_vram_headroom_mib"] = min_vram_headroom_mib
+    depth_reg = None
+    d_before, d_after, d_cand = (ctl_before.depth_decode_tps, ctl_after.depth_decode_tps,
+                                 cand.depth_decode_tps)
+    if d_before > 0 and d_after > 0 and d_cand > 0:
+        depth_best = max(d_before, d_after)
+        depth_reg = 1.0 - d_cand / depth_best
+        detail["depth_decode_tps"] = {"ctl_before": d_before, "ctl_after": d_after, "candidate": d_cand}
+        detail["depth_ctx_tokens"] = cand.depth_ctx_tokens
+        detail["depth_regression_pct"] = round(depth_reg * 100, 1)
+    depth_ok = depth_reg is None or depth_reg <= depth_tolerance
+    if not base_ok:
+        return False, base_why, detail
+    if not headroom_ok:
+        return False, f"VRAM headroom {headroom:.0f} MiB below floor {min_vram_headroom_mib:.0f} MiB", detail
+    if not depth_ok:
+        return False, (f"depth regression {depth_reg * 100:.1f}% at {cand.depth_ctx_tokens} tokens "
+                       f"(>{depth_tolerance * 100:.0f}%)"), detail
+    extra = []
+    if depth_reg is not None:
+        extra.append(f"depth delta {-depth_reg * 100:+.1f}%")
+    if headroom is not None:
+        extra.append(f"VRAM headroom {headroom:.0f} MiB")
+    return True, base_why + (f"; {', '.join(extra)}" if extra else ""), detail
+
 def verdict(ctl_before: BenchResult, cand: BenchResult, ctl_after: BenchResult,
-            target="decode", target_ctx=0):
-    """The acceptance rule, verbatim from the methodology: candidate must beat BOTH
-    neighbouring controls by >3% on its target metric and regress nothing else by >3%.
-    For target='context', accepts when the expanded context backs target_ctx (if KV
-    count is reported) with <=3% decode regression."""
+            target="decode", target_ctx=0,
+            min_vram_headroom_mib=DEFAULT_MIN_VRAM_HEADROOM_MIB,
+            depth_tolerance=DEPTH_DECODE_TOLERANCE):
+    """The acceptance rule from the methodology: candidate must beat BOTH neighbouring
+    controls by >3% on its target metric and regress nothing else by >3%. For
+    target='context', accepts when the expanded context backs target_ctx (if KV count
+    is reported) with <=3% decode regression. In addition a candidate must keep the
+    VRAM headroom floor and not regress depth-decode beyond the depth tolerance."""
     if target == "context":
         cb, ca, cd = ctl_before.decode_tps, ctl_after.decode_tps, cand.decode_tps
         if not cb or not ca or not cd:
@@ -1090,10 +1271,13 @@ def verdict(ctl_before: BenchResult, cand: BenchResult, ctl_after: BenchResult,
             "other_regression_pct": round(regression * 100, 1),
         }
         if accept:
-            return True, f"ctx={target_ctx} backed, decode delta {detail['gain_pct']}% (<=3% regression)", detail
-        if not kv_ok:
-            return False, f"KV backing {cand.kv_tokens_total} < target {target_ctx}", detail
-        return False, f"decode regression {detail['other_regression_pct']}% (>3%)", detail
+            base_why = f"ctx={target_ctx} backed, decode delta {detail['gain_pct']}% (<=3% regression)"
+        elif not kv_ok:
+            base_why = f"KV backing {cand.kv_tokens_total} < target {target_ctx}"
+        else:
+            base_why = f"decode regression {detail['other_regression_pct']}% (>3%)"
+        return _gate_verdict(ctl_before, cand, ctl_after, accept, base_why, detail,
+                             min_vram_headroom_mib, depth_tolerance)
     metric = {"decode": "decode_tps", "prefill": "prefill_tps"}.get(target, "decode_tps")
     cb, ca = getattr(ctl_before, metric), getattr(ctl_after, metric)
     cd = getattr(cand, metric)
@@ -1106,14 +1290,16 @@ def verdict(ctl_before: BenchResult, cand: BenchResult, ctl_after: BenchResult,
     regression = 0.0
     if ob and oa and od:
         regression = 1.0 - od / max(ob, oa)
-    accept = gain > 0.03 and regression < 0.03
+    base_ok = gain > 0.03 and regression < 0.03
+    base_why = (f"+{round(gain * 100, 1)}% {metric} vs both controls, regression {round(regression * 100, 1)}%"
+                if base_ok else
+                f"gain {round(gain * 100, 1)}% (need >3% vs both controls), regression {round(regression * 100, 1)}%")
     detail = {
         "target_metric": metric, "ctl_before": cb, "ctl_after": ca, "candidate": cd,
         "gain_pct": round(gain * 100, 1), "other_regression_pct": round(regression * 100, 1),
     }
-    if accept:
-        return True, f"+{detail['gain_pct']}% {metric} vs both controls, regression {detail['other_regression_pct']}%", detail
-    return False, f"gain {detail['gain_pct']}% (need >3% vs both controls), regression {detail['other_regression_pct']}%", detail
+    return _gate_verdict(ctl_before, cand, ctl_after, base_ok, base_why, detail,
+                         min_vram_headroom_mib, depth_tolerance)
 
 
 def needle_report_line(result):
@@ -1340,6 +1526,8 @@ def workload_contract(args):
         "target_ctx": args.target_ctx,
         "memory_cap_gib": args.memory_cap_gib,
         "quality_mode": args.quality,
+        "depth_tokens": getattr(args, "depth_tokens", 0),
+        "depth_samples": getattr(args, "depth_samples", 0),
     }
 
 
@@ -1605,6 +1793,32 @@ def patch_fleet_yaml(fleet_path, model_name, perf_keys):
         f.write("\n".join(lines) + "\n")
     return backup
 
+def mirror_source_fleet_yaml(source_path, runtime_path, runtime_backup, model_name, perf_keys,
+                             check_bin=None):
+    """Mirror the applied performance keys into the source fleet.yaml that regeneration reads.
+    Validates the source with --check; on failure both runtime and source go back to backups.
+    Returns the source backup path on success (None on failure); empty string when nothing to do."""
+    if not source_path:
+        return ""
+    src = os.path.abspath(os.path.expanduser(source_path))
+    rt = os.path.abspath(runtime_path)
+    if src == rt or not os.path.isfile(src):
+        return ""
+    src_backup = patch_fleet_yaml(src, model_name, perf_keys)
+    chk = subprocess.run([check_bin or RADIANCE_BIN, "--config", src, "--check"],
+                         capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "RADIANCE_HOME": RADIANCE_HOME,
+                              "RADIANCE_DEPLOY_DIR": DEPLOY_DIR,
+                              "RADIANCE_STATE_DIR": os.path.expanduser("~/.cache/empyrean/rx9060xt")})
+    if chk.returncode != 0:
+        shutil.copy2(src_backup, src)
+        shutil.copy2(runtime_backup, runtime_path)
+        detail = "\n  ".join((chk.stdout + chk.stderr).splitlines()[-8:])
+        print(f"  source validation FAILED — runtime and source reverted to backups:\n  {detail}")
+        return None
+    print(f"  source persisted: {src} (backup: {src_backup})")
+    return src_backup
+
 # ------------------------------------------------------------------------ self test
 
 def selftest():
@@ -1634,6 +1848,24 @@ def selftest():
     ctl_strong = BenchResult(decode_tps=54.0, prefill_tps=1000.0)
     ok, why, _ = verdict(ctl_weak, cand_win, ctl_strong)
     check("verdict uses max control", not ok, f"55 vs 54 is <3%: {why}")
+
+    # headroom gate and depth-decode gate reject candidates the short probe would accept
+    ctl_h = BenchResult(decode_tps=50.0, prefill_tps=1000.0, depth_decode_tps=40.0,
+                        depth_ctx_tokens=8192, vram_headroom_mib=4096.0)
+    ctl_h2 = BenchResult(decode_tps=51.0, prefill_tps=990.0, depth_decode_tps=41.0,
+                         depth_ctx_tokens=8192, vram_headroom_mib=4096.0)
+    cand_tight = BenchResult(decode_tps=55.0, prefill_tps=1010.0, depth_decode_tps=42.0,
+                             depth_ctx_tokens=8192, vram_headroom_mib=111.0)
+    ok, why, det = verdict(ctl_h, cand_tight, ctl_h2)
+    check("verdict rejects low VRAM headroom", not ok and "headroom" in why, why)
+    cand_depth = BenchResult(decode_tps=55.0, prefill_tps=1010.0, depth_decode_tps=34.0,
+                             depth_ctx_tokens=8192, vram_headroom_mib=4096.0)
+    ok, why, det = verdict(ctl_h, cand_depth, ctl_h2)
+    check("verdict rejects depth decode regression", not ok and "depth regression" in why, why)
+    cand_ok = BenchResult(decode_tps=55.0, prefill_tps=1010.0, depth_decode_tps=40.5,
+                          depth_ctx_tokens=8192, vram_headroom_mib=4096.0)
+    ok, why, det = verdict(ctl_h, cand_ok, ctl_h2)
+    check("verdict accepts with headroom and depth intact", ok, why)
 
     # the final report is truthful about whether the needle gate actually ran
     line = needle_report_line({"status": "pass", "probe_tokens": 8192})
@@ -1684,6 +1916,24 @@ def selftest():
         check("patch insert before metadata",
               out.index("num-speculative-tokens") < out.index("metadata:"), out)
         check("patch wrote backup", os.path.exists(fp + ".hillclimb-bak"))
+    # source mirror: copies applied perf keys into the source file and restores both on refusal
+    td = tempfile.mkdtemp(prefix="rh-source-")
+    rt = os.path.join(td, "runtime.yaml")
+    src = os.path.join(td, "source.yaml")
+    body = "models:\n  qwen38:\n    max-model-len: 32768\n    model: /x.rad\n"
+    for p in (rt, src):
+        with open(p, "w") as f:
+            f.write(body)
+    rt_bak = patch_fleet_yaml(rt, "qwen38", {"max-model-len": 65536})
+    got = mirror_source_fleet_yaml(src, rt, rt_bak, "qwen38", {"max-model-len": 65536}, check_bin="/bin/true")
+    check("source mirror succeeds", got and os.path.exists(got), str(got))
+    check("source mirror patched source", "max-model-len: 65536" in open(src).read())
+    with open(src) as f:
+        src_orig = f.read()
+    rt_bak2 = patch_fleet_yaml(rt, "qwen38", {"max-model-len": 131072})
+    got = mirror_source_fleet_yaml(src, rt, rt_bak2, "qwen38", {"max-model-len": 131072}, check_bin="/bin/false")
+    check("source mirror refuses and reverts both", got is None and open(src).read() == src_orig
+          and "max-model-len: 131072" not in open(rt).read())
 
     # ceiling sanity: denser cache raises ceiling, speculation raises it more
     facts = ContainerFacts(path="/x", size_bytes=int(12.3e9), arch="qwen35",
@@ -1746,6 +1996,21 @@ def selftest():
     moe_app = [lv.name for lv in LEVER_LADDER if lv.applies(moe_128k, {"placement": "expert_tiered", "max-model-len": 131072, "expert-pin-top": 0.34})]
     check("expert-pin-top-sweep applies to tiered MoE", "expert-pin-top-sweep" in moe_app, str(moe_app))
     check("ctx-vram-tradeoff applies to 128K tiered MoE", "ctx-vram-tradeoff" in moe_app, str(moe_app))
+    # host-KV lever: only architectures with a streamed KV path, and only when not already set
+    qsa = ContainerFacts(path="/x", size_bytes=20 * 10 ** 9, arch="qwen4exp",
+                         full_attn_layers=12, has_draft=False)
+    kv_app = [lv.name for lv in LEVER_LADDER if lv.applies(qsa, {})]
+    check("host-kv applies to stream-capable arch", "host-kv" in kv_app, str(kv_app))
+    check("host-kv skipped for dense arch", "host-kv" not in applicable, str(applicable))
+    kv_lever = next(lv for lv in LEVER_LADDER if lv.name == "host-kv")
+    check("host-kv proposes 32K VRAM ring",
+          kv_lever.mutations(qsa, {}) == [("kv-resident=32768", {"kv-resident": 32768})],
+          str(kv_lever.mutations(qsa, {})))
+    check("host-kv skipped when ring already set",
+          not kv_lever.applies(qsa, {"kv-resident": 32768}), str(kv_lever.applies(qsa, {"kv-resident": 32768})))
+    check("host-kv skipped when context fits the ring",
+          not kv_lever.applies(qsa, {"max-model-len": 32768}),
+          str(kv_lever.mutations(qsa, {"max-model-len": 32768})))
 
     # ctx-expand lever: steps upward within n_ctx_train and bumps prefix-cache-mib at >=131072
     expand_facts = ContainerFacts(path="/x", size_bytes=8 * 10 ** 9, arch="gemma4",
@@ -1855,7 +2120,8 @@ def selftest():
 
     # the workload contract is self-contained: exact prompts as well as their hashes.
     wc_args = argparse.Namespace(samples=6, decode_tokens=192, target_ctx=65536,
-                                 memory_cap_gib=10.0, quality="labeled")
+                                 memory_cap_gib=10.0, quality="labeled",
+                                 depth_tokens=8192, depth_samples=2)
     contract = workload_contract(wc_args)
     check("workload embeds decode prompt", contract["decode_prompt"] == DECODE_PROMPT)
     check("workload embeds gate prompt", contract["gate_prompt"] == GATE_PROMPT)
@@ -2067,8 +2333,15 @@ def main():
     ap.add_argument("--samples", type=int, default=6)
     ap.add_argument("--decode-tokens", type=int, default=192)
     ap.add_argument("--port", type=int, default=8123)
-    ap.add_argument("--bandwidth-gbs", type=float, default=320.0,
-                    help="measured memory bandwidth; default is the rx9060xt spec sheet, labelled")
+    ap.add_argument("--bandwidth-gbs", type=float, default=None,
+                    help="override measured memory bandwidth in GB/s (default: measure a device copy; "
+                         "fall back to the 320 GB/s spec figure, labelled)")
+    ap.add_argument("--depth-tokens", type=int, default=DEFAULT_DEPTH_TOKENS,
+                    help="working context depth for the decode probe; 0 disables it")
+    ap.add_argument("--depth-samples", type=int, default=DEFAULT_DEPTH_SAMPLES,
+                    help="decode samples at context depth per candidate; 0 disables the depth probe")
+    ap.add_argument("--min-vram-headroom-mib", type=float, default=DEFAULT_MIN_VRAM_HEADROOM_MIB,
+                    help="reject candidates that leave less free VRAM while loaded; 0 disables")
     ap.add_argument("--baseline-only", action="store_true",
                     help="measure the baseline and stop (validates the harness)")
     ap.add_argument("--baseline-config", default=None,
@@ -2092,6 +2365,9 @@ def main():
     ap.add_argument("--all", action="store_true", help="audit (or batch-retune) all real models in --fleet-yaml")
     ap.add_argument("--dry-run", action="store_true", help="with --all, print the audit table without running GPU benchmarks")
     ap.add_argument("--fleet-yaml", default=os.path.join(DEPLOY_DIR, "fleet.yaml"))
+    ap.add_argument("--source-fleet-yaml", default=None,
+                    help="mirror applied performance keys into this source fleet.yaml too "
+                         "(the runtime fleet.yaml is generated from it)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -2122,6 +2398,19 @@ def main():
     vram_baseline = used
     host_baseline = mem_available_mib()
     print(f"  GPU exclusive: yes (VRAM baseline {used:.0f} MiB — desktop only)")
+    if args.bandwidth_gbs is not None:
+        bw_gbs, bw_note = float(args.bandwidth_gbs), "user-measured override"
+    else:
+        measured_bw, bw_info = measure_memory_bandwidth_gbs()
+        if measured_bw:
+            bw_gbs = measured_bw
+            label = " ".join(x for x in (str(bw_info.get("device_name", "")), str(bw_info.get("arch", ""))) if x)
+            bw_note = f"measured device copy{', ' + label if label else ''}"
+        else:
+            bw_gbs, bw_note = DEFAULT_BANDWIDTH_GBS, f"spec sheet fallback (measurement failed: {bw_info})"
+    args.bandwidth_gbs = bw_gbs
+    print(f"  memory bandwidth: {bw_gbs:.1f} GB/s ({bw_note})")
+    ledger.log({"tag": "memory-bandwidth", "bandwidth_gbs": bw_gbs, "source": bw_note})
     if args.run_rad_tune and os.path.isfile(RAD_TUNE) and os.access(RAD_TUNE, os.X_OK):
         print("\n[rad-tune] warming gfx1200 kernel selection (--cold-vram)...")
         try:
@@ -2173,7 +2462,6 @@ def main():
 
     # ---- ceiling
     print("\n[ceiling]")
-    bw_note = "spec sheet" if args.bandwidth_gbs == 320.0 else "user-measured"
     for accept, label in ((1.0, "no speculation"), (2.0, "accept 2"), (3.0, "accept 3")):
         c = decode_ceiling(facts, args.bandwidth_gbs, ctx_tokens=8192, accept_len=accept)
         print(f"  decode ceiling ({label}): {c:.0f} tok/s  [{bw_note} bandwidth]")
@@ -2248,6 +2536,15 @@ def main():
         t0 = time.time()
         br = BenchResult()
         try:
+            max_ctx = int(cfg.get("max-model-len", args.target_ctx) or args.target_ctx)
+        except (TypeError, ValueError):
+            max_ctx = int(args.target_ctx or 0)
+        depth_tokens = 0
+        if args.depth_tokens and args.depth_samples:
+            depth_tokens = min(int(args.depth_tokens), max(0, max_ctx - 512))
+            if depth_tokens < 1024:
+                depth_tokens = 0
+        try:
             srv.start()
         except ServerError as e:
             # a config that does not serve is a measurement outcome, not a crash:
@@ -2268,13 +2565,18 @@ def main():
             return br
         load_s = time.time() - t0
         br = bench_server(srv, model_name, samples=args.samples,
-                          decode_tokens=args.decode_tokens, keep_outputs=True)
+                          decode_tokens=args.decode_tokens, keep_outputs=True,
+                          depth_tokens=depth_tokens,
+                          depth_samples=args.depth_samples if depth_tokens else 0)
         srv.stop()
         wait_vram_settled(vram_baseline)
         wait_host_settled(host_baseline)
         rec = {"tag": tag, "config": cfg, "load_s": round(load_s, 1),
                "decode_tps": br.decode_tps, "prefill_tps": br.prefill_tps,
                "ttft_ms": br.ttft_ms, "accept_rate": br.draft_accept_rate,
+               "depth_decode_tps": br.depth_decode_tps, "depth_ctx_tokens": br.depth_ctx_tokens,
+               "depth_prompt_tokens": br.depth_prompt_tokens, "depth_error": br.depth_error,
+               "vram_headroom_mib": br.vram_headroom_mib,
                "error": br.error, "bench_wall_s": round(br.wall_s, 1),
                "gate_output_sha256": sha256_text(br.gate_output) if br.gate_output else None,
                "gate_logprob_status": br.gate_logprob_status,
@@ -2365,6 +2667,11 @@ def main():
                 "gpu_vram_baseline_mib": vram_baseline,
                 "host_available_baseline_mib": host_baseline,
                 "host_headroom_mib": host_headroom,
+                "vram_bandwidth_gbs": args.bandwidth_gbs,
+                "vram_bandwidth_source": bw_note,
+                "depth_tokens": args.depth_tokens,
+                "depth_samples": args.depth_samples,
+                "min_vram_headroom_mib": args.min_vram_headroom_mib,
             },
             "baseline_config": best_cfg,
             "baseline_config_sha256": artifact_sha256(best_cfg),
@@ -2377,6 +2684,12 @@ def main():
         ledger.log({"tag": "baseline-reference", "path": baseline_reference_path,
                     "sha256": baseline_reference_sha})
         print(f"  reference pack: {baseline_reference_path} ({baseline_reference_sha[:16]})")
+        if (args.min_vram_headroom_mib and best_bench.vram_headroom_mib is not None
+                and best_bench.vram_headroom_mib < args.min_vram_headroom_mib):
+            print(f"  WARNING: baseline VRAM headroom {best_bench.vram_headroom_mib:.0f} MiB "
+                  f"is below the {args.min_vram_headroom_mib:.0f} MiB floor")
+            ledger.plan(f"- BASELINE WARNING: VRAM headroom {best_bench.vram_headroom_mib:.0f} MiB "
+                        f"below {args.min_vram_headroom_mib:.0f} MiB floor")
         baseline_bench = best_bench
         exp_memory.append("baseline", {
             "model_name": model_name,
@@ -2443,7 +2756,8 @@ def main():
                         lever, mutation, False, detail, best_cfg, cand_cfg))
                     continue
                 ok, why, detail = verdict(ctl_b, cand, ctl_a, lever.target,
-                                          target_ctx=int(cand_cfg.get("max-model-len", 0) or 0))
+                                          target_ctx=int(cand_cfg.get("max-model-len", 0) or 0),
+                                          min_vram_headroom_mib=args.min_vram_headroom_mib)
                 print(f"  verdict: {'ACCEPTED' if ok else 'rejected'} — {why}")
                 fidelity_step = compare_gate_fidelity(ctl_b, cand)
                 if fidelity_step.get("logprob_status") == "ok":
@@ -2612,6 +2926,11 @@ def main():
     if smell["remedies"]:
         for rem in smell["remedies"]:
             print(f"  REMEDY: {rem}")
+    if best_bench.depth_decode_tps > 0:
+        print(f"  depth decode: {best_bench.depth_decode_tps:.1f} tok/s at {best_bench.depth_ctx_tokens} tokens "
+              f"(n={len(best_bench.depth_samples)})")
+    if best_bench.vram_headroom_mib is not None:
+        print(f"  VRAM headroom: {best_bench.vram_headroom_mib:.0f} MiB free (floor {args.min_vram_headroom_mib:.0f} MiB)")
     print(f"  final config: {json.dumps(best_cfg)}")
     print(f"  fidelity pack: {winner_pack_path} ({winner_pack_sha[:16]})")
     print(f"  ledger: {workdir}")
@@ -2632,6 +2951,10 @@ def main():
             print("  " + "\n  ".join((chk.stdout + chk.stderr).splitlines()[-8:]))
             return 1
         print("  empyrean --check: valid.")
+        if args.source_fleet_yaml:
+            if mirror_source_fleet_yaml(args.source_fleet_yaml, args.fleet_yaml, backup,
+                                        model_name, perf) is None:
+                return 1
         if args.reload_fleet:
             try:
                 req = urllib.request.Request("http://127.0.0.1:8098/admin/reload", method="POST")

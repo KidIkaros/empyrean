@@ -101,6 +101,146 @@ export interface AdvancedDialogActions {
   onAction?: (id: string) => boolean
 }
 
+function renderModelsTelemetry(frame: Frame, telStripRect: Rect, tel: TelemetrySnapshot, usedGB: number, totalGB: number): void {
+  const tInner = drawBox(frame.cells, telStripRect, {
+    border: "rounded",
+    title: " Live GPU Telemetry (@json-render/tui) ",
+    style: frame.styles.style(frame.theme.border),
+    titleStyle: frame.styles.style(frame.theme.info),
+  })
+  const busyStr = tel.gpuBusyPercent !== undefined && tel.gpuBusyPercent !== null ? `${tel.gpuBusyPercent}%` : "--"
+  const tempStr = tel.gpuTempC !== undefined && tel.gpuTempC !== null ? `${tel.gpuTempC.toFixed(0)}C` : "--"
+  const pwrStr = tel.gpuPowerWatts !== undefined && tel.gpuPowerWatts !== null ? `${tel.gpuPowerWatts.toFixed(0)}W` : "--"
+  const decodeNow = tel.liveStats?.decodeTps ? `${tel.liveStats.decodeTps.toFixed(1)} tok/s` : "idle"
+  const hasDecodeTrend = Boolean(tel.decodeTpsHistory?.some((v) => v > 0))
+  const sparkValues = hasDecodeTrend
+    ? tel.decodeTpsHistory!
+    : tel.vramGiBHistory && tel.vramGiBHistory.length > 0
+      ? tel.vramGiBHistory
+      : [Number(usedGB.toFixed(2)), Number(usedGB.toFixed(2))]
+
+  const telemetrySpec: Spec = {
+    root: "gpu-strip",
+    elements: {
+      "gpu-strip": {
+        type: "Stack",
+        props: { direction: "vertical", gap: 0 },
+        children: ["gpu-line", "gpu-bar", "gpu-trend"],
+      },
+      "gpu-line": {
+        type: "Text",
+        props: {
+          content: `VRAM ${usedGB.toFixed(1)}/${totalGB.toFixed(1)}GB · ${busyStr} ${tempStr} ${pwrStr} · Speed ${decodeNow}`,
+          tone: tel.vramRatio > 0.9 ? "destructive" : "primary",
+        },
+      },
+      "gpu-bar": {
+        type: "Meter",
+        props: {
+          value: Number.isFinite(tel.vramRatio) ? tel.vramRatio : 0,
+          label: "VRAM",
+          tone: tel.vramRatio > 0.9 ? "destructive" : "primary",
+        },
+      },
+      "gpu-trend": {
+        type: "Sparkline",
+        props: {
+          values: sparkValues,
+          label: hasDecodeTrend ? "Decode tok/s" : "VRAM GB",
+          tone: hasDecodeTrend ? "success" : "selected",
+        },
+      },
+    },
+  }
+  renderJsonRenderTuiSpec(frame, { ...tInner, x: tInner.x + 1, columns: Math.max(8, tInner.columns - 2) }, telemetrySpec)
+}
+
+function renderAdvancedDialog(
+  frame: Frame,
+  st: ModelsState,
+  tel: TelemetrySnapshot,
+  cfg: RadTuiUserConfig,
+  advancedActions?: AdvancedDialogActions,
+): void {
+  Dialog.Root(
+    frame,
+    {
+      id: "advanced-settings",
+      title: " Advanced Launch Options ",
+      open: st.advancedOpen,
+      dismissible: true,
+      onOpenChange: (open) => (st.advancedOpen = open),
+      keys: (key: Key) => {
+        if (key.name === "escape") {
+          st.advancedOpen = false
+          return true
+        }
+        /* forward into the app's action registry: the keys this cheat-sheet documents
+         * are the same actions, with the same two-step confirm for destructive ones.
+         * A parallel key table here would be the split-brain key system all over again. */
+        if (advancedActions?.onDialogKey?.(key)) return true
+        return false
+      },
+    },
+    (d) =>
+      Dialog.Content(
+        d,
+        {
+          x: Math.max(4, Math.floor((frame.rect.columns - 62) / 2)),
+          y: Math.max(3, Math.floor((frame.rect.rows - 14) / 2)),
+          columns: Math.min(62, frame.rect.columns - 8),
+          rows: Math.min(14, frame.rect.rows - 6),
+        },
+        (part) => {
+          const r = part.rect
+          const actionLine = (
+            y: number,
+            id: string,
+            keyLabel: string,
+            description: string,
+            danger = false,
+          ) => {
+            if (y >= r.rows) return
+            const width = Math.min(keyLabel.length, Math.max(0, r.columns - 2))
+            renderSemanticButton(frame, { x: r.x + 1, y: r.y + y, columns: width, rows: 1 }, {
+              id: `advanced-${id}`,
+              label: keyLabel,
+              compact: true,
+              disabled: !advancedActions?.onAction,
+              style: danger ? frame.theme.destructive : frame.theme.info,
+              onPress: () => advancedActions?.onAction?.(id),
+            })
+            text(
+              frame,
+              r.x + 1 + width + 1,
+              r.y + y,
+              truncate(description, Math.max(0, r.columns - width - 4)),
+              danger ? frame.theme.warning : undefined,
+            )
+          }
+          actionLine(0, "models-bind", "b network", `: ${describeBindMode(cfg.bindMode, tel, cfg.port)}`)
+          actionLine(1, "models-ctx", "c context", `: ${cfg.ctxOverride ? `${cfg.ctxOverride} tokens` : "Preset default"}`)
+          actionLine(2, "models-kv", "k kv cache", `: ${cfg.kvOverride || "Preset default"}`)
+          actionLine(3, "models-autotune", "t autotune", ": run native rad-autotune & register for switching")
+          actionLine(4, "models-rescan", "r rescan", ": scan PC & SSDs for new .rad containers")
+          actionLine(6, "models-stop", "x stop", ": press twice to cleanly shut down server", true)
+          if (r.rows > 8) {
+            text(frame, r.x + 1, r.y + 8, truncate(`API Host Now: ${buildEndpointInfo(cfg, tel).openAiBaseUrl}`, r.columns - 2), frame.theme.muted)
+          }
+          if (r.rows > 10) {
+            renderSemanticButton(frame, { x: r.x + 1, y: r.y + 10, columns: 10, rows: 1 }, {
+              id: "advanced-close",
+              label: "Close",
+              style: frame.theme.info,
+              onPress: () => (st.advancedOpen = false),
+            })
+            text(frame, r.x + 13, r.y + 10, truncate("a/Esc also closes", Math.max(0, r.columns - 15)), frame.theme.muted)
+          }
+        },
+      ),
+  )
+}
+
 export function renderModelsView(
   frame: Frame,
   rect: Rect,
@@ -484,59 +624,7 @@ export function renderModelsView(
     },
   }
 
-  if (telStripRect) {
-    const tInner = drawBox(frame.cells, telStripRect, {
-      border: "rounded",
-      title: " Live GPU Telemetry (@json-render/tui) ",
-      style: frame.styles.style(frame.theme.border),
-      titleStyle: frame.styles.style(frame.theme.info),
-    })
-    const busyStr = tel.gpuBusyPercent !== undefined && tel.gpuBusyPercent !== null ? `${tel.gpuBusyPercent}%` : "--"
-    const tempStr = tel.gpuTempC !== undefined && tel.gpuTempC !== null ? `${tel.gpuTempC.toFixed(0)}C` : "--"
-    const pwrStr = tel.gpuPowerWatts !== undefined && tel.gpuPowerWatts !== null ? `${tel.gpuPowerWatts.toFixed(0)}W` : "--"
-    const decodeNow = tel.liveStats?.decodeTps ? `${tel.liveStats.decodeTps.toFixed(1)} tok/s` : "idle"
-    const hasDecodeTrend = Boolean(tel.decodeTpsHistory?.some((v) => v > 0))
-    const sparkValues = hasDecodeTrend
-      ? tel.decodeTpsHistory!
-      : tel.vramGiBHistory && tel.vramGiBHistory.length > 0
-        ? tel.vramGiBHistory
-        : [Number(usedGB.toFixed(2)), Number(usedGB.toFixed(2))]
-
-    const telemetrySpec: Spec = {
-      root: "gpu-strip",
-      elements: {
-        "gpu-strip": {
-          type: "Stack",
-          props: { direction: "vertical", gap: 0 },
-          children: ["gpu-line", "gpu-bar", "gpu-trend"],
-        },
-        "gpu-line": {
-          type: "Text",
-          props: {
-            content: `VRAM ${usedGB.toFixed(1)}/${totalGB.toFixed(1)}GB · ${busyStr} ${tempStr} ${pwrStr} · Speed ${decodeNow}`,
-            tone: tel.vramRatio > 0.9 ? "destructive" : "primary",
-          },
-        },
-        "gpu-bar": {
-          type: "Meter",
-          props: {
-            value: Number.isFinite(tel.vramRatio) ? tel.vramRatio : 0,
-            label: "VRAM",
-            tone: tel.vramRatio > 0.9 ? "destructive" : "primary",
-          },
-        },
-        "gpu-trend": {
-          type: "Sparkline",
-          props: {
-            values: sparkValues,
-            label: hasDecodeTrend ? "Decode tok/s" : "VRAM GB",
-            tone: hasDecodeTrend ? "success" : "selected",
-          },
-        },
-      },
-    }
-    renderJsonRenderTuiSpec(frame, { ...tInner, x: tInner.x + 1, columns: Math.max(8, tInner.columns - 2) }, telemetrySpec)
-  }
+  if (telStripRect) renderModelsTelemetry(frame, telStripRect, tel, usedGB, totalGB)
 
   renderGenUiSpec({
     spec: detailSpec,
@@ -551,83 +639,5 @@ export function renderModelsView(
       : undefined,
   })
 
-  if (st.advancedOpen) {
-    Dialog.Root(
-      frame,
-      {
-        id: "advanced-settings",
-        title: " Advanced Launch Options ",
-        open: st.advancedOpen,
-        dismissible: true,
-        onOpenChange: (open) => (st.advancedOpen = open),
-        keys: (key: Key) => {
-          if (key.name === "escape") {
-            st.advancedOpen = false
-            return true
-          }
-          /* forward into the app's action registry: the keys this cheat-sheet documents
-           * are the same actions, with the same two-step confirm for destructive ones.
-           * A parallel key table here would be the split-brain key system all over again. */
-          if (advancedActions?.onDialogKey?.(key)) return true
-          return false
-        },
-      },
-      (d) =>
-        Dialog.Content(
-          d,
-          {
-            x: Math.max(4, Math.floor((frame.rect.columns - 62) / 2)),
-            y: Math.max(3, Math.floor((frame.rect.rows - 14) / 2)),
-            columns: Math.min(62, frame.rect.columns - 8),
-            rows: Math.min(14, frame.rect.rows - 6),
-          },
-          (part) => {
-            const r = part.rect
-            const actionLine = (
-              y: number,
-              id: string,
-              keyLabel: string,
-              description: string,
-              danger = false,
-            ) => {
-              if (y >= r.rows) return
-              const width = Math.min(keyLabel.length, Math.max(0, r.columns - 2))
-              renderSemanticButton(frame, { x: r.x + 1, y: r.y + y, columns: width, rows: 1 }, {
-                id: `advanced-${id}`,
-                label: keyLabel,
-                compact: true,
-                disabled: !advancedActions?.onAction,
-                style: danger ? frame.theme.destructive : frame.theme.info,
-                onPress: () => advancedActions?.onAction?.(id),
-              })
-              text(
-                frame,
-                r.x + 1 + width + 1,
-                r.y + y,
-                truncate(description, Math.max(0, r.columns - width - 4)),
-                danger ? frame.theme.warning : undefined,
-              )
-            }
-            actionLine(0, "models-bind", "b network", `: ${describeBindMode(cfg.bindMode, tel, cfg.port)}`)
-            actionLine(1, "models-ctx", "c context", `: ${cfg.ctxOverride ? `${cfg.ctxOverride} tokens` : "Preset default"}`)
-            actionLine(2, "models-kv", "k kv cache", `: ${cfg.kvOverride || "Preset default"}`)
-            actionLine(3, "models-autotune", "t autotune", ": run native rad-autotune & register for switching")
-            actionLine(4, "models-rescan", "r rescan", ": scan PC & SSDs for new .rad containers")
-            actionLine(6, "models-stop", "x stop", ": press twice to cleanly shut down server", true)
-            if (r.rows > 8) {
-              text(frame, r.x + 1, r.y + 8, truncate(`API Host Now: ${buildEndpointInfo(cfg, tel).openAiBaseUrl}`, r.columns - 2), frame.theme.muted)
-            }
-            if (r.rows > 10) {
-              renderSemanticButton(frame, { x: r.x + 1, y: r.y + 10, columns: 10, rows: 1 }, {
-                id: "advanced-close",
-                label: "Close",
-                style: frame.theme.info,
-                onPress: () => (st.advancedOpen = false),
-              })
-              text(frame, r.x + 13, r.y + 10, truncate("a/Esc also closes", Math.max(0, r.columns - 15)), frame.theme.muted)
-            }
-          },
-        ),
-    )
-  }
+  if (st.advancedOpen) renderAdvancedDialog(frame, st, tel, cfg, advancedActions)
 }

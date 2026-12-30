@@ -23,6 +23,21 @@ export function storageLabel(tier: StorageTier): { label: string; hint: string }
 
 export type FitVerdict = "gpu" | "hybrid" | "three_tier" | "stretch"
 
+/** Free VRAM auto-tune requires while a candidate is loaded (mirrors rad-hillclimb). */
+export const VRAM_HEADROOM_FLOOR_GIB = 1.5
+
+/** Architectures whose engine plugin declares a streamed KV path (kv_stream_ok). */
+export const KV_STREAM_ARCH_PREFIXES = ["glm5next", "ernie55", "hyv4flash", "qwen4exp", "raon1mini"]
+const KV_STREAM_NAME_HINTS = ["glm5", "glm-5", "ernie5", "ernie-5", "hyv4", "raon", "qwen4-35b", "qwen-4-35b", "qwen3.8-flash-next", "qwen3.8-next-flash"]
+
+export function supportsHostKv(archOrName?: string | null): boolean {
+  const s = (archOrName ?? "").toLowerCase()
+  if (!s) return false
+  const arch = s === "qwen4" || s === "qwen4_moe" ? "qwen4exp" : s
+  if (KV_STREAM_ARCH_PREFIXES.some((p) => arch.startsWith(p))) return true
+  return KV_STREAM_NAME_HINTS.some((k) => s.includes(k))
+}
+
 export interface FitEstimate {
   verdict: FitVerdict
   label: string
@@ -70,7 +85,9 @@ export function estimateFit(
     estGb = paramsB * bpp
   }
 
-  const gpuUsable = Math.max(4, vramGb - 2.0)
+  // Reserve desktop overhead plus the auto-tune VRAM headroom floor, so a model
+  // labeled All-GPU can pass the headroom gate that auto-tune enforces while loaded.
+  const gpuUsable = Math.max(4, vramGb - 2.0 - VRAM_HEADROOM_FLOOR_GIB)
   const hybridUsable = gpuUsable + Math.max(4, hostGb)
 
   if (estGb <= gpuUsable) {
@@ -341,6 +358,20 @@ export interface OnboardSecurity {
   summary?: string
 }
 
+export interface TuningOutlook {
+  bandwidth_gbs: number | null
+  bandwidth_source: string
+  bandwidth_measured: boolean
+  depth_tokens: number
+  depth_samples: number
+  depth_regression_guard_pct: number
+  vram_headroom_floor_mib: number
+  host_kv: { available: boolean; ring_tokens: number | null; lever: string | null; note: string }
+  projected_decode_tps: number | null
+  projected_note?: string | null
+  checks: string[]
+}
+
 export interface OnboardPlan {
   ok: boolean
   target: string
@@ -361,6 +392,7 @@ export interface OnboardPlan {
   recommended_action?: string
   est_cold_load_s?: number | null
   est_tps_note?: string | null
+  tuning_outlook?: TuningOutlook
   next_steps?: string[]
 }
 

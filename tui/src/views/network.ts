@@ -297,7 +297,7 @@ export function renderNetworkView(
         frame,
         inner.x + 1,
         y++,
-        truncate(`This Node Pin: ${formatShortVallumPin(tel.tunnelPublicLine)} ([y] copy full)`, w),
+        truncate(`This Node Pin: ${formatShortVallumPin(tel.tunnelPublicLine ?? "")} ([y] copy full)`, w),
         frame.theme.info,
       )
       text(

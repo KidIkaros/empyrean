@@ -402,6 +402,110 @@ test("empyrean fit with a nonsense sort flag keeps the default rather than crash
   assert.equal(result.exitCode, 0, "unknown sort modes degrade to the default, never to a crash")
 })
 
+// ---------- empyrean setup --wire — the harness wiring verb ----------
+
+interface SetupStubFleet extends FullStubFleet {
+  wireBodies: Array<Record<string, unknown>>
+}
+
+async function startSetupStubFleet(models: string[]): Promise<SetupStubFleet> {
+  const wireBodies: Array<Record<string, unknown>> = []
+  const server = createServer((req, res) => {
+    const url = req.url ?? ""
+    if (req.method === "GET" && url === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ data: models.map((id) => ({ id })) }))
+      return
+    }
+    if (req.method === "POST" && url === "/admin/setup/wire") {
+      let raw = ""
+      req.on("data", (c) => { raw += c })
+      req.on("end", () => {
+        let body: Record<string, unknown> = {}
+        try { body = JSON.parse(raw) as Record<string, unknown> } catch { /* keep empty */ }
+        wireBodies.push(body)
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({
+          ok: true,
+          dry_run: body.dry_run === true,
+          base_url: `http://127.0.0.1:${port}/v1`,
+          model: body.model,
+          results: [{ id: "hermes", ok: true, config_path: "/tmp/hermes.yaml", message: "Would update" }],
+        }))
+      })
+      return
+    }
+    if (req.method === "GET" && url === "/admin/setup") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({
+        hardware: {
+          tier: "test",
+          gpu: { name: "R9700", arch: "gfx1201", vram_total_gib: 32, vram_free_gib: 24 },
+          cpu_model: "Test CPU", cpu_cores: 16, ram_total_gib: 64, disk_free_gib: 100,
+          has_kfd: true, has_rocm: true,
+        },
+        recommendations: { kv_cache_dtype: "i8", max_model_len_target: 65536, default_ttl: "Never" },
+        harnesses: [{ id: "hermes", name: "Hermes", detected: true, wired: true, auto_wire: true }],
+        remote_commands: [],
+        checklist: { completed: false },
+      }))
+      return
+    }
+    res.writeHead(404).end("{}")
+  })
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+  const addr = server.address()
+  if (!addr || typeof addr === "string") throw new Error("no bind")
+  const port = addr.port
+  return { server, port, wireBodies, close: () => new Promise<void>((r) => server.close(() => r())) }
+}
+
+test("empyrean setup --wire sends the first canonical model id, never a role alias", async () => {
+  const fleet = await startSetupStubFleet(["qwen-a", "gemma-b"])
+  try {
+    const { out, result } = await captureConsole(() =>
+      dispatchCliSubcommand(["setup", "--wire"], { ...DEFAULT_USER_CONFIG, port: fleet.port, apiKey: "" }),
+    )
+    assert.equal(result.exitCode, 0, `setup --wire must pass against the stub fleet:\n${out}`)
+    assert.equal(fleet.wireBodies.length, 1, "one wiring request reaches the engine")
+    assert.equal(fleet.wireBodies[0]!.model, "qwen-a")
+    assert.equal(fleet.wireBodies[0]!.dry_run, false)
+    assert.ok(!JSON.stringify(fleet.wireBodies[0]).includes("active"), "no role alias reaches the wire")
+    assert.ok(out.includes("[OK] hermes"), out)
+  } finally {
+    await fleet.close()
+  }
+})
+
+test("empyrean setup --wire refuses an empty model list without posting", async () => {
+  const fleet = await startSetupStubFleet([])
+  try {
+    const { err, result } = await captureConsole(() =>
+      dispatchCliSubcommand(["setup", "--wire"], { ...DEFAULT_USER_CONFIG, port: fleet.port, apiKey: "" }),
+    )
+    assert.equal(result.exitCode, 1)
+    assert.ok(err.includes("No models are configured"), err)
+    assert.equal(fleet.wireBodies.length, 0, "no request is posted when there is no model")
+  } finally {
+    await fleet.close()
+  }
+})
+
+test("empyrean setup --wire --dry-run marks the request as dry-run", async () => {
+  const fleet = await startSetupStubFleet(["qwen-a"])
+  try {
+    const { result } = await captureConsole(() =>
+      dispatchCliSubcommand(["setup", "--wire", "--dry-run"], { ...DEFAULT_USER_CONFIG, port: fleet.port, apiKey: "" }),
+    )
+    assert.equal(result.exitCode, 0)
+    assert.equal(fleet.wireBodies.length, 1)
+    assert.equal(fleet.wireBodies[0]!.dry_run, true)
+    assert.equal(fleet.wireBodies[0]!.model, "qwen-a")
+  } finally {
+    await fleet.close()
+  }
+})
+
 // ---------- empyrean proxy/https — honest absence reporting ----------
 
 test("empyrean https status is honest about the tailscale plane in the test environment", async () => {

@@ -940,10 +940,11 @@ private:
      * -- keyless -- the local operator on the three-leg rule (loopback, no foreign Origin, pinned
      * Host). One predicate, read by add_routes' guard and the front's operator rule alike. */
     bool   operator_ok(const server::HttpRequest& q) const;
-    json   status(bool probe_idle_cards = true);
+    json   status(bool probe_idle_cards = true, const std::vector<server::Front::ModelView>* views = nullptr);
     void   history_loop();
     json   placement(const std::string& name);
     std::string load_progress_text(const std::string& name);
+    json   describe_obj(const std::string& name);
     std::string describe(const std::string& name);
     /* Adapters a resident model serves from memory: the names /v1/models lists as its cards. */
     std::vector<std::string> adapters_of(const std::string& name);
@@ -4284,7 +4285,7 @@ std::string Fleet::load_progress_text(const std::string& name) {
     return {};
 }
 
-std::string Fleet::describe(const std::string& name) {
+json Fleet::describe_obj(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& mp : models_) {
         const Model& m = *mp;
@@ -4362,9 +4363,13 @@ std::string Fleet::describe(const std::string& name) {
             j["error"] = m.error;
             j["error_code"] = m.error_code;
         }
-        return j.dump();
+        return j;
     }
-    return "{}";
+    return json::object();
+}
+
+std::string Fleet::describe(const std::string& name) {
+    return describe_obj(name).dump();
 }
 
 /* The adapter names a resident model serves from memory. A parked or loading engine serves none
@@ -4504,6 +4509,7 @@ void Fleet::history_loop() {
     (void)pthread_setname_np(pthread_self(), "rad-history");
     using clock = std::chrono::steady_clock;
     auto next_row = clock::now();
+    auto next_idle_probe = clock::now();
     std::set<std::string> open;   /* the models that had a row since they last opened */
     /* The adapter children sampled under each model's name, so that their series close with the
      * model and a child no longer served is dropped. */
@@ -4520,8 +4526,19 @@ void Fleet::history_loop() {
         const bool watched = history_.watched(3.0);
         const bool due = clock::now() >= next_row;
         const bool row = due || watched;
+        const std::vector<server::Front::ModelView> views = front_.snapshot();
+        std::set<std::string> virtual_ids;
+        for (const auto& mv : views)
+            if (mv.virtual_id) virtual_ids.insert(mv.name);
         if (row) {
-            const json f = status(/*probe_idle_cards=*/watched);
+            /* Five rows a second while watched, but idle cards are probed at most once a second. */
+            const auto now = clock::now();
+            bool probe_idle = false;
+            if (now >= next_idle_probe) {
+                probe_idle = true;
+                next_idle_probe = now + std::chrono::seconds(1);
+            }
+            const json f = status(probe_idle, &views);
             last_fleet = f;
             history_.fleet_sample(f, t, f.dump());
             if (!session_logged) {
@@ -4552,7 +4569,7 @@ void Fleet::history_loop() {
                     if (m.contains("adapter") && m["adapter"].is_boolean() && m["adapter"].get<bool>())
                         continue;
                     const std::string mid = m["id"].get<std::string>();
-                    if (front_.is_virtual(mid)) continue;
+                    if (virtual_ids.count(mid)) continue;
                     const std::string st = m["state"].get<std::string>();
                     auto it = prev_state.find(mid);
                     if (it == prev_state.end()) {
@@ -4580,11 +4597,12 @@ void Fleet::history_loop() {
                 }
             }
         }
-        for (const std::string& n : front_.names()) {
+        for (const auto& mv : views) {
+            const std::string& n = mv.name;
             /* A virtual id owns no engine and no stats: its member is sampled under its own
              * name already, and a second copy of those numbers would only double the charts. */
-            if (front_.is_virtual(n)) continue;
-            const bool is_open = front_.activity(n).state == server::Front::State::Open;
+            if (mv.virtual_id) continue;
+            const bool is_open = mv.activity.state == server::Front::State::Open;
             if (!is_open) {
                 if (open.erase(n) || row) {
                     history_.model_closed(n);
@@ -4740,34 +4758,74 @@ void Fleet::history_loop() {
  * An absent or unreadable book is an empty object — the caller omits the field, same as
  * the orphan ledger: fields appear when there is something to say. */
 static json mesh_sessions_book() {
+    /* Cached by path + mtime + size: every 5 Hz status sample used to read and parse the file
+     * from disk even when empyrean-mesh had not written it. */
+    struct BookCache {
+        std::mutex mu;
+        std::string path;
+        std::filesystem::file_time_type mtime{};
+        std::uintmax_t size = 0;
+        bool ok = false;
+        json value = json::object();
+    };
+    static BookCache cache;
+    namespace fs = std::filesystem;
     std::string book;
     if (const char* xdg = ::getenv("XDG_CONFIG_HOME"); xdg && *xdg) book = std::string(xdg) + "/empyrean/mesh/tunnel-sessions.json";
     else if (const char* home = ::getenv("HOME"); home && *home) book = std::string(home) + "/.config/empyrean/mesh/tunnel-sessions.json";
     if (book.empty()) return json::object();
+    std::error_code ec;
+    const auto mtime = fs::last_write_time(book, ec);
+    if (ec) {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.ok = false;
+        cache.value = json::object();
+        return json::object();
+    }
+    const std::uintmax_t size = fs::file_size(book, ec);
+    if (ec) return json::object();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        if (cache.ok && cache.path == book && cache.mtime == mtime && cache.size == size)
+            return cache.value;
+    }
     std::ifstream bf(book);
     if (!bf.good()) return json::object();
     std::stringstream ss;
     ss << bf.rdbuf();
     json bj = json::parse(ss.str(), nullptr, false);
-    if (bj.is_discarded() || !bj.is_object()) return json::object();
     json ms = json::object();
-    if (bj.contains("total")) ms["total"] = bj["total"];
-    if (bj.contains("active")) ms["active"] = bj["active"];
-    if (bj.contains("last_established_unix")) ms["last_established_unix"] = bj["last_established_unix"];
-    if (bj.contains("last_attested_pin") && bj["last_attested_pin"].is_string()) {
-        std::string pin = bj["last_attested_pin"].get<std::string>();
-        if (pin.size() > 8) pin.resize(8);
-        if (!pin.empty()) ms["last_attested_pinprint"] = pin;
+    if (!bj.is_discarded() && bj.is_object()) {
+        if (bj.contains("total")) ms["total"] = bj["total"];
+        if (bj.contains("active")) ms["active"] = bj["active"];
+        if (bj.contains("last_established_unix")) ms["last_established_unix"] = bj["last_established_unix"];
+        if (bj.contains("last_attested_pin") && bj["last_attested_pin"].is_string()) {
+            std::string pin = bj["last_attested_pin"].get<std::string>();
+            if (pin.size() > 8) pin.resize(8);
+            if (!pin.empty()) ms["last_attested_pinprint"] = pin;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.path = book;
+        cache.mtime = mtime;
+        cache.size = size;
+        cache.ok = true;
+        cache.value = ms;
     }
     return ms;
 }
 
-json Fleet::status(bool probe_idle_cards) {
+json Fleet::status(bool probe_idle_cards, const std::vector<server::Front::ModelView>* views_in) {
     json models = json::array();
-    for (const std::string& n : front_.names()) {
-        json j = json::parse(describe(n), nullptr, false);
+    const std::vector<server::Front::ModelView> views_local =
+        views_in ? std::vector<server::Front::ModelView>() : front_.snapshot();
+    const std::vector<server::Front::ModelView>& views = views_in ? *views_in : views_local;
+    for (const auto& mv : views) {
+        const std::string& n = mv.name;
+        json j = describe_obj(n);
         if (!j.is_object()) j = json::object();
-        const server::Front::Activity a = front_.activity(n);
+        const server::Front::Activity& a = mv.activity;
         j["id"] = n;
         j["state"] = server::Front::state_name(a.state);
         /* A load refused by policy rather than breakage — the exclusive group's chosen resident
@@ -4784,7 +4842,7 @@ json Fleet::status(bool probe_idle_cards) {
         /* A model that is not serving and waits for room is shown as waiting, whatever it was
          * doing when the wait began (a load, a return from its park). */
         if (j.contains("waiting_for") && a.state != server::Front::State::Open) j["state"] = "waiting";
-        if (const std::string caps = front_.capabilities(n); !caps.empty()) j["capabilities"] = json::parse(caps, nullptr, false);
+        if (!mv.capabilities.empty()) j["capabilities"] = json::parse(mv.capabilities, nullptr, false);
         models.push_back(j);
         /* Runtime LoRA: an adapter is a model as far as choosing one goes, and /v1/models lists
          * each as a child under `base:adapter` (server.cpp). The fleet view must say the same,
@@ -4795,13 +4853,14 @@ json Fleet::status(bool probe_idle_cards) {
          * the base names no adapter and lights up no child, and one adapter's traffic never
          * lights up another's. Its waiting is the parent's queue: while the parent is not open
          * nothing reaches any child. */
-        for (const std::string& a : adapters_of(n)) {
+        for (const std::string& adname : adapters_of(n)) {
             json ad;
-            ad["id"]        = n + ":" + a;
+            ad["id"]        = n + ":" + adname;
             ad["parent"]    = n;
             ad["adapter"]   = true;
             ad["state"]     = j["state"];
-            ad["in_flight"] = front_.adapter_leases(n, a);
+            const auto ait = mv.adapter_leases.find(adname);
+            ad["in_flight"] = ait == mv.adapter_leases.end() ? (int64_t)0 : ait->second;
             ad["waiting"]   = j["waiting"];
             models.push_back(std::move(ad));
         }
@@ -5731,13 +5790,26 @@ void Fleet::add_routes() {
                 std::filesystem::path bin = std::filesystem::path(scripts).parent_path() / "build" / "bin" / "rad-autotune";
                 argv = { bin.string(), model_path, "--id", model_name, "--apply", "--fleet-yaml", view().path };
             } else {
+                const std::string runtime_yaml = view().path;
                 argv = {
                     "python3", scripts + "/rad-hillclimb",
                     "--model", model_path,
                     "--model-name", model_name,
                     "--apply", "--unload-fleet", "--run-rad-tune", "--reload-fleet",
-                    "--fleet-yaml", view().path,
+                    "--fleet-yaml", runtime_yaml,
                 };
+                /* The runtime YAML is generated from the source fleet.yaml; mirror the measured
+                 * keys back so a restart does not lose the tune. */
+                const char* src_env = std::getenv("EMPYREAN_FLEET_SOURCE");
+                if (src_env && *src_env) {
+                    std::error_code src_ec, run_ec;
+                    const auto src_p = std::filesystem::weakly_canonical(src_env, src_ec);
+                    const auto run_p = std::filesystem::weakly_canonical(runtime_yaml, run_ec);
+                    if (!src_ec && !run_ec && src_p != run_p) {
+                        argv.push_back("--source-fleet-yaml");
+                        argv.push_back(src_env);
+                    }
+                }
             }
             job_target = model_name;
         }
@@ -6009,22 +6081,15 @@ void Fleet::add_routes() {
                               (host.find(".ts.net") != std::string::npos);
         const std::string scheme = is_https ? "https" : "http";
 
+        /* Default to the first concrete model id, never a role alias: a fresh fleet
+         * may have no virtual pools, and its configs must name a real model. */
         std::string def_model;
         if (auto it = q.query.find("model"); it != q.query.end() && valid_model_id(it->second))
             def_model = it->second;
         if (def_model.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
-            for (const VirtualEntry& v : fc_.virtuals) {
-                if (v.name == "active") { def_model = "active"; break; }
-            }
-            if (def_model.empty()) {
-                for (const ModelEntry& e : fc_.models) {
-                    if (e.name == "active") { def_model = "active"; break; }
-                }
-            }
-            if (def_model.empty() && !fc_.models.empty()) def_model = fc_.models.front().name;
+            if (!fc_.models.empty()) def_model = fc_.models.front().name;
         }
-        if (def_model.empty()) def_model = "active";
 
         std::ostringstream s;
         s << "#!/usr/bin/env bash\n"
@@ -6063,6 +6128,10 @@ void Fleet::add_routes() {
           << "base_url, model, local_aux, dry_run = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4] == '1'\n"
           << "models_raw = json.loads(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else {}\n"
           << "model_items = [m for m in (models_raw.get('data') or []) if isinstance(m, dict) and m.get('id')]\n"
+          << "if not model and model_items: model = str(model_items[0]['id'])\n"
+          << "if not model:\n"
+          << "    print('No models are configured on this server — add a model or pass --model ID.', file=sys.stderr)\n"
+          << "    sys.exit(1)\n"
           << "host_port = re.sub(r'^https?://', '', base_url).split('/')[0]\n\n"
           << "def build_empyrean_block():\n"
           << "    out = [\n"
@@ -6153,7 +6222,7 @@ void Fleet::add_routes() {
           << "            if local_aux and in_aux_comp and raw.startswith('    ') and not raw.startswith('      '):\n"
           << "                key = raw.strip().split(':', 1)[0]\n"
           << "                if key == 'provider': lines[i] = '    provider: custom:empyrean\\n'\n"
-          << "                elif key == 'model': lines[i] = '    model: fast\\n'\n"
+          << "                elif key == 'model': lines[i] = f'    model: {model}\\n'\n"
           << "                elif key == 'base_url': lines[i] = f'    base_url: {base_url}\\n'\n"
           << "        if model_idx >= 0:\n"
           << "            add = []\n"
@@ -6586,6 +6655,7 @@ void Fleet::add_routes() {
             for (const ModelEntry& e : fc_.models) {
                 settings_models.push_back({
                     { "id", e.name },
+                    { "model", e.cfg.model },
                     { "max_model_len", e.cfg.max_ctx },
                     { "placement", e.cfg.placement },
                     { "kv_cache_dtype", e.cfg.kv_cache_dtype },

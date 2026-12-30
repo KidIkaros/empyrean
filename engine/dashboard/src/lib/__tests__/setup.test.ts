@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { pickPreferredBaseUrl, readinessPercent, tierBadgeClass, type SetupReport } from "../setup"
+import { modelChoicesFor, pickDefaultModel, pickPreferredBaseUrl, readinessPercent, tierBadgeClass, type SetupReport } from "../setup"
 
 describe("setup helpers", () => {
   it("computes readiness percentage accurately", () => {
@@ -42,5 +42,28 @@ describe("setup helpers", () => {
     expect(tierBadgeClass("sweet-spot")).toContain("primary")
     expect(tierBadgeClass("enthusiast")).toContain("ok")
     expect(tierBadgeClass("entry")).toContain("warn")
+  })
+
+  it("model choices come from installed models only — no role aliases", () => {
+    const ids = modelChoicesFor([
+      { id: "qwen-a" },
+      { id: "qwen-a" },
+      { id: "gemma-b" },
+    ])
+    expect(ids).toEqual(["qwen-a", "gemma-b"])
+    expect(ids).not.toContain("active")
+    expect(ids).not.toContain("flagship")
+    expect(ids).not.toContain("fast")
+  })
+
+  it("default model keeps the operator pick when served, else the first installed model", () => {
+    const report = {
+      installed_models: [{ id: "qwen-a" }, { id: "gemma-b" }],
+    } as unknown as SetupReport
+    expect(pickDefaultModel(report, "gemma-b")).toBe("gemma-b")
+    expect(pickDefaultModel(report, "active")).toBe("qwen-a")
+    expect(pickDefaultModel(report, "")).toBe("qwen-a")
+    expect(pickDefaultModel({ installed_models: [] } as unknown as SetupReport, "active")).toBe("")
+    expect(pickDefaultModel(null, "active")).toBe("")
   })
 })

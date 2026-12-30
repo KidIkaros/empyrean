@@ -123,7 +123,7 @@ export function snippets(url: string, f: AccessFacts): Snippet[] {
     { label: "Empyrean CLI connect", cmd: `empyrean connect ${url}` },
     { label: "OpenAI base URL", cmd: api },
     { label: "Anthropic base URL", cmd: url },
-    { label: "Hermes (omh)", cmd: `hermes chat --provider custom --base-url ${api} --api-key local -m active` },
+    { label: "Hermes (omh)", cmd: `hermes chat --provider custom --base-url ${api} --api-key local -m <model-id>` },
     { label: "curl", cmd: `curl ${api}/models${auth}` },
     ...(f.keyed
       ? [

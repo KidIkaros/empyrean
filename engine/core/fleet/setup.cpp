@@ -396,7 +396,9 @@ std::string merge_hermes_yaml(const std::string* existing,
             if (colon != std::string::npos) {
                 const std::string key = trim_ws(s.substr(0, colon));
                 if (key == "provider") lines[i] = "    provider: custom:empyrean\n";
-                else if (key == "model") lines[i] = "    model: fast\n";
+                /* Canonical model id, never a role alias: a fresh fleet may have no
+                 * virtual pool named fast/active, so the aux path must be served. */
+                else if (key == "model") lines[i] = "    model: " + model + "\n";
                 else if (key == "base_url") lines[i] = "    base_url: " + base_url + "\n";
             }
         }
@@ -700,10 +702,18 @@ json build_setup_report(const json& fleet_status,
     const int64_t rec_host_hr = ram_total_gib >= 48.0 ? 8192 : 6144;
 
     json installed = json::array();
+    bool any_placeholder = false;
     if (settings_models.is_array()) {
         for (const json& m : settings_models) {
             if (!m.is_object() || !m.contains("id") || !m["id"].is_string()) continue;
             const std::string mid = m["id"].get<std::string>();
+            const std::string mfile = m.value("model", std::string(""));
+            /* The starter template ships one placeholder entry so a fresh install validates.
+             * It is not a usable model: keep it out of the installed list and flag first run. */
+            if (mid == "example-placeholder" || mfile.find("REPLACE-ME.rad") != std::string::npos) {
+                any_placeholder = true;
+                continue;
+            }
             const int64_t mctx = m.value("max_model_len", (int64_t)0);
             const std::string placement = m.value("placement", std::string("auto"));
             const std::string role = classify_role(mid);
@@ -719,6 +729,10 @@ json build_setup_report(const json& fleet_status,
     }
 
     json notices = json::array();
+    if (any_placeholder && installed.empty())
+        notices.push_back({ { "level", "warn" }, { "code", "placeholder_model" }, { "message", "No real models installed — fleet.yaml only has the example-placeholder entry. Run 'empyrean init' or 'empyrean add <hf-repo-or-path>' to install your first model." } });
+    else if (any_placeholder)
+        notices.push_back({ { "level", "info" }, { "code", "placeholder_model" }, { "message", "The example-placeholder entry is still listed in fleet.yaml and has no model file — remove it once your first model is installed." } });
     if (!has_kfd)
         notices.push_back({ { "level", "bad" }, { "code", "no_kfd" }, { "message", "/dev/kfd is missing — add your user to the render and video groups for ROCm GPU access." } });
     if (!has_rocm)
@@ -737,7 +751,7 @@ json build_setup_report(const json& fleet_status,
         mdns_host = mdns_host.substr(0, mdns_host.size() - 6);
     if (!mdns_host.empty()) {
         const std::string u = "http://" + mdns_host + ".local:" + std::to_string(port);
-        remote_cmds.push_back({ { "label", "LAN (mDNS, DHCP-proof)" }, { "base_url", u + "/v1" }, { "command", "curl -fsSL " + u + "/connect.sh | bash -s -- --model active" } });
+        remote_cmds.push_back({ { "label", "LAN (mDNS, DHCP-proof)" }, { "base_url", u + "/v1" }, { "command", "curl -fsSL " + u + "/connect.sh | bash" } });
     }
     if (access_facts.contains("lan_addresses") && access_facts["lan_addresses"].is_array()) {
         for (const json& addr : access_facts["lan_addresses"]) {
@@ -745,7 +759,7 @@ json build_setup_report(const json& fleet_status,
             const std::string ip = addr.get<std::string>();
             if (ip.rfind("172.17.", 0) == 0 || ip.rfind("100.", 0) == 0) continue;
             const std::string u = "http://" + ip + ":" + std::to_string(port);
-            remote_cmds.push_back({ { "label", "LAN (Direct IP)" }, { "base_url", u + "/v1" }, { "command", "curl -fsSL " + u + "/connect.sh | bash -s -- --model active" } });
+            remote_cmds.push_back({ { "label", "LAN (Direct IP)" }, { "base_url", u + "/v1" }, { "command", "curl -fsSL " + u + "/connect.sh | bash" } });
             break;
         }
     }
@@ -755,7 +769,7 @@ json build_setup_report(const json& fleet_status,
             const std::string h = ah.get<std::string>();
             if (h.find(".ts.net") != std::string::npos) {
                 const std::string u = "https://" + h + ":8443";
-                remote_cmds.push_back({ { "label", "Tailscale HTTPS" }, { "base_url", u + "/v1" }, { "command", "curl -fsSL " + u + "/connect.sh | bash -s -- --model active" } });
+                remote_cmds.push_back({ { "label", "Tailscale HTTPS" }, { "base_url", u + "/v1" }, { "command", "curl -fsSL " + u + "/connect.sh | bash" } });
                 break;
             }
         }
@@ -820,11 +834,32 @@ json wire_local_harnesses(const json& req,
     const bool dry_run = req.value("dry_run", false);
     const bool local_aux = req.value("local_aux", false);
     const std::string base_url = normalize_api_base(req.value("base_url", default_base_url));
-    const std::string model = req.value("model", std::string("active"));
     if (!safe_base_url(base_url))
         return { { "ok", false }, { "error", "invalid base_url (must be http:// or https://)" } };
+
+    /* The fleet publishes canonical model ids only. Default to the first installed model when
+     * the caller names none, and refuse a name the fleet does not serve (a stale role alias such
+     * as "active") with a valid example, instead of writing a harness config that fails every
+     * request. */
+    const std::string requested = req.value("model", std::string(""));
+    std::string first_model;
+    bool requested_served = false;
+    if (models_list.is_array()) {
+        for (const json& m : models_list) {
+            if (!m.is_object() || !m.contains("id") || !m["id"].is_string()) continue;
+            const std::string id = m["id"].get<std::string>();
+            if (id.empty()) continue;
+            if (first_model.empty()) first_model = id;
+            if (id == requested) requested_served = true;
+        }
+    }
+    const std::string model = requested.empty() ? first_model : requested;
+    if (model.empty())
+        return { { "ok", false }, { "error", "no models are installed — add a model before wiring harnesses" } };
     if (!safe_model_id(model))
         return { { "ok", false }, { "error", "invalid model id" } };
+    if (!requested.empty() && !requested_served)
+        return { { "ok", false }, { "error", "model '" + requested + "' is not served by this fleet; use one of the installed models (for example '" + first_model + "')" } };
 
     std::vector<std::string> targets;
     if (req.contains("harnesses") && req["harnesses"].is_array()) {
@@ -900,7 +935,11 @@ json wire_local_harnesses(const json& req,
                 { "options", { { "baseURL", base_url } } },
                 { "models", std::move(ms) },
             };
-            if (!doc.contains("model")) doc["model"] = "empyrean/" + model;
+            /* Fill only an absent model or replace our own stale empyrean/<alias> pick;
+             * a model from another provider is the operator's choice and stays. */
+            const bool no_model = !doc.contains("model") || !doc["model"].is_string();
+            const bool stale_own = !no_model && doc["model"].get<std::string>().rfind("empyrean/", 0) == 0;
+            if (no_model || stale_own) doc["model"] = "empyrean/" + model;
             std::string werr;
             bool ok = true;
             if (!dry_run) {

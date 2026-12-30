@@ -30,11 +30,13 @@ import {
 } from "lucide-react"
 import { Panel, StateBadge } from "@/components/bits"
 import { ModelActions } from "@/components/model-actions"
+import { AutoTuneButton } from "@/components/tune-action"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { pollBackoff } from "@/lib/fetched"
 import { fBytes, fNum } from "@/lib/format"
 import {
   DEFAULT_SEARCH,
@@ -54,12 +56,14 @@ import {
   startOnboardJob,
   storageLabel,
   storageTierOf,
+  supportsHostKv,
   type HfRepoDetail,
   type HfRepoSummary,
   type HfSearchParams,
   type LocalScanResult,
   type OnboardJob,
   type OnboardPlan,
+  type TuningOutlook,
   type XrayScanResult,
 } from "@/lib/hub"
 import { displayNameOf, hasOwnName } from "@/lib/names"
@@ -73,6 +77,7 @@ function CopyInline({ text, label }: { text: string; label: string }) {
     <Button
       size="xs"
       variant="outline"
+      data-sakuga="copy"
       onClick={() => {
         const fin = () => {
           setDone(true)
@@ -86,6 +91,13 @@ function CopyInline({ text, label }: { text: string; label: string }) {
       {done ? "Copied" : label}
     </Button>
   )
+}
+
+const HUB_TABS = ["explore", "installs", "library"]
+function hubTabFromHash(): string {
+  if (typeof window === "undefined") return "explore"
+  const match = /[?&]tab=([a-z]+)/.exec(window.location.hash)
+  return match && HUB_TABS.includes(match[1]) ? match[1] : "explore"
 }
 
 function verdictTone(v: string): string {
@@ -226,6 +238,16 @@ function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
         </span>
         <span className="num text-muted-foreground">{fit.note} · measured weights</span>
       </div>
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+        <span className="rounded-full border px-2 py-0.5" title="Auto-tune rejects candidates that leave less than 1.5 GiB VRAM free while loaded.">
+          ≥1.5 GiB VRAM headroom
+        </span>
+        {supportsHostKv(detail.arch.arch) || supportsHostKv(detail.id) ? (
+          <span className="rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 font-medium text-primary" title="Stream-capable architecture: auto-tune tests host-KV offload (kv-resident 32768) to free VRAM.">
+            Host-KV capable
+          </span>
+        ) : null}
+      </div>
 
       {(detail.rad_variants.length > 0 || detail.gguf_variants.length > 0 || detail.safetensors_bytes > 0) && (
         <div className="flex flex-col gap-1">
@@ -284,10 +306,11 @@ function RepoDetailPanel({ detail, vramTotal, hostBudget, onAnalyze }: {
 }
 
 /** the live job console — shared between the analyze dialog and the Installs tab. */
-function JobConsole({ job, jobActive, onCancel }: {
+function JobConsole({ job, jobActive, onCancel, stale }: {
   job: OnboardJob
   jobActive: boolean
   onCancel: () => void
+  stale?: boolean
 }) {
   const logEndRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
@@ -321,10 +344,63 @@ function JobConsole({ job, jobActive, onCancel }: {
           </Button>
         )}
       </div>
+      {stale && jobActive && (
+        <div className="text-[11px] text-warn">Job status is stale — refresh failed; retrying with backoff…</div>
+      )}
       <pre className="max-h-60 overflow-y-auto rounded-md bg-background/80 p-2.5 font-mono text-[11px] leading-4 text-muted-foreground">
         {job.lines.length > 0 ? job.lines.join("\n") : "Starting…"}
         <div ref={logEndRef} />
       </pre>
+    </div>
+  )
+}
+
+/** projected auto-tune checks for this machine: measured bandwidth, depth benchmark,
+ * VRAM headroom floor, host-KV eligibility, and a bandwidth ceiling when it applies. */
+function TuningOutlookBlock({ outlook }: { outlook: TuningOutlook }) {
+  const o = outlook
+  const depthLabel = o.depth_tokens >= 1024 ? `${Math.round(o.depth_tokens / 1024)}K` : `${o.depth_tokens}`
+  const headroomGib = Math.round((o.vram_headroom_floor_mib / 1024) * 10) / 10
+  return (
+    <div className="flex flex-col gap-1.5 rounded-md border border-primary/25 bg-primary/5 px-2.5 py-2">
+      <div className="flex flex-wrap items-center gap-1.5 font-medium">
+        <Gauge className="size-3.5 text-primary" />
+        <span>Tuning outlook</span>
+        {o.bandwidth_gbs != null && (
+          <span className="num rounded-full border px-2 py-0.5 text-[10px] font-medium" title={o.bandwidth_source}>
+            {o.bandwidth_measured ? "Measured" : "Spec"} {Math.round(o.bandwidth_gbs)} GB/s
+          </span>
+        )}
+        <span className="rounded-full border px-2 py-0.5 text-[10px] font-medium" title="Decode is measured at working context; candidates that regress beyond the guard are rejected.">
+          Depth {depthLabel} · {o.depth_regression_guard_pct}% gate
+        </span>
+        <span className="rounded-full border px-2 py-0.5 text-[10px] font-medium" title="Candidates must leave at least this much VRAM free while loaded.">
+          ≥{headroomGib} GiB free
+        </span>
+        <span
+          className={cn(
+            "rounded-full border px-2 py-0.5 text-[10px] font-medium",
+            o.host_kv.available ? "border-primary/40 bg-primary/10 text-primary" : "text-muted-foreground",
+          )}
+          title={o.host_kv.note}
+        >
+          {o.host_kv.available ? `Host-KV · ${o.host_kv.ring_tokens} ring` : "Host-KV not available"}
+        </span>
+      </div>
+      {o.projected_decode_tps != null ? (
+        <div className="num text-[11px] text-muted-foreground">
+          Projected decode ceiling: <span className="font-medium text-foreground">~{Math.round(o.projected_decode_tps)} tok/s</span>
+          {o.bandwidth_gbs != null ? ` at ${Math.round(o.bandwidth_gbs)} GB/s` : ""}
+          {o.projected_note ? ` — ${o.projected_note}` : ""}
+        </div>
+      ) : o.projected_note ? (
+        <div className="text-[11px] text-muted-foreground">{o.projected_note}</div>
+      ) : null}
+      <div className="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
+        {o.checks.map((c, i) => (
+          <div key={i}>· {c}</div>
+        ))}
+      </div>
     </div>
   )
 }
@@ -363,6 +439,8 @@ function PlanResult({ plan, jobActive, onInstall }: {
       <div className="text-sm text-foreground">{plan.summary}</div>
 
       {plan.est_tps_note && <div className="text-muted-foreground">{plan.est_tps_note}</div>}
+
+      {plan.tuning_outlook && <TuningOutlookBlock outlook={plan.tuning_outlook} />}
 
       {plan.selected_recipe && (
         <div className="font-mono text-[11px] text-muted-foreground">
@@ -442,6 +520,7 @@ export function HubPage() {
   // job runner state — shared between the dialog and the Installs tab
   const [job, setJob] = useState<OnboardJob | null>(null)
   const [jobActive, setJobActive] = useState(false)
+  const [jobStale, setJobStale] = useState(false)
   const [jobError, setJobError] = useState<string | null>(null)
 
   // analyze dialog state — the one feedback loop, always where the click happened
@@ -468,28 +547,52 @@ export function HubPage() {
   const [localScan, setLocalScan] = useState<LocalScanResult | null>(null)
   const [scanState, setScanState] = useState<"idle" | "loading" | "error">("idle")
 
-  const [tab, setTab] = useState("explore")
+  const [tab, setTab] = useState<string>(() => hubTabFromHash())
 
-  /* ---- job polling ---- */
-  const refreshJob = () => {
+  useEffect(() => {
+    const sync = () => setTab(hubTabFromHash())
+    window.addEventListener("hashchange", sync)
+    return () => window.removeEventListener("hashchange", sync)
+  }, [])
+
+  /* ---- job polling (backoff on error, stale note while a job is running) ---- */
+  const refreshJob = () =>
     fetchOnboardStatus()
       .then((res) => {
         setJobActive(res.active)
         setJob(res.job)
+        setJobStale(false)
+        return true
       })
       .catch(() => {
-        /* transient polling errors are noise */
+        /* transient polling errors are noise — still mark the shown job status stale */
+        setJobStale(true)
+        return false
       })
-  }
 
   useEffect(() => {
-    refreshJob()
+    void refreshJob()
   }, [])
 
   useEffect(() => {
     if (!jobActive) return
-    const timer = window.setInterval(refreshJob, 1500)
-    return () => window.clearInterval(timer)
+    let alive = true
+    let timer: number | undefined
+    let failures = 0
+    const schedule = (ms: number) => {
+      window.clearTimeout(timer)
+      if (alive) timer = window.setTimeout(tick, ms)
+    }
+    const tick = () => {
+      if (!alive) return
+      if (document.hidden) { schedule(1500); return }
+      void refreshJob().then((ok) => {
+        failures = ok ? 0 : failures + 1
+        schedule(ok ? 1500 : pollBackoff(1500, failures))
+      })
+    }
+    tick()
+    return () => { alive = false; window.clearTimeout(timer) }
   }, [jobActive])
 
   /* ---- the analyze loop: open the dialog instantly, fill it as the plan lands ---- */
@@ -615,7 +718,7 @@ export function HubPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Model Hub</h1>
           <p className="text-sm text-muted-foreground">
-            Explore Hugging Face, know the conversion path for anything you find, install in one click.
+            Explore Hugging Face, check the fit against measured bandwidth, depth checks and VRAM headroom, install in one click, and auto-tune for this machine.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-3 py-2 text-xs">
@@ -780,6 +883,7 @@ export function HubPage() {
                       <div className="flex items-start justify-between gap-2">
                         <button
                           type="button"
+                          aria-expanded={isOpen}
                           onClick={() => toggleExpand(r.id)}
                           className="flex min-w-0 items-center gap-1 text-left font-medium text-sm hover:text-primary"
                           title="Expand for real sizes, fit math and the conversion path"
@@ -878,17 +982,17 @@ export function HubPage() {
           )}
 
           {job ? (
-            <JobConsole job={job} jobActive={jobActive} onCancel={cancelJob} />
+            <JobConsole job={job} jobActive={jobActive} stale={jobStale} onCancel={cancelJob} />
           ) : (
             <div className="rounded-lg border border-dashed p-4 text-xs text-muted-foreground">
-              No install or tune jobs yet. Analyze any model — from Explore, the Local Library, or the input above —
-              and the install runs here with a live console.
+              No install or auto-tune jobs yet. Analyze any model — from Explore, the Local Library, or the input above —
+              and the job runs here with a live console.
             </div>
           )}
 
           <Panel
             title="Installed Fleet"
-            description="Dynamic unpinned swapping. Tune runs rad-tune + interleaved A/B hill-climbing + ceiling smell test."
+            description="Dynamic unpinned swapping. Auto-tune measures memory bandwidth, benchmarks working-context depth, tests host-KV on stream-capable models, and gates VRAM headroom while it hill-climbs the fastest settings for this machine."
             flush
           >
             <Table>
@@ -940,16 +1044,12 @@ export function HubPage() {
                       <TableCell className="pr-4">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <ModelActions model={m} compact />
-                          <Button
-                            size="xs"
-                            variant="outline"
+                          <AutoTuneButton
+                            model={m}
                             disabled={jobActive}
-                            title="Run rad-tune + interleaved A/B hill-climb + ceiling smell test"
-                            onClick={() => void launchJob({ mode: "tune", target: m.id, fast: false })}
-                          >
-                            <Gauge className="size-3" />
-                            Tune
-                          </Button>
+                            navigateOnStart={false}
+                            onStarted={() => { void refreshJob() }}
+                          />
                           <Button
                             size="xs"
                             variant="ghost"
@@ -1081,7 +1181,7 @@ export function HubPage() {
             <div className="flex flex-col items-center gap-3 py-8">
               <Loader2 className="size-6 animate-spin text-primary" />
               <div className="text-center text-xs text-muted-foreground">
-                Running the pre-flight physics check — fit verdict, security shield, recipe match.
+                Running the pre-flight physics check — fit verdict, security shield, recipe match, tuning outlook.
                 <br />
                 First-time repos can take half a minute: the advisor inspects every file before answering.
               </div>
@@ -1103,14 +1203,14 @@ export function HubPage() {
               {job && job.target === plan.target && (
                 <div className="mt-3 flex flex-col gap-2 border-t pt-3">
                   <div className="text-xs font-medium text-muted-foreground">Install progress</div>
-                  <JobConsole job={job} jobActive={jobActive} onCancel={cancelJob} />
+                  <JobConsole job={job} jobActive={jobActive} stale={jobStale} onCancel={cancelJob} />
                 </div>
               )}
             </>
           ) : null}
 
           {job && !planning && !plan && !planError && (
-            <JobConsole job={job} jobActive={jobActive} onCancel={cancelJob} />
+            <JobConsole job={job} jobActive={jobActive} stale={jobStale} onCancel={cancelJob} />
           )}
         </DialogContent>
       </Dialog>

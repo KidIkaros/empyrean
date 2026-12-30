@@ -31,6 +31,9 @@ function thirdPartyLicenses(): Plugin {
         const text = file ? fs.readFileSync(path.join(dir, file), "utf8").trim() : "(the package ships no licence file; its package.json names the licence above)"
         return `${"=".repeat(100)}\n${name} ${pkg.version}\nLicence: ${pkg.license ?? "see below"}\n${"=".repeat(100)}\n\n${text}\n`
       })
+      // Sakuga VFX core is vendored under src/vendor, not installed from npm.
+      const sakugaLicense = fs.readFileSync(path.resolve(import.meta.dirname, "src/vendor/sakuga-vfx.LICENSE"), "utf8").trim()
+      parts.push(`${"=".repeat(100)}\nsakuga-vfx core.js (vendored)\nLicence: MIT\n${"=".repeat(100)}\n\n${sakugaLicense}\n`)
       const head = "Third-party software in the dashboard's page (core/server/dashboard_page.h), which the engine\n" +
         "binary carries: the packages with code, style or type in the built page, each with its licence.\n" +
         "Written by the page's build (dashboard/vite.config.ts); not edited by hand.\n\n"

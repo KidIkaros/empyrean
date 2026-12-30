@@ -1,7 +1,7 @@
 // The fleet: what is on each card, what every model is doing, and how that moved over the window.
 import { useEffect, useMemo, useState } from "react"
 import { motion } from "motion/react"
-import { HardDrive, MessageSquare, Zap } from "lucide-react"
+import { Activity, Compass, Database, Gauge as GaugeIcon, HardDrive, MessageSquare, Pause, RefreshCw, Sparkles, Zap } from "lucide-react"
 import { Chart, Legend, type Line } from "@/components/chart"
 import { Empty, Kpi, ModelName, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_CODE, stateOf, type Part } from "@/components/bits"
 import { Button } from "@/components/ui/button"
@@ -15,7 +15,7 @@ import { displayNameOf, hasOwnName } from "@/lib/names"
 import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
 import { loadElapsed } from "@/lib/notices"
 import { fleet as fleetScope, useScope, type Series } from "@/lib/store"
-import { chatHref, hrefOf, useRange } from "@/lib/ui"
+import { chatHref, hrefOf, hubHref, hubJobsHref, useRange } from "@/lib/ui"
 
 const hue = (i: number) => `var(--series-${(i % 8) + 1})`
 // What a model holds on one accelerator: the server's figure for it in any state, so a model that
@@ -77,13 +77,36 @@ export function Overview() {
           <span className="min-w-0 text-muted-foreground">{m.error ?? "no reason was given"}</span>
         </a>
       ))}
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-        <Kpi label="VRAM in use" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models resident · ${fBytes(vram)} total`} />
-        <Kpi label="Active requests" value={fNum(flight)} detail={waiting ? `${waiting} waiting` : "being served now"} />
-        <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => displayNameOf(m)).join(", ") : "none"} />
-        <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
-        <Kpi label="Restores" hint="Times a model came back from its parked memory copy instead of cold-loading from disk" value={fNum(returns)} detail={returns > 0 ? "memory copies, not cold disk loads" : cold.length ? `none yet · ${cold.length} models cold` : "memory copies, not cold disk loads"} />
-        <Kpi label="Power draw" value={power > 0 ? fNum(power) : "–"} unit={power > 0 ? "W" : undefined} detail={`across ${f.cards.length} accelerator${f.cards.length === 1 ? "" : "s"}`} />
+      {resident.length === 0 && (
+        <div className="dash-card relative overflow-hidden rounded-xl border border-primary/20 bg-card p-5 ring-1 ring-foreground/10">
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex items-start gap-3">
+              <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary"><Sparkles className="size-5" /></span>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-semibold tracking-tight">Your fleet is ready</h2>
+                  <span className="rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-primary uppercase">Start here</span>
+                </div>
+                <p className="mt-1 max-w-2xl text-sm leading-relaxed text-muted-foreground">
+                  Pick a model to start a chat, or browse Model Hub to add one. Auto-tune measures the fastest settings for this GPU, so more models fit and run faster.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2 lg:shrink-0">
+              <Button size="sm" render={<a href={chatHref()} />}><MessageSquare className="size-3.5" />Open Chat</Button>
+              <Button size="sm" variant="outline" render={<a href={hubHref} />}><Compass className="size-3.5" />Browse Models</Button>
+              <Button size="sm" variant="outline" render={<a href={hubJobsHref} />}><GaugeIcon className="size-3.5" />Auto-tune</Button>
+            </div>
+          </div>
+        </div>
+      )}
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
+        <Kpi icon={<Activity />} label="VRAM in use" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models resident · ${fBytes(vram)} total`} />
+        <Kpi icon={<MessageSquare />} label="Active requests" value={fNum(flight)} detail={waiting ? `${waiting} waiting` : "being served now"} />
+        <Kpi icon={<Pause />} label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => displayNameOf(m)).join(", ") : "none"} />
+        <Kpi icon={<Database />} label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
+        <Kpi icon={<RefreshCw />} label="Restores" hint="Times a model came back from its parked memory copy instead of cold-loading from disk" value={fNum(returns)} detail={returns > 0 ? "memory copies, not cold disk loads" : cold.length ? `none yet · ${cold.length} models cold` : "memory copies, not cold disk loads"} />
+        <Kpi icon={<GaugeIcon />} label="Power draw" value={power > 0 ? fNum(power) : "–"} unit={power > 0 ? "W" : undefined} detail={`across ${f.cards.length} accelerator${f.cards.length === 1 ? "" : "s"}`} />
       </div>
 
       <div className="grid gap-3 xl:grid-cols-2">

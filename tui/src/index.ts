@@ -22,6 +22,7 @@ import { ActionRegistry } from "./keys.ts"
 import { createAppActions } from "./app-actions.ts"
 import { createAppRegistry } from "./app-registry.ts"
 import { renderAppFrame, getLatestFrame } from "./views/frame.ts"
+import { createEarlyInput } from "./early-input.ts"
 import { createKeyHandler } from "./app-keys.ts"
 import { createAppContext, getActiveWorkspaceTab } from "./context.ts"
 import type { RadTuiAppContext, WorkspaceTabId, ScreenId } from "./context.ts"
@@ -213,7 +214,17 @@ async function runCli(): Promise<void> {
     return
   }
 
-  const ctx = createAppContext()
+  /* Capture keys before the startup scans run: creating the context reads drives, logs
+   * and presets for seconds, and a key typed then must not vanish in terminal line mode. */
+  const earlyInput = createEarlyInput(process.stdin)
+  earlyInput.start()
+  let ctx: RadTuiAppContext
+  try {
+    ctx = createAppContext()
+  } catch (err) {
+    earlyInput.restore()
+    throw err
+  }
   let appRef: ReturnType<typeof runApp> | null = null
   const opts = createRadTuiApp(ctx, {
     redraw: () => appRef?.redraw(),
@@ -221,7 +232,19 @@ async function runCli(): Promise<void> {
   })
   /* "off" never opens the socket at all; "readonly" still serves snapshots but the
    * allow gate above denies every act step */
-  appRef = runApp({ ...opts, agent: (userConfigForAgent.agentAccess ?? "full") === "off" ? undefined : agent })
+  try {
+    appRef = runApp(
+      {
+        ...opts,
+        input: earlyInput,
+        agent: (userConfigForAgent.agentAccess ?? "full") === "off" ? undefined : agent,
+      },
+    )
+  } catch (err) {
+    earlyInput.restore()
+    throw err
+  }
+  earlyInput.flush()
 
   let portlessCached = ""
   let watcher: ReturnType<typeof startRadcoreWatch> = null
@@ -313,7 +336,7 @@ async function runCli(): Promise<void> {
   telemetryDisposed = true
   if (refreshTimer) clearTimeout(refreshTimer)
   clearInterval(watcherConfigTimer)
-  watcher?.stop()
+  if (watcher !== null) (watcher as { stop: () => void }).stop()
   /* tui 0.5's agentServer.listen() discards the stop function of its unix-socket server
    * (framework bug), so the listener plus the raw-mode stdin reader outlive the TUI and
    * the event loop never drains: q appeared to "hang" on a shell prompt that never came.

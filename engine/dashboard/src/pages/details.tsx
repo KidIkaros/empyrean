@@ -10,33 +10,21 @@ import { Switch } from "@/components/ui/switch"
 import { api, withModel, splitModel, type Stats } from "@/lib/api"
 import { fBytes, fNum } from "@/lib/format"
 import { useFetched } from "@/lib/fetched"
-
-interface Kernel { kernel: string; plugin: string; family?: string; computes?: string; shape?: string; dtypes?: string; geometry?: string; constraints?: string[] }
-interface Weight { name: string; bytes: number; dtype: string; shape: string; tier?: string; access?: string }
-interface Op {
-  op: string; index: number; geometry: string; count?: number; ranged?: string; range_lo?: number; range_hi?: number
-  schema?: { doc?: string }
-  weights?: Weight[]
-  bands?: { span: string; device?: Kernel; host?: Kernel }[]
-}
-interface Graph {
-  model?: { arch?: string; quant?: string; n_layers?: number; n_embd?: number; n_vocab?: number; world?: number; max_seqs?: number }
-  counts?: { ops?: number; weights?: number; weight_bytes?: number; arena_bytes?: number; host_arena_bytes?: number; scratch_bytes?: number }
-  plugins?: { name: string; version?: string; kernels?: number; build_target?: string; description?: string }[]
-  ops: Op[]; order?: number[]
-  drafter?: { name?: string; kind?: string; depth?: number }
-  notes?: string[]
-}
-interface Info { server?: { max_model_len?: number; max_num_seqs?: number }; engine?: Record<string, unknown>; endpoints?: string[]; request_defaults?: Record<string, unknown> }
-
-const kernelOf = (o: Op): Kernel | null => { for (const b of o.bands ?? []) { const k = b.device ?? b.host; if (k?.kernel) return k } return null }
-const familyOf = (o: Op) => kernelOf(o)?.family || o.op
+import { buildProfile, familyOf, kernelOf, saveProfile, type GraphOp as Op, type ModelGraph as Graph, type ModelInfo as Info } from "@/lib/profile"
 
 export function Details({ model, stats }: { model: string; stats: Stats | null }) {
   const { adapter } = splitModel(model)
   const lora = adapter ? stats?.loras?.find((l) => l.name === adapter) : undefined
   const { data: g, error } = useFetched<Graph>(withModel("graph", model))
   const { data: info } = useFetched<Info>(withModel("server_info", model))
+  const kvBytes = stats?.kv_bytes_total ?? null
+  /* Keep a compact copy of what this tab learned for the Data Center and the advisor: the
+   * engine graph exists only while the model is loaded, the profile it yields is useful later. */
+  useEffect(() => {
+    if (!g || !info) return
+    const p = buildProfile(g, info, { kvBytes })
+    if (p) saveProfile(model, p)
+  }, [model, g, info, kvBytes])
   const [query, setQuery] = useState("")
   const [open, setOpen] = useState<Op | null>(null)
   const fam = useMemo(() => {
@@ -114,7 +102,7 @@ export function Details({ model, stats }: { model: string; stats: Stats | null }
           <div className="flex flex-wrap gap-px">
             {strip.map((idx, i) => {
               const o = byIndex.get(idx)
-              return o ? <button key={i} title={o.op} onClick={() => setOpen(o)} className="h-3.5 w-[3px] rounded-[1px] opacity-85 hover:opacity-100 hover:outline hover:outline-foreground" style={{ background: fam.hue.get(familyOf(o)) }} /> : null
+              return o ? <button key={i} type="button" title={o.op} aria-label={`${o.op} (${fNum(o.count ?? 1)} launches)`} onClick={() => setOpen(o)} className="h-3.5 w-[3px] rounded-[1px] opacity-85 hover:opacity-100 hover:outline hover:outline-foreground" style={{ background: fam.hue.get(familyOf(o)) }} /> : null
             })}
           </div>
         </Panel>
@@ -135,7 +123,11 @@ export function Details({ model, stats }: { model: string; stats: Stats | null }
                 const k = kernelOf(o)
                 return (
                   <TableRow key={o.index} className="cursor-pointer" onClick={() => setOpen(o)}>
-                    <TableCell className="pl-4 font-medium"><span className="inline-flex items-center gap-2"><i className="size-2 rounded-full" style={{ background: fam.hue.get(familyOf(o)) }} />{o.op}</span></TableCell>
+                    <TableCell className="pl-4 font-medium">
+                      <button type="button" onClick={(e) => { e.stopPropagation(); setOpen(o) }} className="inline-flex items-center gap-2 rounded-sm text-left hover:text-primary focus-visible:outline-2 focus-visible:outline-ring">
+                        <i className="size-2 rounded-full" style={{ background: fam.hue.get(familyOf(o)) }} />{o.op}
+                      </button>
+                    </TableCell>
                     <TableCell className="font-mono text-xs">{k?.kernel ?? "–"}</TableCell>
                     <TableCell className="text-muted-foreground">{k?.plugin ?? "–"}</TableCell>
                     <TableCell className="num text-right">{fNum(o.count ?? 1)}</TableCell>
